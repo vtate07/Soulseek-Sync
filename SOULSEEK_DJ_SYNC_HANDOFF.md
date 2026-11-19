@@ -1,0 +1,97 @@
+# Soulseek DJ Sync — v1.3 handoff
+
+**Date:** November 13, 2026  
+**Platform:** macOS / Python 3  
+**Status:** Merged single-file implementation; local conversion, reports, Smart Sync coordination, extended-check caching, and upgrade dispatch tested. Full live Soulseek run on the user's Mac has **not** been verified.
+
+## Goal
+
+Use YouTube playlists as a song list, find authorized audio files through Sockseek/Soulseek, prefer FLAC or PCM WAV and convert to MP3 320 kbps for Mixxx/Serato/Rekordbox. Accept already-320 MP3s, reject substantially lower-quality MP3s, create FFmpeg spectrogram PNGs, flag uncertain spectra and failed matches, check for longer extended/12-inch mixes, and end Smart Sync with a practical manual-review report. Avoid silently substituting the wrong remix. The user deliberately abandoned the SoundCloud/Go+ workflow.
+
+## Paths and required files
+
+```text
+/Users/valtate/Music/
+├── Soulseek-DJ-Sync/
+│   ├── soulseek_dj_sync.py            # ALL Python functionality, including Smart Sync and extended upgrades
+│   ├── run_dj_sync.command            # Double-click full Smart Sync
+│   ├── DJ Sync Reports/              # CSVs, checklists, Spectrograms/; created automatically
+│   ├── SOULSEEK_DJ_SYNC_HANDOFF.md    # This handoff (optional)
+│   └── SOULSEEK_DJ_SYNC_README.md     # Usage notes (optional)
+└── Updated Mixxx/                    # Finished MP3 320 files, often playlist subfolders
+    └── MN mix/
+        ├── _index.csv                # Sockseek history — do not delete
+        └── *.mp3
+```
+
+Persistent files outside the project:
+
+- `~/Library/Application Support/Soulseek DJ Sync/config.json` — playlist settings and preferences.
+- `~/Library/Application Support/Soulseek DJ Sync/quality.sqlite3` — quality log and extended-check cache.
+- `~/.config/sockseek/sockseek.conf` — account information; do not copy into project or share.
+- `~/Music/DJ Sync Review/` — rejected/unsuitable files.
+- `~/Music/DJ Sync Backups/Extended Mixes/` — original MP3s saved before automatic extended upgrades.
+- The existing Sockseek executable is `~/Downloads/sockseek_3.0.6_osx-arm64/sockseek`, or use an executable on PATH.
+
+**Report relocation for v1.3:** `REPORT_DIR` is based on the script's location, `Path(__file__).resolve().parent / 'DJ Sync Reports'`. CSVs, playlist coverage checks and `Spectrograms/` all go there. Old reports in `~/Music/DJ Sync Reports/` are not automatically deleted or moved. If desired, merge/move them into the project reports folder manually in Finder, avoiding overwrites.
+
+## Two required code files; old modules are removable
+
+v1.2 used `soulseek_dj_sync.py`, `smart_sync.py`, `extended_mix_upgrader.py`, and `run_dj_sync.command`.
+
+v1.3 consolidates all Python logic into **one** `soulseek_dj_sync.py`, retaining the command-line modes, internal callbacks, Smart Sync phases and extended-mix checks. The launcher still finds the Python script beside itself. **After checking v1.3 launches correctly**, the old `smart_sync.py` and `extended_mix_upgrader.py` are safe to delete. Do not delete the main Python script or launcher.
+
+## Commands
+
+Double-click `run_dj_sync.command`, or:
+
+```bash
+# Full Smart Sync — all saved playlists
+python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" smart
+
+# First 3 tracks per playlist for a safe test
+python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" smart --limit 3
+
+# Same sync, but do not replace tracks with extended versions
+python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" smart --no-upgrade
+
+# One playlist
+python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" smart --playlist "MN mix"
+
+# Menu for playlist management and individual song downloads
+python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py"
+
+# Specific song (YouTube used for metadata only)
+python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" song "Artist - Track Title"
+
+# Check for extended versions without replacement
+python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" extended --limit 5
+
+# Verify existing local audio and produce spectrograms
+python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" scan "$HOME/Music/Updated Mixxx"
+```
+
+## Smart Sync phases and policies
+
+1. **Download:** Sockseek reads YouTube playlist metadata and searches Soulseek. Existing indexes prevent repeat downloads. Sources restricted to FLAC, PCM WAV and MP3; 44.1/48 kHz, at most 24 bit for lossless; low-bitrate MP3s are rejected. 320 kbps MP3 is the output target. Actual source quality cannot be established from the file extension.
+2. **Processing:** A Sockseek on-complete callback verifies codec/rate/duration, builds an FFmpeg full-track spectrogram, computes a heuristic high-frequency activity ratio, then converts FLAC/WAV to LAME MP3 320 kbps or preserves already-320 MP3s. Lossless originals are removed after verified conversion unless the user selected *keep lossless*. Poor encodes are relocated to `DJ Sync Review/`.
+3. **Extended versions:** After playlist downloads complete, the script searches longer tracks labeled extended/12-inch/full-length without applying the original YouTube duration filter. It checks artist, version identity, duration, codec and spectrum; only strong matches may replace the original MP3. Existing originals are backed up. A 14-day check cache minimizes repeat network searches; it lives in the persistent SQLite database.
+4. **Review:** Print and save failed downloads, audio flags, uncertain extended matches and unconfirmed YouTube playlist entries. Latest CSV is `DJ Sync Reports/smart_sync_latest.csv`; PNGs live in `DJ Sync Reports/Spectrograms/`.
+
+**Limitations:** The automated spectrum check is a heuristic, not Spek itself and not proof of an authentic lossless master. A 320 kbps MP3 can be transcoded from poorer material. The playlist coverage report is intentionally conservative; `UNCONFIRMED` is not proof that a file is missing. Artist names extracted from YouTube may be wrong. Extended upgrades may invalidate previously analyzed BPM grids and hot cues in DJ software. Check the music before live DJ sets. Use downloads you are authorized to obtain.
+
+## Requirements and tests
+
+Requires `python3`, `ffmpeg`, `ffprobe`, `yt-dlp` (for YouTube metadata only), Sockseek 3.x and a Soulseek account. Credentials stay in the separate Sockseek configuration.
+
+**Offline verification performed for v1.3:** Python compilation, CLI `--help`, FLAC-to-MP3 320 conversion and validation, spectrogram PNG saved under the project reports folder, SQLite events, mocked Smart Sync run, terminal/CSV report, extended-search cache preventing redundant checks, and mocked extended-upgrade dispatch. Live Soulseek searching and transfer remain to be verified on the Mac.
+
+### Install/upgrade
+
+Extract `Soulseek-DJ-Sync-v1.3-Single-File.zip` to `~/Music/` to update `~/Music/Soulseek-DJ-Sync/` in place. This should not touch existing library files, Sockseek indexes, account config or SQLite database. Then test:
+
+```bash
+python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" --help
+```
+
+Only after confirming it works, optionally delete the two old helper scripts (`smart_sync.py`, `extended_mix_upgrader.py`). New report output is automatically rooted inside the project folder.

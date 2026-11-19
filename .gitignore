@@ -1,0 +1,51 @@
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.coverage
+
+# Credentials and sensitive settings
+.env
+.env.*
+!.env.example
+client_secret*.json
+*credentials*.json
+*token*.json
+*secrets*.json
+*.pem
+*.key
+
+# Download reports and runtime data
+DJ Sync Reports/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+
+# Temporary and incomplete downloads
+*.tmp
+*.part
+*.partial
+
+# Audio files
+*.mp3
+*.flac
+*.wav
+*.aiff
+*.aif
+*.m4a
+*.opus
+*.ogg
+
+# Python build artifacts
+build/
+dist/
+*.egg-info/
+
