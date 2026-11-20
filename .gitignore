@@ -49,3 +49,7 @@ build/
 dist/
 *.egg-info/
 
+
+# Overnight session checkpoints and private staging (if app data is placed here)
+Overnight Quality Upgrade/
+*.sqlite3-*
