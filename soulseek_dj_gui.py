@@ -558,10 +558,13 @@ class Application:
             from overnight_gui import OvernightWindow
             self.overnight_window = OvernightWindow(
                 self.root, self.tk, self.ttk, self.messagebox, self.engine.config_load(),
-                can_run=lambda: not self.worker.busy)
+                can_run=lambda: not self.worker.busy and not (self.youtube_window and self.youtube_window.active))
         self.overnight_window.show()
 
     def _open_youtube_extended(self):
+        overnight = getattr(self, 'overnight_window', None)
+        if overnight is not None and overnight.active:
+            raise RuntimeError('Stop or finish the overnight session before opening YouTube Replacement Finder.')
         existing = getattr(self, 'youtube_window', None)
         if existing is not None and existing.active:
             existing.window.lift()

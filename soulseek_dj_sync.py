@@ -183,11 +183,11 @@ def need_tools(*names):
         raise RuntimeError("Missing tools: " + ", ".join(unavailable) + ". Install them on PATH or set Tool Paths in the GUI.")
 
 
-def probe(path):
+def probe(path, *, timeout=None):
     p = run_command(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
                         "stream=codec_name,bit_rate,sample_rate,bits_per_sample,bits_per_raw_sample,channels:"
                         "format=duration,bit_rate", "-of", "json", str(path)],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, timeout=timeout)
     if p.returncode:
         raise ValueError("ffprobe failed: " + p.stderr.strip()[-250:])
     data = json.loads(p.stdout)
@@ -1692,8 +1692,12 @@ def search_args(item: dict, *, source: str):
             '--no-progress', '--progress-json', 'false', '--remote', ''] + SOCKSEEK_LIMITS
 
 
-def candidate_rank(candidate):
+def candidate_rank(candidate, *, quality_upgrade=False):
     availability = {True: 0, None: 1, False: 2}[candidate.free_slot]
+    if quality_upgrade:
+        lossless = candidate.extension != '.mp3'
+        return (-candidate.score, not lossless, availability, -(candidate.upload_speed or 0),
+                candidate.remote_path)
     queue = candidate.queue_length if candidate.queue_length is not None else math.inf
     return (candidate.score < 0.95, availability, queue, -candidate.score,
             candidate.extension != '.mp3', -(candidate.upload_speed or 0), candidate.remote_path)

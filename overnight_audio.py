@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+from subprocess import TimeoutExpired
 
 import soulseek_dj_sync as sync
 from overnight_library import alignment, digest
@@ -112,7 +113,10 @@ def assess(item, candidate, tolerance):
 def check_original(track):
     path = Path(track['path'])
     sync.check_review_destination(path, track['fingerprint'])
-    metadata = sync.probe(path)
+    try:
+        metadata = sync.probe(path, timeout=15)
+    except TimeoutExpired as exc:
+        raise ValueError('Timed out reading the original audio with FFprobe') from exc
     error = sync.validate_input(path, metadata, allow_vbr=True)
     if error:
         raise ValueError('Original audio: ' + error)
@@ -122,7 +126,8 @@ def check_original(track):
 def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
     """Verify exact-share, integrity, identity and measurable quality gain."""
     incoming = Path(incoming)
-    if (not incoming.is_absolute() or not incoming.resolve().is_relative_to(download_dir.resolve())
+    if (not incoming.is_absolute() or incoming.resolve() != incoming
+            or not incoming.is_relative_to(download_dir.resolve())
             or not incoming.is_file() or incoming.suffix.lower() != candidate.extension
             or (candidate.size and incoming.stat().st_size != candidate.size)):
         raise ValueError('Incomplete or unexpected audio file in transfer staging')

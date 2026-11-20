@@ -1,4 +1,4 @@
-"""Tk dashboard for Overnight Quality Upgrade. Tk stays on the GUI thread."""
+"""Tk dashboard for the background overnight controller."""
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
@@ -8,29 +8,34 @@ import threading
 import time
 
 import overnight_audio as audio
-from overnight_backend import SockseekDaemon
-from overnight_upgrade import Scheduler, Settings, Store, create_session
+from overnight_backend import DEFAULT_ENDPOINT
+from overnight_upgrade import SETTINGS_KEY, Scheduler, Settings, Store, create_session
 import soulseek_dj_sync as sync
 
 
 FIELDS = (
-    ('hours', 'Session hours', float), ('queued', 'Queued tracks', int),
-    ('active', 'Active downloads', int), ('per_peer', 'Requests per peer', int),
-    ('tolerance', 'Shorter tolerance (s)', float), ('monitor', 'Queue poll (min)', float),
-    ('reevaluate', 'Reevaluate (min)', float), ('retry', 'Search retry (min)', float),
-    ('inactivity', 'Inactivity (min)', float), ('switch_fraction', 'Switch improvement (%)', float),
-    ('switch_seconds', 'Minimum time saved (min)', float),
+    ('candidate_wait', 'Maximum candidate wait (minutes)', float, 60),
+    ('concurrent_songs', 'Concurrent songs', int, 1),
+    ('hours', 'Session duration (hours)', float, 1),
+    ('inactivity', 'Transfer inactivity timeout (minutes)', float, 60),
 )
-MINUTE_FIELDS = {'monitor', 'reevaluate', 'retry', 'inactivity', 'switch_seconds'}
+STATUS = {
+    'pending': 'Pending', 'searching': 'Searching', 'waiting': 'Waiting for download',
+    'downloading': 'Downloading', 'verifying': 'Verifying', 'review': 'Ready for review',
+    'upgraded': 'Upgraded', 'deferred': 'Deferred', 'failed': 'Failed', 'paused': 'Paused',
+    'canceled': 'Canceled', 'rolled back': 'Rolled back',
+}
+MODE = {'running': 'Running', 'paused': 'Paused · monitoring existing jobs',
+        'draining': 'Finishing active downloads', 'stopping': 'Stopping', 'ended': 'Session finished'}
+REVIEW = 'Review before replacing'
+AUTOMATIC = 'Automatically apply safe upgrades'
 
 
 def duration(seconds):
-    if seconds is None:
-        return 'Unknown'
     seconds = max(0, round(seconds))
     hours, remainder = divmod(seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
-    return f'{hours}h {minutes}m' if hours else f'{minutes}m {seconds:02d}s'
+    return f'{hours}h {minutes:02d}m {seconds:02d}s' if hours else f'{minutes}m {seconds:02d}s'
 
 
 def quality(meta):
@@ -40,36 +45,36 @@ def quality(meta):
     return f'{meta["codec"].upper()} {meta["kbps"]:.0f} kbps' + (f' / {cutoff / 1000:.1f} kHz' if cutoff else '')
 
 
-def track_values(track):
-    op = track.get('transfer') or {}
-    item, verified = track['item'], track.get('verified', {})
-    retry = track.get('next_search')
-    size = op.get('candidate', {}).get('size')
-    received = op.get('sample_bytes', op.get('bytes', 0))
-    progress = f'{100 * min(received, size) / size:.0f}%' if size else ('Unknown' if op else '')
-    position = op.get('position')
-    rating = track.get('estimate')
-    eta = duration(rating['total']) if rating and rating['wait'] is not None and rating['transfer'] is not None else 'Unknown'
-    if track['status'] == 'downloading' and size and op.get('speed'):
-        eta = duration((size - received) / op['speed'])
-    return (f'{item["artist"]} – {item["title"]}',
-            'YouTube · ' + quality(verified.get('original') or track.get('original')),
-            quality(verified.get('replacement')) if verified else 'MP3 320 kbps + spectral gain',
-            'Awaiting approval' if track['status'] == 'review' else track['status'].capitalize(),
-            op.get('peer', ''), (position if position is not None else 'Unknown') if op else '',
-            duration(rating['wait']) if rating else '', eta if op else '',
-            f'{size / 1048576:.1f} MiB' if size else '',
-            f'{op["speed"] / 1024:.0f} KiB/s' if op.get('speed') else '',
-            progress, len(track['attempts']),
-            datetime.fromtimestamp(retry).strftime('%H:%M') if retry and track['status'] in ('pending', 'searching', 'paused') else '',
-            track['reason'])
+def track_values(track, now, settings):
+    item = track['item']
+    op = track.get('transfer', {})
+    waiting = track['status'] == 'waiting'
+    downloading = track['status'] == 'downloading'
+    elapsed = now - op['submitted'] if waiting else 0
+    size, received = op.get('size'), op.get('bytes', 0)
+    if size:
+        progress = f'{100 * min(received, size) / size:.0f}%'
+    else:
+        progress = f'{received / 1048576:.2f} MiB' if received else ''
+    speed = op.get('speed', 0) if downloading and now - op['last_progress'] <= 5 else 0
+    attempt = track['attempt_count'] or ''
+    return (item['artist'], item['title'], STATUS[track['status']], op.get('peer', ''),
+            duration(elapsed) if waiting else '', duration(settings['candidate_wait'] - elapsed) if waiting else '',
+            attempt, f'{speed / 1024:.1f} KiB/s' if downloading else '', progress, track['reason'])
+
+
+def saved_settings(cfg):
+    try:
+        return Settings(**cfg.get(SETTINGS_KEY, {}))
+    except (ValueError, TypeError):
+        return Settings()
 
 
 class Controller:
     def __init__(self, cfg, *, store=None, discover=audio.eligible_tracks, scheduler=Scheduler):
         self.commands, self.events = Queue(), Queue()
         self.thread = threading.Thread(target=self.run, args=(cfg, store, discover, scheduler),
-                                       name='overnight-scheduler', daemon=True)
+                                       name='overnight-controller', daemon=True)
         self.thread.start()
 
     def send(self, name, *args):
@@ -84,17 +89,19 @@ class Controller:
             with store.exclusive():
                 def catalog():
                     tracks = discover(cfg)
-                    # Keep unresolved, already verified originals out of new sessions.
+                    sessions = list(store.list_sessions())
                     staged = set()
-                    for session_id, _, _ in store.list_sessions():
+                    for session_id, _, _ in sessions:
                         try:
                             saved = store.latest(session_id)
                         except ValueError:
                             continue
-                        staged.update(t['path'] for t in saved['tracks'] if t['status'] == 'upgraded' or
-                                      (t['status'] == 'review' and Path(t['verified']['staged']).is_file()))
-                    self.events.put(('catalog', ([t for t in tracks if t['path'] not in staged],
-                                                  list(store.list_sessions()))))
+                        staged.update(t['path'] for t in saved['tracks'] if
+                                      t['status'] == 'upgraded' or
+                                      (t['status'] == 'review' and Path(t['verified']['staged']).is_file()) or
+                                      bool((t.get('action') or {}).get('after_hash')))
+                    self.events.put(('catalog', ([t for t in tracks if t['path'] not in staged], sessions)))
+
                 catalog()
                 try:
                     latest = store.latest()
@@ -103,8 +110,9 @@ class Controller:
                     latest = None
                 if latest and latest['mode'] != 'ended':
                     scheduler = scheduler_type(store, latest, cfg)
-                    scheduler.pause()
+                    scheduler.restore()
                     self.events.put(('snapshot', scheduler.snapshot()))
+
                 while True:
                     try:
                         name, args = self.commands.get(timeout=.5)
@@ -114,15 +122,17 @@ class Controller:
                         if name in ('start', 'load', 'new'):
                             if scheduler and scheduler.state['mode'] != 'ended':
                                 raise ValueError('Stop or finish the loaded session before opening another')
+                            cfg = {**cfg, **sync.config_load()}
                             if name == 'start':
-                                tracks, scope, settings, endpoint, eligible_count = args
+                                tracks, scope, settings, eligible_count, automatic = args
                                 sync.need_tools('ffmpeg', 'ffprobe')
-                                SockseekDaemon(endpoint).identity()
-                                state = create_session(tracks, scope, settings, endpoint, time.time(),
-                                                       eligible_count=eligible_count)
+                                tolerance = sync.soulseek_setting(cfg, 'soulseek_shorter_tolerance', allow_zero=True)
+                                state = create_session(tracks, scope, settings, DEFAULT_ENDPOINT, time.time(),
+                                                       eligible_count=eligible_count, automatic=automatic,
+                                                       tolerance=tolerance)
                             elif name == 'load':
                                 state = store.latest(args[0])
-                                if not state:
+                                if state is None:
                                     raise ValueError('The saved session is unavailable')
                             else:
                                 state = None
@@ -130,21 +140,25 @@ class Controller:
                                 scheduler.close()
                             scheduler = scheduler_type(store, state, cfg) if state else None
                             if name == 'load':
-                                scheduler.pause()
-                            catalog()
-                            self.events.put(('snapshot', scheduler.snapshot() if scheduler else None))
-                        elif name == 'shutdown':
+                                scheduler.restore()
+                            if name == 'new':
+                                catalog()
+                                self.events.put(('snapshot', None))
+                        elif name == 'shutdown' and shutdown is None:
                             shutdown = time.monotonic() + 10
                             if scheduler:
                                 scheduler.stop()
                         elif name == 'open':
                             sync.runtime.open_folder(args[0])
-                        elif name and scheduler:
-                            if name in ('resume', 'pause', 'stop'):
+                        elif name and scheduler and shutdown is None:
+                            if name == 'resume':
+                                sync.need_tools('ffmpeg', 'ffprobe')
+                                scheduler.configure(args[0])
+                                scheduler.resume()
+                            elif name == 'configure':
+                                scheduler.configure(args[0])
+                            elif name in ('pause', 'stop'):
                                 getattr(scheduler, name)()
-                            elif name == 'report':
-                                path = scheduler.report()
-                                self.events.put(('message', f'Report saved to {path}'))
                             else:
                                 scheduler.command(name, *args)
                         if scheduler and (name or (scheduler.state['mode'] != 'ended' and time.monotonic() >= next_tick)):
@@ -153,16 +167,21 @@ class Controller:
                             next_tick = time.monotonic() + 1
                     except Exception as exc:
                         self.events.put(('error', str(exc)))
-                        next_tick = time.monotonic() + 5
-                    if shutdown and (not scheduler or scheduler.state['mode'] == 'ended'
-                                     or time.monotonic() >= shutdown):
+                        next_tick = time.monotonic() + 2
+                    if shutdown is not None and (not scheduler or scheduler.state['mode'] == 'ended'
+                                                 or time.monotonic() >= shutdown):
+                        if scheduler:
+                            scheduler.close(finalize=True)
+                            scheduler = None
                         return
         except Exception as exc:
             self.events.put(('error', str(exc)))
         finally:
-            if scheduler:
-                scheduler.close()
-            self.events.put(('closed', None))
+            try:
+                if scheduler:
+                    scheduler.close()
+            finally:
+                self.events.put(('closed', None))
 
 
 class OvernightWindow:
@@ -170,12 +189,14 @@ class OvernightWindow:
         self.tk, self.ttk, self.messagebox = tk, ttk, messagebox
         self.window = tk.Toplevel(root)
         self.window.title('Overnight Quality Upgrade')
-        self.window.geometry('1120x740')
+        self.window.geometry('1240x705')
         self.window.minsize(820, 540)
         self.window.protocol('WM_DELETE_WINDOW', self.window.withdraw)
         self.closing = False
         self.can_run = can_run
         self.starting = False
+        self.closed = False
+        self.input_error = ''
         self.state = None
         self.catalog = []
         self.sessions = []
@@ -186,47 +207,41 @@ class OvernightWindow:
         top = ttk.Frame(body)
         top.pack(fill='x')
         ttk.Label(top, text='Saved session').pack(side='left')
-        self.history = ttk.Combobox(top, width=30, state='readonly')
+        self.history = ttk.Combobox(top, width=24, state='readonly')
         self.history.pack(side='left', padx=6)
         self.load = ttk.Button(top, text='Load Session', command=self.load_session)
         self.load.pack(side='left')
-        self.new = ttk.Button(top, text='New Session', command=lambda: self.controller.send('new'))
+        self.new = ttk.Button(top, text='New Session', command=self.new_session)
         self.new.pack(side='left', padx=6)
-        self.banner = tk.StringVar(value='Reading download history…')
-        ttk.Label(top, textvariable=self.banner, wraplength=640).pack(side='left', padx=6)
 
         self.setup = ttk.Frame(body)
         self.setup.pack(fill='x', pady=6)
-        selection = ttk.LabelFrame(self.setup, text='Playlist scope', padding=6)
-        selection.pack(side='left', fill='y')
+        self.setup.columnconfigure(1, weight=1)
+        self.selection = ttk.LabelFrame(self.setup, text='Playlist or library', padding=6)
+        self.selection.grid(row=0, column=0, rowspan=2, sticky='nsw', padx=(0, 8))
         self.all_tracks = tk.BooleanVar(value=True)
-        ttk.Checkbutton(selection, text='All eligible tracks', variable=self.all_tracks,
+        ttk.Checkbutton(self.selection, text='All eligible tracks', variable=self.all_tracks,
                         command=self.refresh_eligible).pack(anchor='w')
-        self.scope = tk.Listbox(selection, height=5, width=24, selectmode='extended', exportselection=False)
+        self.scope = tk.Listbox(self.selection, height=4, width=24, selectmode='extended', exportselection=False)
         self.scope.pack(fill='both', expand=True)
         self.scope.bind('<<ListboxSelect>>', self.refresh_eligible)
         options = ttk.LabelFrame(self.setup, text='Session settings', padding=6)
-        options.pack(side='left', fill='both', expand=True, padx=(8, 0))
-        defaults = asdict(Settings())
+        options.grid(row=0, column=1, sticky='ew')
         self.fields = {}
-        for index, (key, label, _) in enumerate(FIELDS):
-            col, row = divmod(index, 4)
-            value = defaults[key] / 60 if key in MINUTE_FIELDS else defaults[key]
-            if key == 'switch_fraction':
-                value *= 100
-            self.fields[key] = tk.StringVar(value=str(value))
-            ttk.Label(options, text=label).grid(row=row, column=col * 2, sticky='w')
-            ttk.Entry(options, width=7, textvariable=self.fields[key]).grid(row=row, column=col * 2 + 1, padx=(4, 12))
-        self.endpoint = tk.StringVar(value='http://127.0.0.1:5030')
-        ttk.Label(options, text='Sockseek daemon').grid(row=4, column=0, sticky='w')
-        ttk.Entry(options, textvariable=self.endpoint, width=25).grid(row=4, column=1, columnspan=3, sticky='w')
-        self.application = tk.StringVar(value='Review before replacing')
-        ttk.Combobox(options, state='readonly', width=28, textvariable=self.application,
-                     values=('Review before replacing', 'Automatically apply safe upgrades')).grid(
-                         row=5, column=0, columnspan=2, sticky='w')
-        self.finish_active = tk.BooleanVar(value=True)
-        ttk.Checkbutton(options, text='Finish active downloads at session end', variable=self.finish_active).grid(
-            row=5, column=2, columnspan=4, sticky='w')
+        for row, (key, label, _, _) in enumerate(FIELDS):
+            self.fields[key] = tk.StringVar()
+            ttk.Label(options, text=label).grid(row=row, column=0, sticky='w')
+            ttk.Entry(options, width=9, textvariable=self.fields[key]).grid(row=row, column=1, padx=8)
+        self.set_fields(asdict(saved_settings(cfg)))
+        self.apply_settings = ttk.Button(options, text='Apply Settings', command=self.configure)
+        self.apply_settings.grid(row=0, column=2, sticky='w')
+        safety = ttk.Frame(self.setup)
+        safety.grid(row=1, column=1, sticky='w', pady=(6, 0))
+        ttk.Label(safety, text='Library safety').pack(side='left', padx=(0, 6))
+        self.application = tk.StringVar(value=REVIEW)
+        self.safety_box = ttk.Combobox(safety, state='readonly', width=32, textvariable=self.application,
+                                      values=(REVIEW, AUTOMATIC))
+        self.safety_box.pack(side='left')
 
         buttons = ttk.Frame(body)
         buttons.pack(fill='x', pady=6)
@@ -234,23 +249,25 @@ class OvernightWindow:
         for label, command in (
                 ('Start', self.start), ('Pause', lambda: self.controller.send('pause')),
                 ('Resume', self.resume), ('Stop', lambda: self.controller.send('stop')),
-                ('Review Upgrades', self.review), ('Candidates', self.candidates),
-                ('Cancel Track', self.cancel_track), ('Save Report', lambda: self.controller.send('report')),
+                ('Review Upgrades', self.review), ('Cancel Track', self.cancel_track),
                 ('Reports Folder', lambda: self.controller.send('open', sync.REPORT_DIR))):
             button = ttk.Button(buttons, text=label, command=command)
             button.pack(side='left', padx=(0, 5))
             self.buttons[label] = button
+        self.banner = tk.StringVar(value='Reading download history…')
+        self.banner_label = ttk.Label(body, textvariable=self.banner, wraplength=1100)
+        self.banner_label.pack(anchor='w')
         self.summary = tk.StringVar(value='')
-        ttk.Label(body, textvariable=self.summary, wraplength=1080).pack(anchor='w')
+        ttk.Label(body, textvariable=self.summary, wraplength=1100).pack(anchor='w')
         table = ttk.Frame(body)
         table.pack(fill='both', expand=True, pady=(6, 0))
-        columns = ('Song', 'Existing source and quality', 'Target quality', 'Status', 'Peer', 'Position',
-                   'Est. wait', 'Est. completion', 'Size', 'Actual speed', 'Progress', 'Attempts', 'Next search', 'Details')
-        widths = (235, 175, 170, 115, 110, 75, 85, 105, 90, 95, 70, 70, 90, 290)
+        columns = ('Artist', 'Title', 'Status', 'Peer', 'Wait elapsed', 'Wait left',
+                   'Attempt', 'Speed', 'Progress', 'Details')
+        widths = (135, 165, 135, 95, 82, 82, 65, 86, 75, 270)
         self.tree = ttk.Treeview(table, columns=columns, show='headings', selectmode='browse')
         for col, width in zip(columns, widths):
             self.tree.heading(col, text=col)
-            self.tree.column(col, width=width, stretch=False)
+            self.tree.column(col, width=width, stretch=col == 'Details')
         vertical = ttk.Scrollbar(table, command=self.tree.yview)
         horizontal = ttk.Scrollbar(table, orient='horizontal', command=self.tree.xview)
         self.tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
@@ -268,9 +285,9 @@ class OvernightWindow:
 
     @property
     def active(self):
-        return self.starting or bool(self.state and (self.state['mode'] != 'ended' or
-                                                       any(t.get('action') and not t['action'].get('error')
-                                                           for t in self.state['tracks'])))
+        return self.starting or bool(not self.closed and self.state and (
+            self.state['mode'] != 'ended' or
+            any(t.get('action') and not t['action'].get('error') for t in self.state['tracks'])))
 
     def show(self):
         self.window.deiconify()
@@ -288,34 +305,76 @@ class OvernightWindow:
                 if name == 'catalog':
                     self.set_catalog(*data)
                 elif name == 'snapshot':
+                    if data and (not self.state or self.state['id'] != data['id']):
+                        self.set_fields(data['settings'])
+                        self.application.set(AUTOMATIC if data['automatic'] else REVIEW)
+                    elif not data:
+                        self.set_fields(asdict(saved_settings(sync.config_load())))
+                        self.application.set(REVIEW)
                     self.starting = False
                     self.state = data
                     self.refresh()
                 elif name == 'closed':
-                    self.banner.set('Overnight worker closed')
+                    self.closed = True
+                    self.update_buttons()
                 else:
                     self.starting = False
-                    self.banner.set(data)
+                    self.show_error(data)
                     self.update_buttons()
         except Empty:
             pass
         self.window.after(150, self.poll)
 
+    def set_fields(self, values):
+        for key, _, _, units in FIELDS:
+            value = values[key] / units
+            self.fields[key].set(str(int(value)) if value.is_integer() else repr(value))
+
+    def read_settings(self):
+        values = {}
+        for key, label, convert, units in FIELDS:
+            try:
+                values[key] = convert(self.fields[key].get()) * units
+            except ValueError:
+                raise ValueError(f'Enter a valid value for {label.lower()}.') from None
+        return Settings(**values)
+
+    def persist_settings(self, settings):
+        cfg = sync.config_load()
+        cfg[SETTINGS_KEY] = asdict(settings)
+        sync.config_save(cfg)
+
+    def show_error(self, message):
+        self.input_error = message
+        self.banner.set(message)
+
+    def configure(self):
+        try:
+            settings = self.read_settings()
+            self.persist_settings(settings)
+            if self.state:
+                self.controller.send('configure', settings)
+            self.input_error = ''
+            self.banner.set('Session settings saved')
+        except (OSError, ValueError) as exc:
+            self.show_error(str(exc))
+
     def set_catalog(self, tracks, sessions):
         self.catalog, self.sessions = tracks, sessions
         names = sorted({p for track in tracks for p in track['playlists']})
         previous = set(self.selected_scope())
+        self.scope.configure(state='normal')
         self.scope.delete(0, 'end')
         for index, name in enumerate(names):
             self.scope.insert('end', name)
             if name in previous:
                 self.scope.selection_set(index)
+        self.scope.configure(state='disabled' if self.all_tracks.get() else 'normal')
         self.history.configure(values=[f'{datetime.fromtimestamp(started):%Y-%m-%d %H:%M} · {identifier[:6]}'
                                        for identifier, started, _ in sessions])
         if sessions:
             self.history.current(0)
         if not self.state:
-            self.banner.set('Double-click a track to include or exclude it')
             self.refresh()
 
     def selected_scope(self):
@@ -332,34 +391,36 @@ class OvernightWindow:
 
     def refresh(self):
         if self.state:
-            self.setup.pack_forget()
+            self.selection.grid_remove()
+            self.safety_box.configure(state='disabled')
             now = time.time()
             state = self.state
             tracks = state['tracks']
             counts = Counter(t['status'] for t in tracks)
-            self.banner.set(state.get('backend_error') or state['mode'].capitalize())
-            runtime = state.get('ended', now) - state['window_start']
-            left = state['ends'] - now if state['mode'] in ('running', 'paused') else 0
-            unavailable = sum(t['status'] == 'paused' and t.get('search_result', '').startswith('No matching')
-                              for t in tracks)
-            self.summary.set(f'{state.get("eligible_count", len(tracks))} eligible · {len(tracks)} selected · '
-                             f'{counts["upgraded"]} upgraded · {counts["review"]} awaiting approval · '
-                             f'{counts["downloading"]} downloading · {counts["queued"]} queued · '
-                             f'{sum(bool(t.get("search")) for t in tracks)} searching · {counts["verifying"]} verifying · '
-                             f'{counts["failed"]} failed · {unavailable} unavailable · {counts["paused"]} paused · '
-                             f'{duration(runtime)} elapsed · {duration(left)} remaining')
-            rows = {t['id']: track_values(t) for t in tracks}
+            mode = state['mode']
+            message = ('Saved session · Resume to reconnect' if state['awaiting_resume'] else
+                       state.get('backend_error') or MODE[mode])
+            self.banner.set(self.input_error or message)
+            left = state['ends'] - now if mode in ('running', 'paused') else 0
+            outcome = (f'{counts["upgraded"]} upgraded · {counts["review"]} ready for review · '
+                       f'{counts["failed"]} failed · {counts["deferred"]} deferred · {counts["canceled"]} canceled')
+            progress = (f'{len(tracks)} selected · {counts["searching"]} searching · {counts["waiting"]} waiting · '
+                        f'{counts["downloading"]} downloading · {counts["verifying"]} verifying')
+            clock = f' · {duration(left)} remaining' if mode in ('running', 'paused') else ''
+            self.summary.set(f'{progress}\n{outcome}{clock}')
+            rows = {t['id']: track_values(t, now, state['settings']) for t in tracks}
         else:
-            self.setup.pack(fill='x', pady=6, after=self.setup.master.winfo_children()[0])
+            self.selection.grid()
+            self.safety_box.configure(state='readonly')
             tracks = self.scope_tracks()
             selected = sum(t['path'] not in self.hidden_tracks for t in tracks)
+            self.banner.set(self.input_error or 'Double-click a track or press Space to include or exclude it')
             self.summary.set(f'{len(tracks)} eligible · {selected} selected')
             rows = {}
             for track in tracks:
                 item, path = track['item'], track['path']
                 flag = 'Excluded' if path in self.hidden_tracks else 'Included'
-                rows[path] = (f'{item["artist"]} – {item["title"]}', 'YouTube fallback', 'MP3 320 kbps + spectral gain',
-                              flag, '', '', '', '', '', '', '', '', '', ', '.join(track['playlists']))
+                rows[path] = (item['artist'], item['title'], flag, '', '', '', '', '', '', ', '.join(track['playlists']))
         for key in self.rows.keys() - rows.keys():
             self.tree.delete(key)
         for key, values in rows.items():
@@ -379,22 +440,25 @@ class OvernightWindow:
     def update_buttons(self, _event=None):
         mode = self.state['mode'] if self.state else ''
         track = self.selected_track() or {}
-        self.load.configure(state='disabled' if self.active or not self.sessions else 'normal')
-        self.new.configure(state='normal' if mode == 'ended' else 'disabled')
-        enabled = {'Start': not mode and bool(self.scope_tracks()),
-                   'Pause': mode == 'running', 'Resume': mode in ('paused', 'ended') and bool(self.state and any(
-                       t['status'] not in ('upgraded', 'review', 'cancelled', 'failed', 'rolled back')
-                       for t in self.state['tracks'])),
+        available = not (self.starting or self.closed or self.closing)
+        self.load.configure(state='normal' if available and not self.active and self.sessions else 'disabled')
+        self.new.configure(state='normal' if available and mode == 'ended' else 'disabled')
+        self.apply_settings.configure(state='normal' if available and mode != 'stopping' else 'disabled')
+        enabled = {'Start': not mode and any(t['path'] not in self.hidden_tracks for t in self.scope_tracks()),
+                   'Pause': mode == 'running',
+                   'Resume': mode in ('paused', 'ended') and self.state and any(
+                       t['status'] in ('pending', 'paused', 'searching', 'waiting', 'downloading', 'verifying')
+                       for t in self.state['tracks']),
                    'Stop': mode in ('running', 'paused', 'draining'),
                    'Review Upgrades': self.state and any(t['status'] in ('review', 'upgraded') for t in self.state['tracks']),
-                   'Candidates': bool(track), 'Cancel Track': self.active and track.get('status') in (
-                       'pending', 'searching', 'queued', 'interrupted', 'connecting', 'downloading', 'paused'),
-                   'Save Report': bool(self.state), 'Reports Folder': bool(self.state and self.state.get('report'))}
+                   'Cancel Track': self.active and track.get('status') in (
+                       'pending', 'searching', 'waiting', 'downloading', 'paused'),
+                   'Reports Folder': bool(self.state and self.state.get('report'))}
         for label, button in self.buttons.items():
-            button.configure(state='normal' if enabled[label] else 'disabled')
+            button.configure(state='normal' if available and enabled[label] else 'disabled')
 
     def toggle_track(self, event):
-        if self.state:
+        if self.state or self.starting:
             return
         key = self.tree.identify_row(event.y) if event.type == self.tk.EventType.ButtonPress else self.tree.focus()
         if key:
@@ -406,66 +470,56 @@ class OvernightWindow:
             self.banner.set('Finish the current download before starting overnight work')
             return
         try:
-            settings = {}
-            for key, _, convert in FIELDS:
-                value = convert(self.fields[key].get())
-                settings[key] = value * 60 if key in MINUTE_FIELDS else value / 100 if key == 'switch_fraction' else value
-            settings = Settings(**settings, finish_active=self.finish_active.get(),
-                                automatic=self.application.get() == 'Automatically apply safe upgrades')
+            settings = self.read_settings()
             tracks = [t for t in self.scope_tracks() if t['path'] not in self.hidden_tracks]
             if not tracks:
                 raise ValueError('Select at least one eligible track')
+            self.persist_settings(settings)
             scope = ['All eligible tracks'] if self.all_tracks.get() else self.selected_scope()
+            self.input_error = ''
             self.starting = True
-            self.controller.send('start', tracks, scope, settings, self.endpoint.get().strip(), len(self.scope_tracks()))
-        except ValueError as exc:
-            self.banner.set(str(exc))
+            self.banner.set('Preparing overnight session…')
+            self.update_buttons()
+            self.controller.send('start', tracks, scope, settings, len(self.scope_tracks()),
+                                 self.application.get() == AUTOMATIC)
+        except (OSError, ValueError) as exc:
+            self.show_error(str(exc))
 
     def resume(self):
-        if self.can_run():
-            self.starting = True
-            self.controller.send('resume')
-        else:
+        if self.starting or not self.can_run():
             self.banner.set('Finish the current download before resuming overnight work')
+            return
+        try:
+            settings = self.read_settings()
+            self.persist_settings(settings)
+            self.input_error = ''
+            self.starting = True
+            self.update_buttons()
+            self.controller.send('resume', settings)
+        except (OSError, ValueError) as exc:
+            self.show_error(str(exc))
 
     def load_session(self):
         if self.starting or not self.can_run():
             return
         index = self.history.current()
         if index >= 0:
+            self.input_error = ''
             self.starting = True
+            self.update_buttons()
             self.controller.send('load', self.sessions[index][0])
+
+    def new_session(self):
+        self.hidden_tracks.clear()
+        self.input_error = ''
+        self.starting = True
+        self.update_buttons()
+        self.controller.send('new')
 
     def cancel_track(self):
         track = self.selected_track()
         if track:
             self.controller.send('cancel', track['id'])
-
-    def candidates(self):
-        track = self.selected_track()
-        if not track:
-            return
-        window = self.tk.Toplevel(self.window)
-        window.title('Soulseek candidates')
-        window.geometry('850x455')
-        op = track.get('transfer', {})
-        explanation = op.get('selection') or track.get('search_result') or track['reason']
-        self.ttk.Label(window, text=explanation, wraplength=760).pack(anchor='w', padx=8, pady=8)
-        choices = track['alternatives']
-        listing = self.tk.Listbox(window, exportselection=False)
-        listing.pack(fill='both', expand=True, padx=8)
-        for choice in choices:
-            rating = choice['estimate']
-            listing.insert('end', f'{choice["peer"]} · {choice["file"]} · {rating["reason"]}')
-        attempts = self.tk.StringVar(value='\n'.join(f'{a["peer"]}: {a.get("reason", a.get("result", "in progress"))}'
-                                                    for a in track['attempts'][-4:]))
-        self.ttk.Label(window, textvariable=attempts, wraplength=780).pack(anchor='w', padx=8, pady=8)
-        def choose():
-            selected = listing.curselection()
-            if selected:
-                self.controller.send('choose', track['id'], choices[selected[0]]['key'])
-                window.destroy()
-        self.ttk.Button(window, text='Use Selected Candidate', command=choose).pack(pady=6)
 
     def review(self):
         window = self.tk.Toplevel(self.window)
@@ -476,7 +530,7 @@ class OvernightWindow:
         listing.pack(fill='both', expand=True, padx=8, pady=8)
         for track in rows:
             item = track['item']
-            listing.insert('end', f'{item["artist"]} – {item["title"]} · {track["status"]}')
+            listing.insert('end', f'{item["artist"]} – {item["title"]} · {STATUS[track["status"]]}')
         detail = self.tk.StringVar(value='Select a track. You can audition the MP3 in its staging folder.')
         self.ttk.Label(window, textvariable=detail, wraplength=740).pack(anchor='w', padx=8, pady=8)
         def picked():

@@ -10,7 +10,7 @@ import overnight_audio as audio
 import overnight_library as library
 import overnight_upgrade as overnight
 import soulseek_dj_sync as sync
-from test_overnight_upgrade import candidate
+from test_overnight_upgrade import Daemon, candidate
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg and FFprobe are required')
@@ -23,15 +23,19 @@ class OvernightLibraryTests(unittest.TestCase):
         cls.original = root / 'reference.mp3'
         cls.good = root / 'Artist - Title.flac'
         cls.transcode = root / 'transcode.flac'
+        cover = root / 'cover.ppm'
+        cover.write_bytes(b'P6\n8 8\n255\n' + b'\xff\x00\x00' * 64)
         for cutoff, path in ((16000, cls.original), (21000, cls.good)):
             graph = ('anoisesrc=r=48000:d=6:seed=412:amplitude=0.5[noise];'
                      f'sinc=r=48000:lp={cutoff}:lptaps=2047[ir];'
                      '[noise][ir]afir=gtype=none,pan=stereo|c0=c0|c1=-0.8*c0[out]')
             args = (['-c:a', 'libmp3lame', '-b:a', '320k', '-metadata', 'artist=Original Artist',
                      '-metadata', 'title=Original Title', '-metadata', 'album=Original Album',
-                     '-metadata', 'DJNotes=Keep these custom tags'] if cutoff == 16000 else ['-c:a', 'flac'])
+                     '-metadata', 'DJNotes=Keep these custom tags', '-map', '0:v:0', '-c:v', 'mjpeg',
+                     '-disposition:v', 'attached_pic'] if cutoff == 16000 else ['-c:a', 'flac'])
+            inputs = ['-i', str(cover)] if cutoff == 16000 else []
             subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-filter_complex_threads', '1',
-                            '-filter_complex', graph, '-map', '[out]', '-t', '6', *args, str(path)],
+                            *inputs, '-filter_complex', graph, '-map', '[out]', '-t', '6', *args, str(path)],
                            check=True, timeout=20)
         subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(cls.original),
                         '-c:a', 'flac', str(cls.transcode)], check=True, timeout=20)
@@ -73,6 +77,7 @@ class OvernightLibraryTests(unittest.TestCase):
         self.track['action'] = {'kind': 'apply', 'token': 'apply-1', 'previous': self.track['fingerprint']}
         start, _ = library.tag_bounds(self.path)
         original_tags = self.path.read_bytes()[:start]
+        self.assertIn(b'APIC', original_tags)
         playlist = {'name': 'Saved', 'url': 'playlist-id'}
         sync.ensure_tables()
         sync.remember_selection(playlist, self.track['item'], self.path, 'normal', True)
@@ -103,3 +108,31 @@ class OvernightLibraryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'changed'):
             library.apply(self.track, lambda: None)
         self.assertEqual(self.path.read_bytes(), b'edited by DJ')
+
+    def test_automatic_session_applies_only_after_verification(self):
+        candidate_file = candidate(seconds=6, size=self.good.stat().st_size)
+        daemon = Daemon()
+        daemon.result = [candidate_file]
+        store = overnight.Store(self.stage)
+        state = overnight.create_session([self.track], ['Library'], overnight.Settings(),
+                                         'http://127.0.0.1:5030', 1000, automatic=True)
+        scheduler = overnight.Scheduler(store, state, self.cfg, backend=daemon, clock=lambda: 1005)
+        self.addCleanup(scheduler.close)
+        scheduler.tick()
+        scheduler.tick()
+        track = state['tracks'][0]
+        operation = track['transfer']
+        incoming = Path(operation['stage']) / self.good.name
+        shutil.copy2(self.good, incoming)
+        daemon.terminal(operation['job'], downloadSource='Soulseek', resolvedUsername=candidate_file.username,
+                        resolvedFilename=candidate_file.share_path, downloadPath=str(incoming))
+        scheduler.tick()
+        self.assertEqual(track['status'], 'verifying')
+        self.assertEqual(library.digest(self.path), library.digest(self.original))
+        scheduler.tick()
+        _, work = scheduler.verifying
+        work.result(timeout=30)
+        scheduler.tick()
+        self.assertEqual(track['status'], 'upgraded')
+        self.assertNotEqual(library.digest(self.path), library.digest(self.original))
+        self.assertEqual(library.digest(track['publication']['backup']), library.digest(self.original))

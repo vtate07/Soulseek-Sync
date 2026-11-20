@@ -9,7 +9,6 @@ from unittest.mock import patch
 import overnight_audio as audio
 import overnight_gui as gui
 import overnight_upgrade as overnight
-from overnight_ranking import estimate, observe_position, switch_worthwhile
 import soulseek_dj_sync as sync
 
 
@@ -26,6 +25,7 @@ class Daemon:
         self.submissions = 0
         self.cancellations = []
         self.lose_reply = False
+        self.delay_cancel = False
 
     def identity(self):
         return self.generation
@@ -49,7 +49,7 @@ class Daemon:
         return reply
 
     def results(self, job_id, query):
-        return copy.deepcopy(self.result)
+        return copy.deepcopy(self.result(query) if callable(self.result) else self.result)
 
     def download(self, source_job, share, folder):
         reply = self._add('song', self.snapshots[source_job]['summary']['workflowId'], source_job)
@@ -61,7 +61,8 @@ class Daemon:
 
     def cancel(self, job_id):
         self.cancellations.append(job_id)
-        self.terminal(job_id, 'Cancelled')
+        if not self.delay_cancel:
+            self.terminal(job_id, 'Cancelled')
 
     def terminal(self, job_id, outcome='Succeeded', **payload):
         self.snapshots[job_id]['summary'].update(terminalOutcome=outcome, lifecycleState='Terminal')
@@ -137,8 +138,21 @@ class OvernightTests(unittest.TestCase):
         self.assertIn('identity differs', audio.assess(item, candidate(share='Artist - Title (DJ Remix).flac'), 3))
         self.assertIn('longer', audio.assess(item, candidate(seconds=340), 3))
 
+    def transfer(self, scheduler):
+        self.tick(scheduler)
+        track = self.tick(scheduler)
+        return track, track['transfer']['job']
+
+    def progress(self, job, received):
+        self.daemon.snapshots[job]['payload'].update(transferState='InProgress', bytesTransferred=received)
+
+    def completed(self, track, filename='/staged'):
+        operation = track['transfer']
+        self.daemon.terminal(operation['job'], downloadSource='Soulseek', resolvedUsername=operation['peer'],
+                             resolvedFilename=operation['candidate']['share_path'], downloadPath=filename)
+
     @patch.object(audio, 'check_original', return_value={'duration': 240})
-    def test_reconcile_lost_submission_and_preserve_long_queue(self, _):
+    def test_reconcile_lost_submission_and_preserve_waiting_job(self, _):
         scheduler = self.start()
         self.tick(scheduler)
         self.daemon.lose_reply = True
@@ -146,24 +160,63 @@ class OvernightTests(unittest.TestCase):
         self.assertNotIn('job', track['transfer'])
         scheduler = self.open(self.store.latest())
         track = self.tick(scheduler)
-        self.assertEqual(track['status'], 'queued')
-        track = self.tick(scheduler, 3600)
-        self.assertEqual(track['status'], 'queued')
-        self.assertEqual(sum(job['summary']['kind'] == 'song' for job in self.daemon.snapshots.values()), 1)
+        job = track['transfer']['job']
+        self.tick(scheduler, 1700)
+        self.assertEqual(track['status'], 'waiting')
+        self.assertEqual(track['transfer']['job'], job)
+        self.assertEqual(self.daemon.submissions, 2)
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
-    def test_active_download_protected_by_byte_progress_and_drain(self, _):
-        scheduler = self.start(hours=.1)
-        self.tick(scheduler)
-        track = self.tick(scheduler)
-        job = track['transfer']['job']
+    def test_wait_measures_first_bytes_and_fallback_waits_for_cancellation(self, _):
+        self.daemon.result.append(candidate(peer='spare'))
+        self.daemon.delay_cancel = True
+        scheduler = self.start(candidate_wait=30)
+        track, job = self.transfer(scheduler)
+        self.daemon.snapshots[job]['payload'].update(transferState='InProgress', bytesTransferred=0)
+        self.tick(scheduler, 29)
+        self.assertEqual(track['status'], 'waiting')
+        self.assertFalse(self.daemon.cancellations)
+        self.tick(scheduler, 1)
+        self.assertEqual(self.daemon.cancellations, [job])
+        self.assertEqual(track['transfer']['job'], job)
+        self.tick(scheduler, 2)
+        self.assertEqual(len(track['attempts']), 1)
+        self.daemon.terminal(job, 'Cancelled')
+        self.tick(scheduler, 1)
+        self.assertEqual(track['transfer']['peer'], 'spare')
+        self.assertIn('first download bytes', track['attempts'][0]['reason'])
+        self.assertFalse(Path(track['attempts'][0]['stage']).exists())
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_permanent_failure_falls_back_immediately_and_exhaustion_defers(self, _):
+        self.daemon.result.append(candidate(peer='spare'))
+        scheduler = self.start()
+        track, job = self.transfer(scheduler)
+        self.daemon.snapshots[job]['summary']['failureReason'] = 'AllDownloadsFailed'
+        self.daemon.terminal(job, 'Failed')
+        self.tick(scheduler, 1)
+        self.assertEqual(track['transfer']['peer'], 'spare')
+        self.daemon.terminal(track['transfer']['job'], 'Failed')
+        for _ in range(10):
+            self.tick(scheduler)
+        self.assertEqual(track['status'], 'deferred')
+        self.assertEqual([a['peer'] for a in track['attempts']], ['peer', 'spare'])
+        self.assertFalse(self.daemon.cancellations)
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_active_download_protected_by_new_bytes_and_drain(self, _):
+        scheduler = self.start(hours=.1, candidate_wait=60)
+        track, job = self.transfer(scheduler)
         for size in (1, 2, 3):
-            self.daemon.snapshots[job]['payload'].update(transferState='InProgress', bytesTransferred=size)
-            track = self.tick(scheduler, 200)
+            self.progress(job, size)
+            self.tick(scheduler, 200 if size > 1 else 30)
             self.assertEqual(track['status'], 'downloading')
         self.assertEqual(scheduler.state['mode'], 'draining')
-        self.assertEqual(self.daemon.cancellations, [])
-        self.tick(scheduler, 300)
+        self.assertFalse(self.daemon.cancellations)
+        self.progress(job, 2)  # A regressed byte count cannot extend the inactivity deadline.
+        self.tick(scheduler, 100)
+        self.progress(job, 3)
+        self.tick(scheduler, 200)
         self.assertEqual(self.daemon.cancellations, [job])
         self.tick(scheduler)
         self.assertIn('inactivity', track['reason'])
@@ -172,181 +225,297 @@ class OvernightTests(unittest.TestCase):
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_candidate_quality_rejection_can_try_another(self, _):
         self.daemon.result.append(candidate(peer='spare'))
+
         def verifier(track, share, *args):
             if share.username == 'peer':
                 raise ValueError('Spectral cutoff')
             return {'quality': 'Passed', 'staged': str(self.root / 'verified.mp3')}
+
         scheduler = self.start(verifier=verifier)
-        self.tick(scheduler)
-        track = self.tick(scheduler)
+        track, _ = self.transfer(scheduler)
         for peer in ('peer', 'spare'):
-            op = track['transfer']
-            self.assertEqual(op['peer'], peer)
-            self.daemon.terminal(op['job'], downloadSource='Soulseek', resolvedUsername=peer,
-                                 resolvedFilename=op['candidate']['share_path'], downloadPath='/staged')
+            self.assertEqual(track['transfer']['peer'], peer)
+            self.completed(track)
             self.tick(scheduler)
+            self.assertEqual(track['status'], 'verifying')
             self.tick(scheduler)
-            scheduler.verifying[track['id']].result(timeout=1) if peer == 'spare' else None
+            _, future = scheduler.verifying
             if peer == 'peer':
                 with self.assertRaisesRegex(ValueError, 'Spectral cutoff'):
-                    scheduler.verifying[track['id']].result(timeout=1)
+                    future.result(timeout=1)
+            else:
+                future.result(timeout=1)
             self.tick(scheduler)
         self.assertEqual(track['status'], 'review')
         self.assertEqual([a['result'] for a in track['attempts']], ['rejected', 'verified'])
         self.assertEqual(self.original.read_bytes(), b'original')
 
+    def test_ranking_uses_match_quality_slot_and_speed(self):
+        shares = [candidate(peer='weak', score=.86, free_slot=True, upload_speed=10),
+                  candidate(peer='waiting', score=1, free_slot=False, upload_speed=5),
+                  candidate(peer='mp3', share='Artist - Title.mp3', score=1, free_slot=True),
+                  candidate(peer='slow', score=1, free_slot=True, upload_speed=1),
+                  candidate(peer='fast', score=1, free_slot=True, upload_speed=2)]
+        ordered = sorted(shares, key=lambda share: sync.candidate_rank(share, quality_upgrade=True))
+        self.assertEqual([share.username for share in ordered], ['fast', 'slow', 'waiting', 'mp3', 'weak'])
 
-    def test_completion_ranking_and_unknowns(self):
-        def peer(length, kilobytes):
-            return candidate(queue_length=length, free_slot=False, size=30_000_000,
-                             upload_speed=kilobytes * 1000 / 1048576, score=1)
-        estimates = [estimate(peer(length, speed), self.now, {}, self.now)
-                     for length, speed in ((2, 20), (6, 500), (12, 5000))]
-        self.assertLess(estimates[1].adjusted, estimates[0].adjusted)
-        self.assertLess(estimates[0].adjusted, estimates[2].adjusted)
-        unknown = estimate(candidate(), self.now, {}, self.now)
-        self.assertIsNone(unknown.wait)
-        self.assertIsNone(unknown.transfer)
-        self.assertGreater(unknown.total, 0)
-        stale = estimate(peer(2, 20), self.now - 901, {}, self.now)
-        self.assertIsNone(stale.wait)
-        self.assertIsNone(stale.transfer)
-
-    def test_queue_observations_update_eta_and_switch_gates(self):
-        peer = {}
-        op = {'submitted': self.now}
-        observe_position(op, 24, peer, self.now)
-        observe_position(op, 20, peer, self.now + 300)
-        observe_position(op, 16, peer, self.now + 600)
-        self.assertEqual(peer['seconds_per_position']['count'], 2)
-        self.assertAlmostEqual(op['seconds_per_position'], 75)
-        cand = candidate(size=30_000_000, upload_speed=.5, score=1, free_slot=True)
-        current = estimate(cand, self.now, peer, self.now + 600, current=op)
-        faster = estimate(cand, self.now, {}, self.now + 600)
-        self.assertEqual(current.wait, 15 * 75)
-        settings = overnight.Settings()
-        self.assertTrue(switch_worthwhile(current, faster, settings))
-        self.assertFalse(switch_worthwhile(current, faster, overnight.Settings(switch_seconds=1200)))
-        observe_position(op, 4, peer, self.now + 900)
-        current = estimate(cand, self.now, peer, self.now + 900, current=op)
-        self.assertFalse(switch_worthwhile(current, faster, settings))
+    def distinct_songs(self, *peers):
+        tracks, candidates = [], {}
+        for index, peer in enumerate(peers):
+            title = f'Title {index}'
+            path = self.root / f'{index}.mp3'
+            path.write_bytes(b'original')
+            tracks.append({**self.track, 'path': str(path), 'fingerprint': sync.fingerprint(path),
+                           'item': {**self.track['item'], 'title': title, 'uri': f'song:{index}'}})
+            candidates[title.casefold()] = [candidate(peer=peer, share=f'Artist - {title}.flac')]
+        self.daemon.result = lambda query: next((shares for title, shares in candidates.items() if title in query), [])
+        return tracks
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
-    def test_switch_waits_for_terminal_cancellation_and_cools_down(self, _):
-        self.daemon.result = [candidate(peer='original', free_slot=False, upload_speed=1, size=30_000_000)]
-        scheduler = self.start(monitor=30, reevaluate=120, switch_seconds=900)
-        self.tick(scheduler)
-        track = self.tick(scheduler)
-        original = track['transfer']['job']
-        self.daemon.snapshots[original]['payload']['queuePosition'] = 30
-        self.tick(scheduler)
-        self.daemon.result.append(candidate(peer='alternate', free_slot=True, upload_speed=1, size=30_000_000))
-        self.daemon.snapshots[original]['payload']['queuePosition'] = 28
-        self.tick(scheduler, 120)
-        self.tick(scheduler)
-        self.daemon.snapshots[original]['payload']['queuePosition'] = 27
-        self.tick(scheduler, 120)
-        self.assertEqual(self.daemon.cancellations, [original])
-        self.assertEqual(track['transfer']['job'], original)
-        self.tick(scheduler)
-        self.assertEqual(track['attempts'][0]['result'], 'switched')
-        self.assertEqual(track['transfer']['peer'], 'alternate')
-        self.assertGreater(track['attempts'][0]['retry_at'], self.now)
-
-    @patch.object(audio, 'check_original', return_value={'duration': 240})
-    def test_simultaneous_queues_and_peer_admission(self, _):
-        tracks = [{**self.track, 'item': {**self.track['item'], 'uri': f'song:{index}'}} for index in range(4)]
-        self.daemon.result = [candidate(peer='same', free_slot=False, upload_speed=1, size=2_000_000)]
-        scheduler = self.start(tracks=tracks, queued=2, active=1, per_peer=1)
+    def test_peer_cap_does_not_block_independent_songs(self, _):
+        scheduler = self.start(tracks=self.distinct_songs('same', 'Same', 'SAME', 'other'), concurrent_songs=4)
+        tracks = scheduler.state['tracks']
         for _ in range(10):
             self.tick(scheduler)
-        self.assertEqual(sum(bool(t.get('transfer')) for t in scheduler.state['tracks']), 1)
-        self.daemon.result = [candidate(peer='different', free_slot=False, upload_speed=1, size=2_000_000)]
-        for _ in range(10):
-            self.tick(scheduler, 200)
-        connected = [t['transfer']['peer'] for t in scheduler.state['tracks'] if t.get('transfer')]
-        self.assertCountEqual(connected, ['same', 'different'])
-        self.assertEqual(sum(bool(t.get('transfer')) for t in scheduler.state['tracks']), 2)
-
+        self.assertEqual([t.get('transfer', {}).get('peer') for t in tracks], ['same', 'Same', None, 'other'])
+        job = tracks[0]['transfer']['job']
+        self.progress(job, 42)
+        self.tick(scheduler)
+        self.assertEqual(tracks[0]['status'], 'downloading')
+        self.assertEqual(tracks[3]['status'], 'waiting')
+        self.daemon.terminal(job, 'Failed')
+        self.tick(scheduler)
+        self.assertEqual(tracks[2]['transfer']['peer'], 'SAME')
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
-    def test_active_admission_and_one_transfer_for_same_song(self, _):
-        tracks = [self.track, copy.deepcopy(self.track),
-                  {**self.track, 'item': {**self.track['item'], 'uri': 'song:other'}}]
-        self.daemon.result = [candidate(peer='free', free_slot=True, upload_speed=1, size=2_000_000)]
-        scheduler = self.start(tracks=tracks, queued=10, active=1)
-        self.tick(scheduler)
-        track = self.tick(scheduler)
-        job = track['transfer']['job']
-        self.daemon.snapshots[job]['payload'].update(transferState='InProgress', bytesTransferred=50)
-        for _ in range(8):
+    def test_one_outstanding_attempt_for_duplicate_song(self, _):
+        tracks = self.distinct_songs('same', 'other')
+        tracks[1]['item']['uri'] = tracks[0]['item']['uri']
+        scheduler = self.start(tracks=tracks)
+        for _ in range(6):
             self.tick(scheduler)
-        self.assertEqual(track['status'], 'downloading')
-        self.assertEqual(sum(bool(t.get('transfer')) for t in scheduler.state['tracks']), 1)
+        self.assertEqual(self.daemon.submissions, 2)
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
-    def test_pause_resume_and_peer_stats_survive_new_session(self, _):
-        self.daemon.result = [candidate(free_slot=False)]
-        scheduler = self.start(monitor=15)
+    def test_live_concurrency_changes_only_gate_admission(self, _):
+        scheduler = self.start(tracks=self.distinct_songs('one', 'two', 'three', 'four'), concurrent_songs=1)
+        tracks = scheduler.state['tracks']
+        self.transfer(scheduler)
+        for _ in range(3):
+            self.tick(scheduler)
+        self.assertEqual([t['status'] for t in tracks], ['waiting', 'pending', 'pending', 'pending'])
+        scheduler.configure(overnight.Settings(concurrent_songs=3))
+        for _ in range(4):
+            self.tick(scheduler)
+        jobs = [t['transfer']['job'] for t in tracks[:3]]
+        scheduler.configure(overnight.Settings(concurrent_songs=1))
         self.tick(scheduler)
-        track = self.tick(scheduler)
-        job = track['transfer']['job']
-        self.daemon.snapshots[job]['payload']['queuePosition'] = 20
+        self.assertEqual([t['transfer']['job'] for t in tracks[:3]], jobs)
+        self.assertFalse(self.daemon.cancellations)
+        self.daemon.terminal(jobs[1], 'Failed')
         self.tick(scheduler)
+        self.assertEqual(tracks[3]['status'], 'pending')
+        self.assertEqual(self.store.latest()['settings']['concurrent_songs'], 1)
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_live_wait_and_inactivity_use_original_timestamps(self, _):
+        self.daemon.result.append(candidate(peer='spare'))
+        scheduler = self.start(candidate_wait=60, inactivity=60)
+        track, job = self.transfer(scheduler)
+        submitted = track['transfer']['submitted']
+        self.tick(scheduler, 40)
+        scheduler.configure(overnight.Settings(candidate_wait=120, inactivity=60))
+        self.tick(scheduler, 30)
+        self.assertEqual(track['transfer']['submitted'], submitted)
+        self.assertFalse(self.daemon.cancellations)
+        scheduler.configure(overnight.Settings(candidate_wait=69, inactivity=60))
+        self.tick(scheduler, 0)
+        self.assertEqual(self.daemon.cancellations, [job])
+        self.tick(scheduler)
+        next_job = track['transfer']['job']
+        self.progress(next_job, 1)
+        self.tick(scheduler)
+        last = track['transfer']['last_progress']
+        self.tick(scheduler, 40)
+        scheduler.configure(overnight.Settings(candidate_wait=69, inactivity=120))
+        self.tick(scheduler, 30)
+        self.assertEqual(track['transfer']['last_progress'], last)
+        self.assertEqual(self.daemon.cancellations, [job])
+        scheduler.configure(overnight.Settings(candidate_wait=69, inactivity=69))
+        self.tick(scheduler, 0)
+        self.assertEqual(self.daemon.cancellations, [job, next_job])
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_live_duration_expires_waiting_jobs_and_drains_active(self, _):
+        scheduler = self.start(tracks=self.distinct_songs('one', 'two'), hours=1)
+        tracks = scheduler.state['tracks']
+        self.transfer(scheduler)
+        self.tick(scheduler)
+        jobs = [t['transfer']['job'] for t in tracks]
+        self.progress(jobs[0], 1)
+        self.tick(scheduler)
+        started = scheduler.state['started']
+        scheduler.configure(overnight.Settings(hours=15 / 3600))
+        self.assertEqual(scheduler.state['ends'], started + 15)
+        self.tick(scheduler)
+        self.assertEqual(scheduler.state['mode'], 'draining')
+        self.assertEqual(self.daemon.cancellations, [jobs[1]])
+        self.assertEqual(tracks[0]['status'], 'downloading')
+        self.tick(scheduler)
+        self.assertEqual(tracks[1]['status'], 'paused')
+        scheduler.configure(overnight.Settings(hours=2))
+        self.tick(scheduler)
+        self.assertEqual(scheduler.state['mode'], 'running')
+        self.assertEqual(scheduler.state['ends'], started + 7200)
+        self.assertEqual(tracks[0]['transfer']['job'], jobs[0])
+
+    def test_validation_and_gui_settings_persistence(self):
+        for settings in ({'candidate_wait': 0}, {'candidate_wait': float('nan')}, {'hours': 200},
+                         {'hours': True}, {'inactivity': -5}, {'inactivity': float('inf')},
+                         {'concurrent_songs': 1.5}, {'concurrent_songs': False}, {'concurrent_songs': 101}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                overnight.Settings(**settings)
+        settings = overnight.Settings(candidate_wait=600, concurrent_songs=33, hours=9, inactivity=600)
+        sync.config_save(self.cfg)
+        gui.OvernightWindow.persist_settings(None, settings)
+        saved = sync.config_load()
+        self.assertEqual(gui.saved_settings(saved), settings)
+        self.assertEqual(saved['playlists'], self.cfg['playlists'])
+        self.assertEqual(gui.saved_settings({overnight.SETTINGS_KEY: {'hours': -1}}), overnight.Settings())
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_pause_resume_stop_preserve_existing_job_and_report(self, _):
+        scheduler = self.start(tracks=self.distinct_songs('one', 'two'), concurrent_songs=1)
+        track, job = self.transfer(scheduler)
         scheduler.pause()
-        self.daemon.snapshots[job]['payload']['queuePosition'] = 16
         self.tick(scheduler, 300)
-        self.assertEqual(track['status'], 'queued')
+        self.assertEqual(track['status'], 'waiting')
         self.assertEqual(scheduler.state['mode'], 'paused')
-        self.assertEqual(self.store.peers()['peer']['seconds_per_position']['count'], 1)
         restarted = self.open(self.store.latest())
         restarted.resume()
         track = self.tick(restarted)
         self.assertEqual(track['transfer']['job'], job)
-        self.assertEqual(restarted.peers['peer']['seconds_per_position']['count'], 1)
         restarted.stop()
         self.tick(restarted)
         self.tick(restarted)
         self.assertEqual(restarted.state['mode'], 'ended')
+        self.assertEqual(track['status'], 'paused')
         self.assertTrue(Path(restarted.state['report']).is_file())
-        self.assertEqual(self.start().peers['peer']['seconds_per_position']['count'], 1)
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_restart_recovers_only_published_complete_file(self, _):
         self.daemon.result = [candidate(size=8)]
         scheduler = self.start()
-        self.tick(scheduler)
-        track = self.tick(scheduler)
+        track, _ = self.transfer(scheduler)
         stage = Path(track['transfer']['stage'])
-        (stage / 'Artist - Title.flac').write_bytes(b'complete')
+        final = stage / 'Artist - Title.flac'
+        (stage / 'Artist - Title.flac.incomplete').write_bytes(b'incomple')
+        final.write_bytes(b'complete')
         self.daemon.generation = 'daemon-2'
         self.daemon.snapshots.clear()
         restarted = self.open(self.store.latest())
         recovered = self.tick(restarted)
         self.assertEqual(recovered['status'], 'verifying')
-        self.assertEqual(Path(recovered['incoming']).read_bytes(), b'complete')
+        self.assertEqual(Path(recovered['incoming']), final)
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_partial_file_is_not_recovered_after_daemon_restart(self, _):
+        self.daemon.result = [candidate(size=8)]
+        scheduler = self.start()
+        track, _ = self.transfer(scheduler)
+        stage = Path(track['transfer']['stage'])
+        (stage / 'Artist - Title.flac.incomplete').write_bytes(b'incomple')
+        (stage / 'Artist - Title.flac').write_bytes(b'truncated')
+        self.daemon.generation = 'daemon-2'
+        self.daemon.snapshots.clear()
+        restarted = self.open(self.store.latest())
+        recovered = self.tick(restarted)
+        self.assertNotEqual(recovered['status'], 'verifying')
+        self.assertFalse(stage.exists())
+        self.assertEqual(recovered['attempts'][0]['result'], 'failed')
+        self.assertEqual(self.original.read_bytes(), b'original')
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_saved_session_waits_for_explicit_resume_after_app_restart(self, _):
+        scheduler = self.start(hours=.1)
+        _, job = self.transfer(scheduler)
+        scheduler.stop()
+        restarted = self.open(self.store.latest())
+        restarted.restore()
+        self.tick(restarted, 400)
+        self.assertEqual(restarted.state['mode'], 'paused')
+        self.assertTrue(restarted.snapshot()['awaiting_resume'])
+        self.assertFalse(self.daemon.cancellations)
+        restarted.resume()
+        self.tick(restarted, 0)
+        self.assertEqual(restarted.state['ends'], self.now + 360)
+        self.assertEqual(restarted.state['tracks'][0]['transfer']['job'], job)
+
+    def test_missing_verified_stage_returns_unfinished_song_to_work(self):
+        scheduler = self.start()
+        track = scheduler.state['tracks'][0]
+        track.update(status='review', verified={'staged': str(self.root / 'missing.mp3')},
+                     attempts=[{'key': 'peer/file', 'result': 'verified'}])
+        scheduler.restore()
+        self.assertEqual(track['status'], 'paused')
+        self.assertNotIn('verified', track)
+        self.assertEqual(track['attempts'][0]['result'], 'staging missing')
+        scheduler.resume()
+        self.assertEqual(track['status'], 'pending')
+        self.assertEqual(self.original.read_bytes(), b'original')
+
+    def test_legacy_checkpoints_keep_jobs_and_review_artifacts(self):
+        scheduler = self.start()
+        legacy = copy.deepcopy(scheduler.state)
+        legacy.update(version=1, settings={'queued': 17, 'inactivity': 99, 'hours': 10, 'automatic': True,
+                                          'switch_fraction': .3, 'active': 5, 'tolerance': 4})
+        track = legacy['tracks'][0]
+        attempt = {'key': 'peer/file', 'job': 'job-id', 'sample_bytes': 12, 'position': 30,
+                   'backend': 'daemon-1', 'cancel_result': 'switched', 'cancel_reason': 'Predicted improvement'}
+        track.update(status='queued', transfer=attempt, attempts=[attempt])
+        review = copy.deepcopy(track)
+        review.update(status='review', verified={'staged': '/example/verified.mp3'})
+        legacy['tracks'].append(review)
+        with self.store.connect() as db, db:
+            db.execute('CREATE TABLE peers(name TEXT, metrics TEXT)')
+            db.execute("INSERT INTO peers VALUES ('peer','saved history')")
+        self.store.save(legacy)
+        restored = self.store.latest()
+        self.assertEqual(restored['settings'], {'candidate_wait': 1800, 'concurrent_songs': 17,
+                                                'hours': 10, 'inactivity': 99})
+        self.assertTrue(restored['automatic'])
+        self.assertEqual(restored['tolerance'], 4)
+        self.assertEqual(restored['tracks'][0]['status'], 'waiting')
+        self.assertEqual(restored['tracks'][0]['transfer']['job'], 'job-id')
+        self.assertEqual(restored['tracks'][0]['transfer']['bytes'], 12)
+        self.assertNotIn('position', restored['tracks'][0]['transfer'])
+        self.assertNotIn('cancel_reason', restored['tracks'][0]['transfer'])
+        self.assertEqual(restored['tracks'][0]['candidate_backend'], 'daemon-1')
+        self.assertEqual(restored['tracks'][1]['verified'], review['verified'])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT metrics FROM peers').fetchone(), ('saved history',))
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_individual_cancellation_keeps_other_tracks(self, _):
-        second = {**self.track, 'item': {**self.track['item'], 'uri': 'song:2'}}
-        self.daemon.result = [candidate(free_slot=False)]
-        scheduler = self.start(tracks=[self.track, second])
-        self.tick(scheduler)
-        track = self.tick(scheduler)
+        scheduler = self.start(tracks=self.distinct_songs('one', 'two'))
+        track, _ = self.transfer(scheduler)
         scheduler.command('cancel', track['id'])
         self.tick(scheduler)
         self.tick(scheduler)
-        self.assertEqual(track['status'], 'cancelled')
-        self.assertEqual(scheduler.state['tracks'][1]['status'], 'queued')
+        self.assertEqual(track['status'], 'canceled')
+        self.assertEqual(scheduler.state['tracks'][1]['status'], 'waiting')
         self.assertEqual(len(self.daemon.cancellations), 1)
 
-    def test_dashboard_formats_unknown_state_and_progress(self):
-        track = {**self.track, 'status': 'queued', 'reason': 'Remote queue',
-                 'attempts': [{}], 'next_search': self.now, 'transfer': {
-                     'peer': 'peer', 'bytes': 100, 'candidate': {'size': 500}}}
-        values = gui.track_values(track)
-        self.assertEqual(values[3:6], ('Queued', 'peer', 'Unknown'))
-        self.assertEqual(values[10], '20%')
+    def test_dashboard_displays_observed_progress_and_wait(self):
+        track = {**self.track, 'status': 'waiting', 'reason': 'Waiting for bytes', 'attempt_count': 1,
+                 'transfer': {'peer': 'peer', 'submitted': self.now - 24, 'bytes': 0, 'size': 500}}
+        settings = {'candidate_wait': 60}
+        values = gui.track_values(track, self.now, settings)
+        self.assertEqual(values[2:7], ('Waiting for download', 'peer', '0m 24s', '0m 36s', 1))
+        track['status'] = 'downloading'
+        track['transfer'].update(bytes=100, last_progress=self.now - 1, speed=1024)
+        values = gui.track_values(track, self.now, settings)
+        self.assertEqual(values[4:9], ('', '', 1, '1.0 KiB/s', '20%'))
 
     def test_controller_discovery_is_background_and_can_shut_down(self):
         running = threading.Event()
