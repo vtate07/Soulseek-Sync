@@ -96,6 +96,12 @@ python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" --help
 
 Only after confirming it works, optionally delete the two old helper scripts (`smart_sync.py`, `extended_mix_upgrader.py`). New report output is automatically rooted inside the project folder.
 
+## SoundCloud cross-platform matching
+
+`soundcloud_support.py` validates public sources and returns ordered playlist occurrences. `soundcloud_matches.py` adds the SoundCloud scan to the existing Finder plan and cache. It uses the shared artist, title, and named-version checks in `youtube_extended.py`, its yt-dlp request budget, and the Spotify PKCE flow and catalog search in `spotify_source.py`. Scan JSON stores metadata and local choices. OAuth credentials stay in the Spotify session and are never saved in the scan.
+
+Each platform records search completion separately. Interrupted or rate-limited searches retain the other provider’s results. Local sync rechecks approved equivalents and longer versions against the current SoundCloud identity before using them. The audit keeps the original SoundCloud URL and track ID, stores the match URL in the credits payload, and records audio provenance separately. The normal quality verification and Overnight eligibility rules then apply to the resulting file.
+
 ## Overnight Quality Upgrade
 
 Open the desktop window from the main GUI. The README covers automatic daemon startup, runtime settings and the review workflow. [Start a session](SOULSEEK_DJ_SYNC_README.md#start-a-session)
