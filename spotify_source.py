@@ -30,13 +30,19 @@ def _json(url, *, data=None, headers=None):
             return json.load(response)
     except (URLError, ValueError, TimeoutError) as exc:
         status = getattr(exc, 'code', None)
-        if status == 403:
+        retry = exc.headers.get('Retry-After', '') if status == 429 and exc.headers else ''
+        if status is not None:
+            exc.close()
+        if status == 429:
+            delay = f' after {retry} seconds' if retry.isdecimal() else ' later'
+            raise PlanError(f'Spotify rate limit reached. Resume Scan{delay}.') from None
+        if status == 403 and '/playlists/' in url:
             raise PlanError('Spotify denied playlist access. Sign in as the owner or a collaborator.') from None
         suffix = f' (HTTP {status})' if status else ''
         raise PlanError(f'Spotify request failed{suffix}. Check your connection and Spotify app settings.') from None
 
 
-def read_playlist(ident, client_id, limit, cancel, *, limit_from_end=False):
+def authorize(client_id, cancel, *, scope=''):
     from youtube_extended import PlanError, _check
 
     client_id = client_id.strip()
@@ -76,7 +82,7 @@ def read_playlist(ident, client_id, limit, cancel, *, limit_from_end=False):
         _check(cancel)
         webbrowser.open('https://accounts.spotify.com/authorize?' + urlencode({
             'client_id': client_id, 'response_type': 'code', 'redirect_uri': redirect,
-            'scope': 'playlist-read-private playlist-read-collaborative',
+            'scope': scope,
             'state': state, 'code_challenge_method': 'S256', 'code_challenge': challenge,
         }))
         deadline = time.monotonic() + 180
@@ -92,7 +98,13 @@ def read_playlist(ident, client_id, limit, cancel, *, limit_from_end=False):
     }).encode()).get('access_token')
     if not token:
         raise PlanError('Spotify did not issue an access token.')
-    headers = {'Authorization': f'Bearer {token}'}
+    return {'Authorization': f'Bearer {token}'}
+
+
+def read_playlist(ident, client_id, limit, cancel, *, limit_from_end=False):
+    from youtube_extended import PlanError, _check
+
+    headers = authorize(client_id, cancel, scope='playlist-read-private playlist-read-collaborative')
     base = f'https://api.spotify.com/v1/playlists/{ident}'
     title = _json(base + '?fields=name', headers=headers).get('name') or 'Spotify playlist'
     tail = limit if limit_from_end else None
@@ -114,3 +126,28 @@ def read_playlist(ident, client_id, limit, cancel, *, limit_from_end=False):
     if len(entries) > 5000:
         raise PlanError('Playlist exceeds 5000 entries. Enter a track count and scan again.')
     return title, list(entries)[:maximum]
+
+
+def search_tracks(query, headers):
+    from youtube_extended import PlanError
+
+    response = _json('https://api.spotify.com/v1/search?' + urlencode({
+        'q': query, 'type': 'track', 'limit': 10,
+    }), headers=headers)
+    items = (response.get('tracks') or {}).get('items')
+    if not isinstance(items, list):
+        raise PlanError('Spotify returned an incomplete track search. Resume Scan to retry.')
+    tracks = []
+    for track in items:
+        if (not isinstance(track, dict) or track.get('type') != 'track'
+                or track.get('is_playable') is False or track.get('restrictions')
+                or not re.fullmatch(r'[A-Za-z0-9]{22}', str(track.get('id') or ''))):
+            continue
+        artists = [a['name'] for a in (track.get('artists') or []) if isinstance(a, dict) and a.get('name')]
+        title = track.get('name')
+        duration = track.get('duration_ms')
+        if title and artists:
+            tracks.append({'id': track['id'], 'title': title, 'track': title, 'artists': artists,
+                           'seconds': duration / 1000 if type(duration) is int and duration > 0 else 0,
+                           'available': True})
+    return tracks

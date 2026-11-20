@@ -5,6 +5,8 @@ import re
 import threading
 from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
+import soundcloud_matches
+import soundcloud_support
 from spotify_source import playlist_id as spotify_playlist_id
 from youtube_extended import (DEFAULT_MIN_DURATION_INCREASE, MAX_DURATION_INCREASE, PlanError,
                               playlist_id as youtube_playlist_id, replacement_is_longer)
@@ -20,6 +22,8 @@ def video_url(video_id):
 
 
 def original_url(row):
+    if row.get('uri') and soundcloud_support.is_soundcloud_track(row['uri']):
+        return soundcloud_support.public_url(row['uri'])
     if row.get('video_id'):
         return video_url(row['video_id'])
     ident = row.get('spotify_track_id')
@@ -39,6 +43,9 @@ def playlist_url(value):
 
 
 def source_playlist_url(value):
+    value = str(value).strip()
+    if soundcloud_support.is_soundcloud_playlist(value):
+        return soundcloud_support.public_url(value)
     ident = spotify_playlist_id(value)
     return f'https://open.spotify.com/playlist/{ident}' if ident else playlist_url(value)
 
@@ -255,13 +262,16 @@ class Window:
         button(scan, "Spotify Client ID…", self.edit_spotify_client_id, 2, 2).grid(columnspan=2)
         review = frame(3)
         review.rowconfigure(0, weight=1)
-        columns = ("original_artist", "original", "duration", "proposed_artist", "proposal", "proposal_duration", "rating")
+        columns = ("original_artist", "original", "duration", "proposed_artist", "proposal", "proposal_duration",
+                   "rating", "spotify", "spotify_duration", "spotify_rating")
         self.table = ttk.Treeview(review, columns=columns, show="headings", selectmode="browse", height=20)
         self.table.grid(row=0, column=0, columnspan=5, sticky="nsew")
         self.controls.append((self.table, "normal"))
-        for col, label in zip(columns, ("Original artist", "Original title", "Duration", "Proposed artist", "Proposed title", "Duration", "Confidence")):
+        for col, label in zip(columns, ("Original artist", "Original title", "Duration", "Proposed artist",
+                                        "Proposed title", "Duration", "Confidence", "Spotify", "Duration", "Confidence")):
             self.table.heading(col, text=label)
-            self.table.column(col, width=210 if col in {"original", "proposal"} else 85, minwidth=45)
+            self.table.column(col, width=210 if col in {"original", "proposal", "spotify"} else 85, minwidth=45)
+        self.table.configure(displaycolumns=columns[:7])
         scrollbar = ttk.Scrollbar(review, orient="vertical", command=self.table.yview)
         scrollbar.grid(row=0, column=5, sticky="ns")
         self.table.configure(yscrollcommand=scrollbar.set)
@@ -319,7 +329,7 @@ class Window:
             try:
                 self.source.set(source_playlist_url(initial))
             except ValueError:
-                self.status.set("Enter a YouTube or Spotify playlist URL to scan.")
+                self.status.set("Enter a YouTube, Spotify, or public SoundCloud playlist URL to scan.")
         self.top.grab_set()
         self._enabled(True)
         self.top.after(100, self.poll)
@@ -422,6 +432,8 @@ class Window:
             if not client_id:
                 return
             options['spotify_client_id'] = client_id
+        elif soundcloud_support.is_soundcloud_playlist(url):
+            options['spotify_client_id'] = self.engine.config_load().get(SPOTIFY_CLIENT_ID, '')
 
         def operation(cancel, progress):
             tools = self.engine.config_load().get('tools', {})
@@ -452,7 +464,8 @@ class Window:
         self._start("Connect", operation)
 
     def copy_ready(self):
-        return (self.plan and self.plan.get('snapshot_complete') and self.plan['rows']
+        return (self.plan and self.plan.get('source', {}).get('provider') != 'soundcloud'
+                and self.plan.get('snapshot_complete') and self.plan['rows']
                 and all(row['state'] in {'MATCHES', 'NO_MATCH', 'ALREADY_EXTENDED', 'UNAVAILABLE'}
                         for row in self.plan['rows']))
 
@@ -532,7 +545,8 @@ class Window:
         self.limit_side.set("Last N" if plan.get("limit_from_end") else "First N")
         self.min_duration_increase.set(str(plan.get("min_duration_increase", DEFAULT_MIN_DURATION_INCREASE)))
         source = plan["source"]
-        url = (f"https://open.spotify.com/playlist/{source['id']}" if source.get('provider') == 'spotify'
+        url = (source['url'] if source.get('provider') == 'soundcloud' else
+               f"https://open.spotify.com/playlist/{source['id']}" if source.get('provider') == 'spotify'
                else "https://www.youtube.com/playlist?" + urlencode({"list": source["id"]}))
         self.source.set(url)
         target_id = plan.get('journal', {}).get('destination_id')
@@ -548,6 +562,12 @@ class Window:
     def render(self):
         selection = self.table.selection()
         self.table.delete(*self.table.get_children())
+        soundcloud = self.plan.get('source', {}).get('provider') == 'soundcloud'
+        columns = ('original_artist', 'original', 'duration', 'proposal', 'proposal_duration', 'rating',
+                   'spotify', 'spotify_duration', 'spotify_rating') if soundcloud else (
+                       'original_artist', 'original', 'duration', 'proposed_artist', 'proposal', 'proposal_duration', 'rating')
+        self.table.configure(displaycolumns=columns)
+        self.table.heading('proposal', text='YouTube' if soundcloud else 'Proposed title')
         first_visible = None
         for offset, row in enumerate(self.plan["rows"]):
             if row["state"] == "ALREADY_EXTENDED":
@@ -555,6 +575,23 @@ class Window:
             iid = str(offset)
             if first_visible is None:
                 first_visible = iid
+            if soundcloud:
+                values = [artist_name(row), row['title'], duration(row.get('seconds')) if row.get('seconds') else '?', '']
+                ratings = []
+                for platform in soundcloud_matches.PLATFORMS:
+                    candidate = soundcloud_matches.best_match(row, platform)
+                    state = row['searches'].get(platform, 'Unavailable' if row['state'] == 'UNAVAILABLE' else 'Pending')
+                    label = (candidate['title'] + (' · ' + candidate['relation'] if candidate['relation'] != 'Equivalent' else '')
+                             if candidate else _KEEP_ORIGINAL if row.get('keep_original') else state)
+                    rating = confidence(candidate) or ('Rejected' if state == 'No Match' else '')
+                    ratings.append(rating)
+                    values.extend((label, duration(candidate['seconds']) if candidate.get('seconds') else '', rating))
+                self.table.insert('', 'end', iid=iid, values=values)
+                if self.cell_colors:
+                    for column, rating in zip(('rating', 'spotify_rating'), ratings):
+                        if rating in _CONFIDENCE_COLORS:
+                            self.table.tk.call(self.table._w, 'tag', 'cell', 'add', rating, ((iid, column),))
+                continue
             recommended = proposal(row)
             rating = confidence(recommended) or ('Rejected' if row['state'] == 'NO_MATCH'
                                                   and not row.get('keep_original') else '')
@@ -586,6 +623,19 @@ class Window:
             return
         try:
             row = self.selected_row()
+            if self.plan.get('source', {}).get('provider') == 'soundcloud':
+                self.candidates = sorted(row['candidates'], key=soundcloud_matches.rank)
+                labels = [f"{c['platform'].title()} · {c['title']} · {duration(c['seconds'])} · {c['relation']} · {c['rating']}"
+                          for c in self.candidates]
+                labels.extend((_KEEP_ORIGINAL, _AUTOMATIC))
+                self.candidate_box.configure(values=labels)
+                preferred = row.get('download_preference')
+                chosen = soundcloud_matches.best_match(row, preferred) if preferred else None
+                index = self.candidates.index(chosen) if chosen in self.candidates else (
+                    len(self.candidates) if row.get('keep_original') else 0)
+                self.choice.set(labels[index])
+                self.update_details()
+                return
             self.candidates = [c for c in row.get("candidates", [])
                                if replacement_is_longer(row, c)
                                and (c.get('title_match') is not False or c.get('video_id') == row.get('decision'))]
@@ -651,6 +701,17 @@ class Window:
             return
         row = self.selected_row()
         index = self.candidate_box.current()
+        if self.plan.get('source', {}).get('provider') == 'soundcloud':
+            if index == len(self.candidates):
+                self.keep()
+                return
+            if index == len(self.candidates) + 1:
+                soundcloud_matches.set_decision(self.plan, row['index'], automatic=True)
+            else:
+                soundcloud_matches.set_decision(self.plan, row['index'], self.selected_candidate())
+            self.render()
+            self._log('Match preference saved for local sync.')
+            return
         if index == len(self.candidates):
             self.keep()
             return
@@ -669,13 +730,18 @@ class Window:
     def keep(self):
         if self.busy:
             return
-        self.workflow.set_decision(self.plan, self.selected_row()["index"], None)
+        if self.plan.get('source', {}).get('provider') == 'soundcloud':
+            soundcloud_matches.set_decision(self.plan, self.selected_row()['index'])
+        else:
+            self.workflow.set_decision(self.plan, self.selected_row()["index"], None)
         self.render()
         self._log("Keep original saved locally. No online writes.")
 
     def open_video(self, candidate):
         item = self.selected_candidate() if candidate else self.selected_row()
-        webbrowser.open(video_url(item["video_id"]) if candidate else original_url(item))
+        url = soundcloud_matches.candidate_url(item) if candidate and item.get('platform') else (
+            video_url(item['video_id']) if candidate else original_url(item))
+        webbrowser.open(url)
 
     def cancel(self):
         self.runner.cancel.set()
@@ -754,6 +820,8 @@ class Window:
                     self._set_plan(result)
                     from youtube_extended import FinderRequestError
                     message = FinderRequestError.messages.get(result.get('failure'))
+                    if result.get('messages'):
+                        message = ' '.join(result['messages'])
                     if not message and result.get('notice') == 'optional_extractor':
                         message = ('yt-dlp could not extract some optional artist or version details. '
                                    'Review the available candidates or check yt-dlp before a new scan.')

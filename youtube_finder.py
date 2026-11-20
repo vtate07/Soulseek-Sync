@@ -21,7 +21,8 @@ def _failure(stderr):
     if re.search(r'sign in|log in|login required|authentication required|use --cookies|members.only', detail):
         return 'authentication'
     if re.search(r'private video|video (?:is )?(?:unavailable|private)|playlist does not exist|has been removed|'
-                 r'not available in your country|this video is not available|account.*terminated|'
+                 r'not available in your country|not available from your location|geo.restrict|'
+                 r'this video is not available|(?:track|sound) (?:is )?(?:unavailable|private)|account.*terminated|'
                  r'http(?: error)?\s*:?\s*(?:404|410)\b', detail):
         return 'unavailable'
     if re.search(r'http(?: error)?\s*:?\s*5\d\d\b', detail):
@@ -67,6 +68,9 @@ class YtDlpReader:
                         or self.remaining <= reserve):
                     raise
                 self._wait_until(time.monotonic() + 2)
+
+    def soundcloud_metadata(self, url, *, playlist=False, end=None):
+        return self._extract(url, flat=playlist, end=end)
 
     def _launch(self, target, *, flat, end):
         # The local budget counts real yt-dlp launches, including one bounded retry.

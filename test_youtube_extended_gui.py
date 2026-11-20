@@ -495,15 +495,14 @@ class ConstructionTests(unittest.TestCase):
         authorize.assert_not_called()
         dialogs[1].assert_not_called()
 
-    def test_mock_construction_refuses_initial_soundcloud(self):
+    def test_mock_construction_accepts_initial_soundcloud(self):
         tk, ttk = Mock(), Mock()
         tk.Toplevel.return_value.winfo_screenheight.return_value = 1080
         tk.StringVar.side_effect = lambda parent, value="": Var(value)
         tk.BooleanVar.side_effect = lambda parent, value=False: Var(value)
         with patch("youtube_api.load_settings", return_value={}), patch("youtube_api.load_credentials", return_value=None):
             w = gui.open_window(Mock(), tk, ttk, (Mock(), Mock()), Mock(DATA="/tmp/fake"), Mock(), "https://soundcloud.com/a/sets/b")
-        self.assertEqual(w.source.get(), "")
-        self.assertIn("Enter a YouTube or Spotify playlist URL", w.status.get())
+        self.assertEqual(w.source.get(), 'https://soundcloud.com/a/sets/b')
 
 
 if __name__ == "__main__":

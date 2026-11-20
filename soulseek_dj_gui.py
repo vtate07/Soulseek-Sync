@@ -574,7 +574,7 @@ class Application:
         initial = None
         if self.mode.get() == 'Saved Playlist':
             matches = [p for p in self.engine.config_load().get('playlists', [])
-                       if p['name'] == self.playlist.get() and self.engine.is_youtube_playlist(p['url'])]
+                       if p['name'] == self.playlist.get() and self.engine.is_supported_playlist(p['url'])]
             if len(matches) == 1:
                 initial = matches[0]['url']
         window = youtube_extended_gui.open_window(self.root, self.tk, self.ttk,

@@ -1248,7 +1248,9 @@ def nrm(text: str) -> str:
 def credits_payload(item):
     credits = credit_info(item)
     return json.dumps({'artist': credits.full, 'artists': list(credits.primary),
-                       'featured_artists': list(credits.featured)})
+                       'featured_artists': list(credits.featured),
+                       **{key: item[key] for key in ('matched_platform', 'matched_url', 'matched_relation', 'remixers')
+                          if item.get(key)}})
 
 
 def source_title(credits):
@@ -2189,6 +2191,8 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
         error = validate_input(src, md, allow_vbr=extracted)
         if error:
             raise RuntimeError(error)
+        if item.get('matched_platform') and abs(md['duration'] - item['seconds']) > 3:
+            raise RuntimeError('Decoded audio duration differs from the approved platform match')
         if candidate:
             candidate.decoded_seconds = md['duration']
             if candidate.seconds and abs(md['duration'] - candidate.seconds) > 12:
@@ -2375,27 +2379,43 @@ def download_soulseek_candidates(playlist, item, destination, candidates, diagno
     return None, None, outcome
 
 
-def download_with_fallback(playlist, item, destination, *, existing=None, progress=None, attempted=None):
+def download_with_fallback(playlist, item, destination, *, existing=None, progress=None, attempted=None,
+                           preferred=None):
     diagnostics = []
     if attempted is None:
         attempted = set()
     if progress:
         progress('SEARCHING', 'Searching Soulseek for the requested version')
     try:
-        try:
-            candidates = search_normal_candidates(item, diagnostics=diagnostics)
-        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-            diagnostics.append(f'Soulseek search failed: {exc}')
-            if isinstance(exc, SockseekError) and exc.fatal:
-                raise
-            candidates = []
-        result, candidate, outcome = download_soulseek_candidates(
-            playlist, item, destination, candidates, diagnostics,
-            extended_candidate=False, existing=existing, progress=progress, attempted=attempted)
-        if result:
-            note = ('Soulseek requested version retained with spectrum review' if result[1] == 'REVIEW_SPECTRUM'
-                    else f'Soulseek requested version meets {MIN_CUTOFF_HZ / 1000:g} kHz screening')
-            return (*result, note + '; query: ' + candidate.query)
+        targets = (preferred, item) if preferred else (item,)
+        for target in targets:
+            try:
+                candidates = search_normal_candidates(target, diagnostics=diagnostics)
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                diagnostics.append(f'Soulseek search failed: {exc}')
+                if isinstance(exc, SockseekError) and exc.fatal:
+                    raise
+                candidates = []
+            if target is preferred:
+                tolerance = soulseek_setting(config_load(), 'soulseek_shorter_tolerance', allow_zero=True)
+                candidates = [candidate for candidate in candidates if candidate.seconds and
+                              -tolerance <= candidate.seconds - preferred['seconds'] <= 3]
+            result, candidate, outcome = download_soulseek_candidates(
+                playlist, target, destination, candidates, diagnostics,
+                extended_candidate=False, existing=existing, progress=progress, attempted=attempted)
+            if result:
+                note = ('Soulseek requested version retained with spectrum review' if result[1] == 'REVIEW_SPECTRUM'
+                        else f'Soulseek requested version meets {MIN_CUTOFF_HZ / 1000:g} kHz screening')
+                return (*result, note + '; query: ' + candidate.query)
+            if target is preferred and preferred['matched_platform'] == 'youtube':
+                try:
+                    result = download_playlist_track(playlist, preferred, preferred['matched_url'], destination,
+                                                     provider='youtube', existing=existing, progress=progress)
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                    diagnostics.append(f'Approved YouTube fallback failed: {exc}')
+                else:
+                    diagnostics.append('Approved YouTube match selected')
+                    return (*result, 'Approved YouTube match verified')
         outcome = outcome or (diagnostics[-1] if diagnostics else 'No Soulseek search results')
         from_soundcloud = item.get('provider') == 'soundcloud'
         provider = 'soundcloud' if from_soundcloud else 'youtube'
@@ -2476,6 +2496,7 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
     entries = playlist_metadata(playlist, limit=limit, **options) if tracks is None else tracks
     tracker = PlaylistTracker(entries)
     rows, failures, checks = [], 0, 0
+    soundcloud_choices = None
     for number, entry in enumerate(entries, 1):
         item = None
         try:
@@ -2562,9 +2583,18 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                     else:
                         print(('REQUESTED VERSION: ' if from_soundcloud else 'NORMAL FALLBACK: ') + reason if normal else
                               'Downloading extended version requested by playlist metadata.', flush=True)
+                        match_options = {}
+                        if from_soundcloud:
+                            from soundcloud_matches import approved_matches, approved_target, FINDER_DIRECTORY
+                            if soundcloud_choices is None:
+                                soundcloud_choices = approved_matches(DATA / FINDER_DIRECTORY)
+                            preferred = approved_target(item, soundcloud_choices)
+                            if preferred:
+                                match_options['preferred'] = preferred
                         path, quality, png, source_detail = download_with_fallback(
                             playlist, item, destination, existing=existing,
                             progress=lambda state, detail: tracker.update(number - 1, state, detail),
+                            **match_options,
                             **({'attempted': attempted} if attempted else {}))
                     if not normal:
                         reason = 'Playlist entry already requests an extended version'

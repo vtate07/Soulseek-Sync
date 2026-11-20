@@ -23,7 +23,7 @@ _ROOTS = {'discover', 'search', 'you', 'stream', 'upload', 'stations',
           'charts', 'settings', 'terms-of-use', 'pages', 'jobs', 'go'}
 _SLUG = r'[\w-]+'
 _VERSION = re.compile(r'\b(?:extended|12\s*-?\s*inch|full\s+length|remix|rework|bootleg|vip|dub|'
-                      r'radio\s+(?:mix|edit)|short\s+edit|live|instrumental|acappella|a\s+cappella)\b', re.I)
+                      r'(?:radio|original|club)\s+(?:mix|edit)|short\s+edit|live|instrumental|acappella|a\s+cappella)\b', re.I)
 
 
 def _parts(value):
@@ -126,16 +126,27 @@ def playlist_entries(url, limit=None, runner=None, *, limit_from_end=False):
     The fetch URL is used verbatim, including private tokens. No credentials are
     added. Non-positive/non-integer limits are rejected rather than unbounded.
     """
+    _, entries = playlist_snapshot(url, limit, runner, limit_from_end=limit_from_end)
+    return [dict(entry) for entry in entries if isinstance(entry, dict)]
+
+
+def playlist_snapshot(url, limit=None, runner=None, *, limit_from_end=False, extractor=None):
+    """Return a playlist title and ordered entries, including unavailable slots."""
     if not is_soundcloud_playlist(url):
         raise ValueError('Not a supported SoundCloud playlist URL')
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError('SoundCloud playlist limit must be a positive integer')
     tail = limit if limit_from_end else None
-    metadata = _fetch(url, playlist=True, limit=None if tail else limit, runner=runner)
+    end = None if tail else limit
+    metadata = (_fetch(url, playlist=True, limit=end, runner=runner) if extractor is None else
+                validate_type(extractor(url, playlist=True, end=end), 'playlist'))
     entries = metadata['entries']
+    count = metadata.get('playlist_count')
+    if type(count) is int and len(entries) < (min(count, end) if end else count):
+        raise ValueError('SoundCloud returned only part of the playlist. Resume Scan to retry.')
     if limit is not None:
         entries = entries[-limit:] if tail else entries[:limit]
-    return [dict(entry) for entry in entries if isinstance(entry, dict)]
+    return _text(metadata.get('title')) or 'SoundCloud playlist', entries
 
 
 def _text(value):
@@ -162,7 +173,17 @@ def _entry_url(entry):
     raise ValueError('Flat entry has no usable SoundCloud track URL')
 
 
-def track_metadata(entry_or_url, runner=None):
+def public_url(value):
+    """Validate a public SoundCloud reference and omit its tracking parameters."""
+    kind = _kind(value)
+    parts = _parts(value)
+    if not kind or (kind == 'playlist' and len(parts.path.strip('/').split('/')) != 3) or (
+            kind == 'track' and parts.hostname in _WEB and len(parts.path.strip('/').split('/')) != 2):
+        raise ValueError('Enter a public SoundCloud playlist or track URL')
+    return urlunsplit(('https', parts.hostname, parts.path.rstrip('/'), '', ''))
+
+
+def track_metadata(entry_or_url, runner=None, *, extractor=None):
     """Resolve one track into stable provider identity and conservative credits.
 
     Numeric extractor IDs are required (no title/hash identity fallback). The
@@ -173,7 +194,12 @@ def track_metadata(entry_or_url, runner=None):
     source = _entry_url(entry_or_url)
     if not is_soundcloud_track(source):
         raise ValueError('Not a supported SoundCloud track URL')
-    metadata = _fetch(source, runner=runner)
+    metadata = (_fetch(source, runner=runner) if extractor is None else
+                validate_type(extractor(source), 'track'))
+    return _track_fields(metadata, source)
+
+
+def _track_fields(metadata, source):
     identifier = str(metadata.get('id', ''))
     if not re.fullmatch(r'[0-9]+', identifier):
         raise ValueError('SoundCloud metadata requires a numeric track ID')
@@ -184,14 +210,18 @@ def track_metadata(entry_or_url, runner=None):
     canonical = urlunsplit(('https', 'soundcloud.com',
                             '/' + '/'.join(parts.path.strip('/').split('/')[:2]), '', ''))
     track, display = _text(metadata.get('track')), _text(metadata.get('title'))
-    use_display = not track or bool(_VERSION.search(display) and not _VERSION.search(track))
+    use_display = not track or track == display or bool(_VERSION.search(display) and not _VERSION.search(track))
     title = display if use_display else track
     if not title:
         raise ValueError('SoundCloud track has no title')
     raw = {'artist': metadata.get('artist'), 'artists': metadata.get('artists'),
            'featured_artists': metadata.get('featured_artists'), 'title': title}
-    prefix, separator, remainder = title.partition(' - ')
-    if use_display and separator and prefix.strip() and remainder.strip():
+    title = re.sub(r'^(?:[\[(](?:premiere|free download|out now)[\])]\s*|'
+                   r'(?:premiere|free download|out now)\s*:\s*)+', '', title, flags=re.I)
+    raw['title'] = title
+    parts = re.split(r'\s+[-−|:]\s+|\s*[–—]\s*', title, maxsplit=1)
+    if use_display and len(parts) == 2 and all(part.strip() for part in parts):
+        prefix, remainder = parts
         credits = credit_info({**raw, 'title': remainder})
         if not credits.primary:
             raw['artist'] = prefix.strip()
@@ -208,7 +238,16 @@ def track_metadata(entry_or_url, runner=None):
         raise ValueError('Invalid SoundCloud duration') from exc
     if not math.isfinite(seconds) or seconds < 0:
         raise ValueError('Invalid SoundCloud duration')
-    return {'uri': canonical, 'source_url': source, 'id': 'soundcloud:' + identifier,
+    result = {'uri': canonical, 'source_url': source, 'id': 'soundcloud:' + identifier,
             'provider': 'soundcloud', 'artist': credits.full,
             'artists': list(credits.primary), 'featured_artists': list(credits.featured),
             'title': credits.title, 'seconds': seconds}
+    if credits.primary and (not credits.structured or len(credits.primary) == 1):
+        result['structured_artists'] = False
+    for key in ('remixer', 'remixers', 'remix_artist', 'remix_artists', 'version'):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            result[key] = value.strip()
+        elif key != 'version' and isinstance(value, list):
+            result[key] = [name for name in value if isinstance(name, str) and name.strip()]
+    return result

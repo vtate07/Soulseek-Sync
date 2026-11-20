@@ -28,6 +28,7 @@ _copy_owner = threading.local()
 DEFAULT_MIN_DURATION_INCREASE = 10
 MAX_DURATION_INCREASE = 480
 _DURATION_IDENTITY_REQUIRED = 'Artist and version must be confirmed for this duration match'
+_REMASTER = re.compile(r'\b(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?\b', re.I)
 
 
 class PlanError(RuntimeError):
@@ -135,13 +136,19 @@ def load_plan(path):
     if (not isinstance(plan, dict) or plan.get('schema') != 1 or not isinstance(plan.get('rows'), list)
             or not isinstance(plan.get('source'), dict) or not isinstance(plan.get('journal'), dict)):
         raise PlanError('Unsupported playlist plan')
-    if plan['source'].get('provider') == 'spotify':
+    provider = plan['source'].get('provider')
+    if provider == 'soundcloud':
+        import soundcloud_support as soundcloud
+        if (not soundcloud.is_soundcloud_playlist(plan['source'].get('url')) or plan['journal']
+                or soundcloud.public_url(plan['source']['url']) != plan['source']['url']):
+            raise PlanError('Invalid SoundCloud scan source')
+    elif provider == 'spotify':
         if not re.fullmatch(r'[A-Za-z0-9]{22}', plan['source'].get('id', '')):
             raise PlanError('Invalid Spotify playlist ID in saved plan')
     else:
         playlist_id(plan['source'].get('id', ''))
     _validate_duration_increase(plan.get('min_duration_increase', DEFAULT_MIN_DURATION_INCREASE))
-    if len(plan['rows']) > 5000:
+    if provider != 'soundcloud' and len(plan['rows']) > 5000:
         raise PlanError('Playlist plans support at most 5000 entries')
     # Incomplete scan rows are recoverable, but never infer a finished snapshot.
     plan['snapshot_complete'] = plan.get('snapshot_complete') is True
@@ -171,7 +178,9 @@ def load_plan(path):
                 or 'decision' not in row or 'video_id' not in row):
             raise PlanError('Invalid playlist occurrence in saved plan')
         for candidate in row['candidates']:
-            if (not isinstance(candidate, dict) or not isinstance(candidate.get('video_id'), str)
+            if (not isinstance(candidate, dict)
+                    or not isinstance(candidate.get('id' if provider == 'soundcloud' and
+                                                   candidate.get('platform') == 'spotify' else 'video_id'), str)
                     or not isinstance(candidate.get('title'), str)
                     or candidate.get('rating') not in ('Strong', 'Review', 'Rejected')
                     or not isinstance(candidate.get('eligible'), bool)):
@@ -409,12 +418,13 @@ def video_identity(video, expected_artists=(), expected_remixers=()):
     if isinstance(metadata_version, str) and (suffix := _version_suffix(metadata_version)) and suffix[0]:
         versions.add(suffix)
     names = known + tuple(name for _, name in versions if name)
-    tagged_keys = matching_credit_keys(tagged.primary, structured=tagged.structured)
+    structured = video.get('structured_artists', tagged.structured)
+    tagged_keys = matching_credit_keys(tagged.primary, structured=structured)
     corroborating = names + tuple(features)
     explicit_keys = matching_credit_keys(title_artists, known=corroborating)
     topic_keys = matching_credit_keys((topic,), known=corroborating + tuple(title_artists))
-    primary_keys = matching_credit_keys(primary, structured=bool(tagged.structured and tagged_keys))
-    ambiguous_agreement = (not tagged.structured and
+    primary_keys = matching_credit_keys(primary, structured=bool(structured and tagged_keys))
+    ambiguous_agreement = (not structured and
         matching_credit_keys(title_artists, known=corroborating, allow_ambiguous=True) ==
         matching_credit_keys(tagged.primary, allow_ambiguous=True))
     conflict = bool(not by_matches and not ambiguous_agreement and explicit_keys and tagged_keys
@@ -423,7 +433,7 @@ def video_identity(video, expected_artists=(), expected_remixers=()):
         primary_keys | matching_credit_keys(features, known=corroborating)))
     display_key, track_key = _song_key(title, names), _song_key(tagged.title, names)
     return {'artists': primary, 'featured_artists': features, 'title': title,
-            'title_artists': title_artists, 'structured_artists': bool(tagged.structured and tagged_keys),
+            'title_artists': title_artists, 'structured_artists': bool(structured and tagged_keys),
             'track_title': tagged.title,
             'credit_source': credit_source, 'source_conflict': conflict,
             'track_conflict': bool(display_key and track_key and display_key != track_key),
@@ -529,7 +539,7 @@ def _artist_evidence(expected, proposed):
 
 
 def _candidate(identity, source, video, *, check_duration=True, original_version=False,
-               min_duration_increase=DEFAULT_MIN_DURATION_INCREASE):
+               min_duration_increase=DEFAULT_MIN_DURATION_INCREASE, cross_platform=False):
     original = credit_info(identity)
     expected_versions = _version_evidence(identity)
     known_remixers = {*identity.get('remixers', ()),
@@ -564,7 +574,7 @@ def _candidate(identity, source, video, *, check_duration=True, original_version
             return {**result, 'reason': f'Duration increase is below {min_duration_increase} seconds'}
 
     reason = ''
-    if _unsafe_added(identity, compare_title):
+    if _unsafe_added(identity, compare_title) or (cross_platform and _unsafe_added(proposed, original.title)):
         reason = 'Loop, compilation, performance, or changed-speed version'
     elif not title_match:
         reason = 'Core song title differs'
@@ -572,7 +582,7 @@ def _candidate(identity, source, video, *, check_duration=True, original_version
         reason = 'Conflicting primary artist credit'
         if credited <= guests and proposed['credit_source'] == 'Video title':
             result['artist_credit'] = ''
-    elif proposed['short_edit'] and not (original_version and identity['short_edit']):
+    elif proposed['short_edit'] and not (cross_platform or original_version and identity['short_edit']):
         reason = 'Candidate is labeled as a short edit'
     elif expected_versions and not proposed_versions:
         reason = 'Requested version credit is missing'
@@ -604,6 +614,30 @@ def _candidate(identity, source, video, *, check_duration=True, original_version
     credit_agreement = bool(overlap and (overlap == expected or len(overlap) >= 2
                            or identity.get('structured_artists') or expected_versions))
     established = credit_agreement and not (conflicting or conflicting_features or weak_version)
+    if cross_platform:
+        if not overlap or conflicting or not video.get('available'):
+            return {**result, 'reason': 'Available track and matching primary artist required'}
+        original_seconds, seconds = source.get('seconds'), video.get('seconds')
+        delta = seconds - original_seconds if seconds and original_seconds else None
+        if delta is None:
+            relation = 'Duration unknown'
+        elif proposed['short_edit'] != identity['short_edit']:
+            relation = 'Short edit' if proposed['short_edit'] else 'Different edit'
+        elif _REMASTER.findall(original.title.casefold()) != _REMASTER.findall(compare_title.casefold()):
+            relation = 'Different master'
+        elif abs(delta) <= 3 and (identity['original_mix'] and proposed['explicit_extended'] or
+                                  proposed['original_mix'] and identity['explicit_extended']):
+            relation = 'Different mix label'
+        elif abs(delta) <= 3:
+            relation = 'Equivalent'
+        else:
+            relation = 'Longer version' if delta > 0 else 'Shorter version'
+        strong = established and relation == 'Equivalent'
+        reason = ('Song, artist, version and duration agree' if strong else
+                  'Check artist or version credits' if relation == 'Equivalent' else relation)
+        return {**result, 'eligible': True, 'verified': established,
+                'rating': 'Strong' if strong else 'Review', 'reason': reason,
+                'relation': relation, 'duration_delta': delta}
     longer = delta >= min_duration_increase
     if check_duration and not established and (not longer or not (proposed['extended'] or explicit)):
         return {**result, 'reason': _DURATION_IDENTITY_REQUIRED}
@@ -725,11 +759,17 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
                   cancel=None, progress=None, identity_resolver=None, spotify_client_id='',
                   limit_from_end=False, min_duration_increase=None):
     import spotify_source
+    from soundcloud_support import is_soundcloud_playlist
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 5000):
+        raise PlanError('Limit must be a positive integer no greater than 5000')
+    if is_soundcloud_playlist(playlist_url):
+        import soundcloud_matches
+        return soundcloud_matches.scan_playlist(api, playlist_url, Path(data_dir).resolve(), limit=limit,
+                                                plan_path=plan_path, cancel=cancel, progress=progress,
+                                                spotify_client_id=spotify_client_id, limit_from_end=limit_from_end)
     spotify_id = spotify_source.playlist_id(playlist_url)
     source_id = spotify_id or playlist_id(playlist_url)
     provider = {'provider': 'spotify'} if spotify_id else {}
-    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 5000):
-        raise PlanError('Limit must be a positive integer no greater than 5000')
     limit_from_end = bool(limit and limit_from_end)
     if min_duration_increase is not None:
         _validate_duration_increase(min_duration_increase)
@@ -1019,6 +1059,8 @@ def _owned_destination(api, plan, destination_id, channels, cancel):
 
 
 def create_copy(api, plan, *, cancel=None, progress=None, retry_uncertain=False, use_recommendations=False):
+    if plan['source'].get('provider') == 'soundcloud':
+        raise PlanError('SoundCloud matches are saved for local review and sync')
     directory = str(Path(plan['data_dir']).resolve())
     with _copy_lock(directory):
         # Reload under the lock so two processes cannot use stale in-memory journals.
@@ -1066,6 +1108,8 @@ def _validate_replacement(plan, row, decision, fresh, *, refresh_source):
 
 def edit_playlist(api, plan, mode, destination_id=None, *, cancel=None, progress=None, retry_uncertain=False):
     """Apply a saved scan to an owned playlist, with resumable item writes."""
+    if plan['source'].get('provider') == 'soundcloud':
+        raise PlanError('SoundCloud matches are saved for local review and sync')
     directory = str(Path(plan['data_dir']).resolve())
     with _copy_lock(directory):
         skip_unavailable = plan.get('skip_unavailable', False)

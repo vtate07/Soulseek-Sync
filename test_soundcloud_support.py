@@ -124,7 +124,7 @@ class SoundCloudTests(unittest.TestCase):
                                  'id': 'soundcloud:12345678901', 'provider': 'soundcloud',
                                  'artist': 'Performer', 'artists': ['Performer'],
                                  'featured_artists': [], 'title': 'Song (Named Remix)',
-                                 'seconds': 123.5})
+                                  'seconds': 123.5, 'structured_artists': False})
 
     def test_share_token_retained_and_canonical_uri_normalized(self):
         original = TRACK + '/s-private?secret_token=s-private&si=share'

@@ -12,7 +12,7 @@ _BRACKETS = re.compile(r'[\[(\{]([^\])}]+)[\])}]')
 _PROMO = re.compile(r'(?:official(?:\s+(?:music\s+)?(?:video|audio|visualizer))?|'
                     r'(?:music\s+)?video|lyrics?|audio|visuali[sz]er|hq|hd|4k|'
                     r'(?:exclusive\s+)?premiere|free\s+download|out\s+now|promo(?:tional)?(?:\s+only)?)', re.I)
-_PROMO_TAIL = r'official(?:\s+(?:music\s+)?(?:video|audio|visualizer))?|music\s+video'
+_PROMO_TAIL = r'official(?:\s+(?:music\s+)?(?:video|audio|visualizer))?|music\s+video|free\s+download|out\s+now'
 _STANDARD_MIX = r'(?:original|club)\s+(?:mix|edit|version)'
 _EXTENDED = re.compile(r'\b(?:extended|12\s*[- ]?\s*(?:inch|in)|'
                        r'full\s*[- ]?\s*(?:length|version)|long\s+(?:version|mix))\b', re.I)
@@ -20,7 +20,7 @@ _EXPLICIT_EXTENDED = re.compile(r'\b(?:extended\s+(?:mix|edit)|club\s+mix)\b', r
 _ORIGINAL_MIX = re.compile(r'original\s+mix', re.I)
 _DJ_VERSION = rf'{_STANDARD_MIX}|(?:{_EXTENDED.pattern})(?:\s+(?:club|original|radio))?(?:\s+(?:mix|edit|version))?'
 _RELEASE_LABEL = re.compile(r'(?:(?i:label\s*:\s*.+|.+\s+(?:records|recordings))|'
-                            r'[A-Z]{2,}[ -]?\d{3,}[A-Z]?)')
+                            r'[A-Z]{2,}[ -]?\d{3,}[A-Z]?|(?:19|20)\d{2}[-/]\d{2}[-/]\d{2})')
 _TRAILING_TAGS = re.compile(rf'(?:\s*{_BRACKETS.pattern})+\s*$')
 _VERSION_QUALIFIER = re.compile(
     r'\b(?:mix\w*|edit\w*|version\w*|refix|flip|rework\w*|bootleg\w*|vip\d*|dub|'
