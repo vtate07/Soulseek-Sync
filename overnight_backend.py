@@ -85,10 +85,10 @@ class SockseekDaemon:
             'files': [{'username': sync.candidate_username(candidate), 'filename': candidate.share_path}],
             'options': {'outputParentDir': str(folder), 'downloadSettings': {
                 'output': {'parentDir': str(folder), 'nameFormat': '{slsk-filename}',
-                           'writePlaylist': False, 'writeIndex': False, 'onComplete': ''},
+                           'writePlaylist': False, 'writeIndex': False, 'onComplete': {'replace': []}},
                 'skip': {'skipExisting': False, 'skipNotFound': False},
                 'search': {'maxStaleTime': 2147483647},
-                'transfer': {'maxDownloadRetries': 1, 'unknownErrorRetries': 0, 'noIncompleteExt': False},
+                'transfer': {'maxDownloadRetries': 1, 'unknownErrorRetries': 1, 'noIncompleteExt': False},
                 'ytDlp': {'useYtdlp': False}}}})
         return jobs[0] if jobs else None
 

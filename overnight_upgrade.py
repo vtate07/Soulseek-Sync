@@ -9,6 +9,7 @@ import time
 from uuid import uuid4
 
 import overnight_audio as audio
+from overnight_ranking import estimate, observe, observe_position, switch_worthwhile
 from overnight_backend import SockseekDaemon
 import soulseek_dj_sync as sync
 
@@ -101,6 +102,7 @@ class Scheduler:
         self.poll_at = {}
         self.next_submit = 0
         self.backend_identity = None
+        self.peers = state.setdefault('peers', {})
         self.store.save(self.state)
 
     def save(self):
@@ -127,6 +129,7 @@ class Scheduler:
     def stop(self):
         if self.state['mode'] != 'ended':
             self.state['mode'] = 'stopping'
+            self.poll_at.clear()
             self.save()
 
     def close(self):
@@ -158,7 +161,9 @@ class Scheduler:
             return
         query = queries[track['queries_done'] % len(queries)]
         operation = {'workflow': str(uuid4()), 'submitted': now, 'query': query, 'backend': self.backend_identity}
-        track.update(search=operation, status='searching', reason=f'Searching Soulseek for {query}')
+        track['search'] = operation
+        if not track.get('transfer'):
+            track.update(status='searching', reason=f'Searching Soulseek for {query}')
         self.save()
         reply = self.backend.search(query, operation['workflow'])
         if reply:
@@ -199,15 +204,18 @@ class Scheduler:
         track['queries_done'] += 1
         queries = sync.artist_searches(track['item'])
         next_search = now + self.settings.retry if track['queries_done'] % max(1, len(queries)) == 0 else now
-        track.update(next_search=next_search, reason=reason)
-        if not track.get('transfer'):
-            track['status'] = 'paused' if cancel else 'pending'
+        track.update(next_search=next_search, search_result=reason)
+        if not track.get('transfer') and track['status'] == 'searching':
+            track.update(status='paused' if cancel else 'pending', reason=reason)
 
     def _choices(self, track, now):
         for key, entry in track['candidates'].items():
             if entry['backend'] != self.backend_identity:
                 continue
-            if any(a['key'] == key and a.get('result') in ('rejected', 'failed') for a in track['attempts']):
+            previous = next((a for a in reversed(track['attempts']) if a['key'] == key), {})
+            if previous.get('result') == 'rejected' or previous.get('retry_at', 0) > now:
+                continue
+            if track.get('transfer') and track['transfer']['key'] == key:
                 continue
             yield key, entry, sync.Candidate(**entry['candidate'])
 
@@ -219,6 +227,11 @@ class Scheduler:
         stage = self.folder(track) / str(uuid4())
         stage.mkdir(parents=True, exist_ok=True)
         operation['stage'] = str(stage)
+        operation['found'] = entry['found']
+        operation['immediate'] = candidate.free_slot is not False or now - entry['found'] > self.settings.reevaluate
+        operation['reevaluate_at'] = now + self.settings.reevaluate
+        operation['selection'] = self._estimate(entry, candidate, now).reason
+        track.pop('preferred_candidate', None)
         track['attempts'].append(operation)
         track.update(transfer=operation, status='connecting', reason='Requesting exact Soulseek share')
         self.save()
@@ -226,9 +239,7 @@ class Scheduler:
         if reply:
             operation['job'] = reply['jobId']
         else:
-            operation.update(result='failed', reason='Search job is no longer available')
-            track.pop('transfer')
-            track.update(status='pending', reason=operation['reason'])
+            self._transfer_failed(track, 'Search job is no longer available', now)
 
     def _observe(self, track, now, stop=False, drain=False):
         op = track['transfer']
@@ -238,12 +249,15 @@ class Scheduler:
         if job is None:
             return
         if not job:
-            self._transfer_failed(track, 'Soulseek no longer has this transfer', now)
+            self._transfer_failed(track, 'Soulseek no longer has this transfer', now, paused=stop or drain)
             return
         summary, payload = job['summary'], job.get('payload') or {}
         received = int(payload.get('bytesTransferred') or 0)
         if received > op['bytes']:
+            elapsed = now - op.get('began', now)
             op.setdefault('began', now)
+            if elapsed > 0:
+                op['speed'] = received / elapsed
             op.update(bytes=received, last_progress=now)
         outcome = summary['terminalOutcome']
         if summary['lifecycleState'] == 'Terminal':
@@ -258,29 +272,99 @@ class Scheduler:
                 track.update(status='verifying', reason='Verifying audio integrity and quality',
                              incoming=payload['downloadPath'])
                 op['result'] = 'downloaded'
+                peer = self._peer(op['peer'])
+                observe(peer, 'success', 1, now)
+                observe(peer, 'timeout', 0, now)
+                observe(peer, 'disconnect', 0, now)
+                if 'began' in op:
+                    observe(peer, 'wait', op['began'] - op['submitted'], now)
+                if op.get('speed'):
+                    observe(peer, 'speed', op['speed'], now)
                 return
             reason = (op.get('cancel_reason') or summary.get('failureDetail') or summary.get('failureMessage') or outcome)
             self._transfer_failed(track, reason, now, paused=stop or drain)
             return
         transfer_state = str(payload.get('transferState') or '')
-        if ('queued' in transfer_state.casefold()
-                and 'locally' not in transfer_state.casefold() and 'local ' not in transfer_state.casefold()):
-            op['queued_at'] = op.get('queued_at', now)
+        flags = {flag.strip().casefold() for flag in transfer_state.split(',')}
+        remote_queued = 'queued' in flags and 'locally' not in flags
+        if remote_queued:
+            op.setdefault('queued_at', now)
+        # Sockseek 3.0.6 omits positions. An adapter can supply an observed
+        # integer when its backend explicitly reports the current position.
+        position = payload.get('queuePosition')
+        if remote_queued and type(position) is int and position > 0:
+            observe_position(op, position, self._peer(op['peer']), now)
         op['transfer_state'] = transfer_state
-        if stop or (drain and not op.get('began')):
+        if op.get('cancel_reason'):
+            self._cancel_transfer(track, op['cancel_reason'], now)
+        elif stop or (drain and 'began' not in op):
             self._cancel_transfer(track, 'Session stopped' if stop else 'Session expired with transfer waiting', now)
-        elif op.get('began') is not None and now - op['last_progress'] >= self.settings.inactivity:
+        elif 'began' in op and now - op['last_progress'] >= self.settings.inactivity:
             self._cancel_transfer(track, 'Active download inactivity timeout', now)
-        elif not op.get('queued_at') and not op.get('began') and now - op['submitted'] >= 180:
+        elif not ('queued_at' in op or 'began' in op or 'locally' in flags) and now - op['submitted'] >= 180:
             self._cancel_transfer(track, 'Transfer request was not acknowledged within three minutes', now)
-        elif not op.get('cancel_reason'):
-            state = 'downloading' if op.get('began') else 'queued' if op.get('queued_at') else 'connecting'
+        else:
+            state = ('downloading' if 'began' in op else 'queued' if remote_queued else
+                     'interrupted' if 'queued_at' in op else 'connecting')
             track.update(status=state, reason=transfer_state or ('Receiving audio' if state == 'downloading' else
                                                                  'Waiting for transfer acknowledgement'))
 
-    def _cancel_transfer(self, track, reason, now):
+    def _peer(self, name):
+        return self.peers.setdefault(name.casefold(), {})
+
+    def _estimate(self, entry, candidate, now, current=None):
+        return estimate(candidate, entry['found'], self._peer(sync.candidate_username(candidate)), now,
+                        current=current, fresh_for=self.settings.reevaluate)
+
+    def _loads(self, tracks):
+        active = immediate = queued = 0
+        peers = {}
+        for track in tracks:
+            op = track.get('transfer')
+            if not op or track['status'] == 'verifying':
+                continue
+            peer = op['peer'].casefold()
+            peers[peer] = peers.get(peer, 0) + 1
+            if 'began' in op:
+                active += 1
+            else:
+                queued += 1
+                immediate += (track['status'] == 'connecting' and op.get('immediate', op['candidate'].get('free_slot') is not False))
+        return active, immediate, queued, peers
+
+    def _ranked(self, track, now, peers):
+        result = []
+        for key, entry, candidate in self._choices(track, now):
+            if peers.get(sync.candidate_username(candidate).casefold(), 0) >= self.settings.per_peer:
+                continue
+            rating = self._estimate(entry, candidate, now)
+            result.append((key, entry, candidate, rating))
+        preferred = track.get('preferred_candidate')
+        return sorted(result, key=lambda row: (row[0] != preferred, row[3].adjusted, row[0]))
+
+    def _reevaluate(self, track, now, peers):
+        op = track['transfer']
+        if (track['status'] != 'queued' or op.get('cancel_reason') or now < op.get('reevaluate_at', 0)):
+            return
+        op['reevaluate_at'] = now + self.settings.reevaluate
+        self._observe(track, now)
+        if track['status'] != 'queued' or op.get('cancel_reason'):
+            return
+        latest = track['candidates'].get(op['key'], op)
+        old = self._estimate(latest, sync.Candidate(**latest['candidate']), now, current=op)
+        for key, entry, candidate, alternative in self._ranked(track, now, peers):
+            if switch_worthwhile(old, alternative, self.settings):
+                track['preferred_candidate'] = key
+                detail = (f'Switching to {candidate.username}: estimated completion improves '
+                          f'from {old.adjusted / 60:.0f} to {alternative.adjusted / 60:.0f} minutes')
+                self._cancel_transfer(track, detail, now, result='switched')
+                return
+
+    def _cancel_transfer(self, track, reason, now, result=None):
         op = track['transfer']
         op.setdefault('cancel_reason', reason)
+        if result:
+            op['cancel_result'] = result
         track['reason'] = op['cancel_reason']
         self.save()
         if op.get('job'):
@@ -289,7 +373,16 @@ class Scheduler:
 
     def _transfer_failed(self, track, reason, now, paused=False):
         op = track.pop('transfer')
-        op.update(result='paused' if paused else 'failed', reason=reason, ended=now)
+        result = op.get('cancel_result') or ('paused' if paused else 'failed')
+        failures = sum(a['key'] == op['key'] and a.get('result') == 'failed' for a in track['attempts'])
+        cooldown = 0 if paused else min(4, 2 ** min(2, failures)) * self.settings.retry
+        op.update(result=result, reason=reason, ended=now, retry_at=now + cooldown)
+        if result == 'failed':
+            peer = self._peer(op['peer'])
+            observe(peer, 'success', 0, now)
+            detail = reason.casefold()
+            observe(peer, 'timeout', int('timeout' in detail or 'timed out' in detail), now)
+            observe(peer, 'disconnect', int(any(word in detail for word in ('offline', 'disconnect', 'unavailable'))), now)
         track['attempts'][-1] = op
         track.update(status='paused' if paused else 'pending', reason=reason)
 
@@ -309,9 +402,11 @@ class Scheduler:
             try:
                 verified = future.result()
             except Exception as exc:
+                observe(self._peer(op['peer']), 'quality', 0, now)
                 op.update(result='rejected', reason=str(exc))
                 track.update(status='pending', reason='Verification rejected: ' + str(exc))
             else:
+                observe(self._peer(op['peer']), 'quality', 1, now)
                 op.update(result='verified', reason=verified['quality'])
                 track.update(status='review', reason=verified['quality'], verified=verified)
             track.pop('transfer')
@@ -321,6 +416,7 @@ class Scheduler:
         now = self.clock()
         tracks = self.state['tracks']
         if self.state['mode'] in ('running', 'paused') and now >= self.state['ends']:
+            self.poll_at.clear()
             self.state.update(mode='draining' if self.settings.finish_active else 'stopping',
                               queued_at_end=sum(t['status'] in ('queued', 'connecting') for t in tracks))
         mode = self.state['mode']
@@ -342,10 +438,12 @@ class Scheduler:
         for track in tracks:
             if track.get('search'):
                 try:
-                    self._finish_search(track, now, stop or drain)
+                    self._finish_search(track, now, stop or drain or track['status'] in ('review', 'verifying'))
                 except ValueError as exc:
                     track.pop('search', None)
-                    track.update(status='pending', reason=str(exc), next_search=now + self.settings.retry)
+                    track['next_search'] = now + self.settings.retry
+                    if not track.get('transfer'):
+                        track.update(status='pending', reason=str(exc))
             if track.get('transfer') and track['status'] != 'verifying' and now >= self.poll_at.get(track['id'], 0):
                 self.poll_at[track['id']] = now + (min(5, self.settings.inactivity / 3)
                                                   if track['status'] in ('downloading', 'connecting')
@@ -361,30 +459,68 @@ class Scheduler:
             return
         if mode != 'running':
             return
-        occupied = sum(bool(t.get('transfer')) and t['status'] != 'verifying' for t in tracks)
+        active, immediate, queued, peers = self._loads(tracks)
+        for track in tracks:
+            if track.get('transfer') and track['status'] != 'verifying':
+                self._reevaluate(track, now, peers)
         search_busy = any(t.get('search') for t in tracks)
-        pending = sorted((t for t in tracks if t['status'] == 'pending'),
-                         key=lambda t: t.get('last_search', 0))
+        pending = [t for t in tracks if t['status'] == 'pending' and not t.get('search')]
+        pending.sort(key=lambda t: t.get('last_search', 0))
+        # Bounded ETA priority lets old work move ahead of new easy downloads.
+        def download_priority(track):
+            ranked = self._ranked(track, now, peers)
+            age = now - track.get('ready_since', now)
+            return ranked[0][3].adjusted - age if ranked else math.inf
+
         for track in pending:
-            choices = list(self._choices(track, now))
-            if choices and occupied < self.settings.queued:
-                key, entry, candidate = min(choices, key=lambda row: sync.candidate_rank(row[2]))
-                try:
-                    self._submit(track, key, entry, candidate, now)
-                except ValueError as exc:
-                    self._transfer_failed(track, str(exc), now)
-                occupied += 1
-            elif not choices and not search_busy and now >= max(self.next_submit, track['next_search']):
-                try:
-                    metadata = audio.check_original(track)
-                except (ValueError, RuntimeError, OSError) as exc:
-                    track.update(status='failed', reason=str(exc))
-                    continue
-                track['item']['seconds'] = metadata['duration']
-                track['original'] = metadata
-                try:
-                    self._search(track, now)
-                except ValueError as exc:
-                    track.pop('search', None)
-                    track.update(status='pending', reason=str(exc), next_search=now + self.settings.retry)
-                search_busy = True
+            if track['candidates']:
+                track.setdefault('ready_since', now)
+        admission = sorted(pending, key=download_priority)
+        for track in admission:
+            ranked = self._ranked(track, now, peers)
+            preferred = track.get('preferred_candidate')
+            if preferred and any(row[0] == preferred for row in ranked):
+                ranked = [row for row in ranked if row[0] == preferred]
+            if ranked and queued < self.settings.queued and active < self.settings.active:
+                for key, entry, candidate, rating in ranked:
+                    immediate_candidate = (candidate.free_slot is not False or
+                                           now - entry['found'] > self.settings.reevaluate)
+                    if immediate_candidate and active + immediate >= self.settings.active:
+                        continue
+                    try:
+                        self._submit(track, key, entry, candidate, now)
+                    except ValueError as exc:
+                        self._transfer_failed(track, str(exc), now)
+                    else:
+                        active, immediate, queued, peers = self._loads(tracks)
+                    break
+                continue
+        for track in pending:
+            if (not track.get('transfer') and not self._ranked(track, now, peers) and not search_busy
+                    and now >= max(self.next_submit, track['next_search'])):
+                search_busy = self._start_search(track, now)
+        if not search_busy and now >= self.next_submit:
+            # Replenishment and first attempts take priority over refreshing queues.
+            refresh = sorted((t for t in tracks if t['status'] == 'queued' and not t.get('search')
+                              and now >= max(t['next_search'], t.get('last_search', 0) + self.settings.reevaluate)),
+                             key=lambda t: t.get('last_search', 0))
+            if refresh:
+                self._start_search(refresh[0], now)
+
+    def _start_search(self, track, now):
+        if not track.get('original'):
+            try:
+                metadata = audio.check_original(track)
+            except (ValueError, RuntimeError, OSError) as exc:
+                track.update(status='failed', reason=str(exc))
+                return False
+            track['item']['seconds'] = metadata['duration']
+            track['original'] = metadata
+        try:
+            self._search(track, now)
+        except ValueError as exc:
+            track.pop('search', None)
+            track['next_search'] = now + self.settings.retry
+            if not track.get('transfer'):
+                track.update(status='pending', reason=str(exc))
+        return True
