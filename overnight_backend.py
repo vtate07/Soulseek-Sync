@@ -59,6 +59,8 @@ class SockseekDaemon:
                       'formats': {'replace': sync.SOULSEEK_FORMATS.split(',')}}
         return self.request('jobs/search', {'queryText': query, 'options': {
             'workflowId': workflow, 'downloadSettings': {
+                'output': {'writePlaylist': False, 'writeIndex': False, 'onComplete': {'replace': []}},
+                'skip': {'skipExisting': False, 'skipNotFound': False},
                 'search': {'searchTimeout': 12000, 'fastSearch': False, 'necessaryCond': conditions,
                            'preferredCond': conditions}}}})
 

@@ -1,4 +1,6 @@
 """Deterministic completion estimates and recency-weighted peer observations."""
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 
@@ -63,7 +65,7 @@ def estimate(candidate, found, peer, now, *, current=None, fresh_for=900):
     advertised = candidate.upload_speed * 1048576 * .8 if candidate.upload_speed and fresh else 0
     speed, speed_weight = observed(peer, 'speed', now, advertised or DEFAULT_SPEED)
     size = candidate.size or 30_000_000
-    transfer = max(0, size - active.get('bytes', 0)) / max(1024, speed)
+    transfer = max(0, size - active.get('sample_bytes', active.get('bytes', 0))) / max(1024, speed)
     transfer_known = bool(candidate.size and (advertised or speed_weight >= .75))
     service, rate_weight = observed(peer, 'seconds_per_position', now, DEFAULT_QUEUE_SERVICE)
     wait_prior, wait_weight = observed(peer, 'wait', now, UNKNOWN_WAIT)

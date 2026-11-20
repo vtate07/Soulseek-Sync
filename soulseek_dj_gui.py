@@ -284,6 +284,7 @@ class Application:
         self.actions = queue.Queue()
         self.closing = False
         self.youtube_window = None
+        self.overnight_window = None
         self.closing_updater = False
         self.replacing = False
         self.notice = ""
@@ -319,6 +320,9 @@ class Application:
             button.pack(side='left', padx=(0, 6))
             self.mode_buttons.append(button)
             self.controls.append(button)
+        overnight = ttk.Button(modes, text='Overnight Quality Upgrade', command=self.overnight)
+        overnight.pack(side='left')
+        self.controls.append(overnight)
         self.playlist_label = ttk.Label(frame, text='Source Playlist')
         self.playlist_label.grid(row=1, column=0, sticky='w', padx=(0, 10), pady=4)
         self.playlist_box = ttk.Combobox(frame, textvariable=self.playlist, state='readonly')
@@ -436,7 +440,8 @@ class Application:
 
     def _replace_review(self):
         updater = self.youtube_window
-        if self.worker.busy:
+        overnight = getattr(self, 'overnight_window', None)
+        if self.worker.busy or (overnight is not None and overnight.active):
             return
         track = self._selected_review()
         if not track:
@@ -542,6 +547,19 @@ class Application:
         if self.worker.busy:
             return
         self._guard(self._open_youtube_extended)
+
+    def overnight(self):
+        if self.worker.busy:
+            return
+        self._guard(self._open_overnight)
+
+    def _open_overnight(self):
+        if self.overnight_window is None:
+            from overnight_gui import OvernightWindow
+            self.overnight_window = OvernightWindow(
+                self.root, self.tk, self.ttk, self.messagebox, self.engine.config_load(),
+                can_run=lambda: not self.worker.busy)
+        self.overnight_window.show()
 
     def _open_youtube_extended(self):
         existing = getattr(self, 'youtube_window', None)
@@ -668,6 +686,9 @@ class Application:
 
     def _start(self):
         updater = getattr(self, 'youtube_window', None)
+        overnight = getattr(self, 'overnight_window', None)
+        if overnight is not None and overnight.active:
+            raise RuntimeError('Stop or finish the overnight session before starting a Soulseek download.')
         if self.worker.busy or (updater is not None and updater.active) or not self.check_tools():
             return
         cfg = self.engine.config_load()
@@ -767,6 +788,11 @@ class Application:
         self.root.after(100, self.poll)
 
     def close(self):
+        overnight = getattr(self, 'overnight_window', None)
+        if overnight is not None and overnight.controller.thread.is_alive():
+            overnight.shutdown()
+            self.root.after(150, self.close)
+            return
         updater = getattr(self, 'youtube_window', None)
         if updater is not None and updater.active:
             updater.close()
@@ -831,6 +857,10 @@ def main():
                 previous[sig] = signal.signal(sig, stop_window)
         root.mainloop()
     finally:
+        overnight = getattr(app, 'overnight_window', None)
+        if overnight is not None:
+            overnight.shutdown()
+            overnight.controller.thread.join(timeout=12)
         updater = getattr(app, 'youtube_window', None)
         if updater is not None:
             updater.shutdown(timeout=25)

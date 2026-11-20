@@ -1,0 +1,105 @@
+"""Offline overnight verification and library publication integration tests."""
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import overnight_audio as audio
+import overnight_library as library
+import overnight_upgrade as overnight
+import soulseek_dj_sync as sync
+from test_overnight_upgrade import candidate
+
+
+@unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg and FFprobe are required')
+class OvernightLibraryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cls.original = root / 'reference.mp3'
+        cls.good = root / 'Artist - Title.flac'
+        cls.transcode = root / 'transcode.flac'
+        for cutoff, path in ((16000, cls.original), (21000, cls.good)):
+            graph = ('anoisesrc=r=48000:d=6:seed=412:amplitude=0.5[noise];'
+                     f'sinc=r=48000:lp={cutoff}:lptaps=2047[ir];'
+                     '[noise][ir]afir=gtype=none,pan=stereo|c0=c0|c1=-0.8*c0[out]')
+            args = (['-c:a', 'libmp3lame', '-b:a', '320k', '-metadata', 'artist=Original Artist',
+                     '-metadata', 'title=Original Title', '-metadata', 'album=Original Album',
+                     '-metadata', 'DJNotes=Keep these custom tags'] if cutoff == 16000 else ['-c:a', 'flac'])
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-filter_complex_threads', '1',
+                            '-filter_complex', graph, '-map', '[out]', '-t', '6', *args, str(path)],
+                           check=True, timeout=20)
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(cls.original),
+                        '-c:a', 'flac', str(cls.transcode)], check=True, timeout=20)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        settings = patch.multiple(sync, DATA=root, DATABASE=root / 'audit.sqlite3',
+                                  CONFIG_FILE=root / 'config.json', REPORT_DIR=root / 'reports')
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.path = root / 'library.mp3'
+        shutil.copy2(self.original, self.path)
+        self.stage = root / 'stage'
+        self.stage.mkdir()
+        self.track = {'path': str(self.path), 'fingerprint': sync.fingerprint(self.path), 'status': 'review',
+                      'item': {'artist': 'Artist', 'title': 'Title', 'uri': 'song:1', 'seconds': 6},
+                      'playlists': [], 'source': audio.YOUTUBE}
+        self.cfg = {**sync.default_config(), 'output_dir': str(root)}
+
+    def verify(self, source):
+        incoming = self.stage / self.good.name
+        shutil.copy2(source, incoming)
+        cand = candidate(seconds=6, size=incoming.stat().st_size)
+        return audio.verify(self.track, cand, incoming, self.stage, self.stage / 'verified', self.cfg, 3)
+
+    def test_transcode_rejection_does_not_change_original(self):
+        with self.assertRaisesRegex(ValueError, 'cutoff|improvement|inconclusive'):
+            self.verify(self.transcode)
+        self.assertEqual(library.digest(self.path), library.digest(self.original))
+
+    def test_verified_upgrade_preserves_tags_and_rollback_recovers(self):
+        verified = self.verify(self.good)
+        self.assertTrue(verified['safe'], verified['alignment'])
+        self.assertGreater(verified['replacement']['cutoff_hz'], verified['original']['cutoff_hz'])
+        self.assertEqual(library.digest(self.path), library.digest(self.original))
+        self.track['verified'] = verified
+        self.track['action'] = {'kind': 'apply', 'token': 'apply-1', 'previous': self.track['fingerprint']}
+        start, _ = library.tag_bounds(self.path)
+        original_tags = self.path.read_bytes()[:start]
+        playlist = {'name': 'Saved', 'url': 'playlist-id'}
+        sync.ensure_tables()
+        sync.remember_selection(playlist, self.track['item'], self.path, 'normal', True)
+        # Simulate an interruption after publishing and before committing history.
+        with patch.object(library, '_record', side_effect=RuntimeError('interrupted')):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                library.apply(self.track, lambda: None)
+        self.assertNotEqual(library.digest(self.path), library.digest(self.original))
+        library.apply(self.track, lambda: None)
+        self.assertEqual(self.path.read_bytes()[:start], original_tags)
+        self.assertEqual(library.digest(self.track['publication']['backup']), library.digest(self.original))
+        self.assertEqual(self.track['status'], 'upgraded')
+        with sync.db() as db:
+            self.assertEqual(db.execute('SELECT fingerprint FROM playlist_selections').fetchone()[0],
+                             sync.fingerprint(self.path))
+        self.assertEqual(audio.eligible_tracks(self.cfg), [])
+        self.track['action'] = {'kind': 'rollback', 'token': 'rollback-1', 'previous': sync.fingerprint(self.path)}
+        library.rollback(self.track, lambda: None)
+        self.assertEqual(self.track['status'], 'rolled back')
+        self.assertEqual(library.digest(self.path), library.digest(self.original))
+        self.assertEqual([t['path'] for t in audio.eligible_tracks(self.cfg)], [str(self.path)])
+
+    def test_changed_original_refuses_publication(self):
+        verified = self.verify(self.good)
+        self.track['verified'] = verified
+        self.track['action'] = {'kind': 'apply', 'token': 'apply-2', 'previous': self.track['fingerprint']}
+        self.path.write_bytes(b'edited by DJ')
+        with self.assertRaisesRegex(RuntimeError, 'changed'):
+            library.apply(self.track, lambda: None)
+        self.assertEqual(self.path.read_bytes(), b'edited by DJ')

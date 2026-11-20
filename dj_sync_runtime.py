@@ -5,6 +5,8 @@ separate sessions: cancel via the marker and allow cleanup before force-stopping
 the worker. Killing just the worker's group cannot kill a tool's separate group.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import itertools
 import os
 from pathlib import Path
@@ -17,6 +19,7 @@ import time
 
 _cancel_file = None
 _tools = {}
+_scoped_tools = ContextVar("dj_sync_tools", default={})
 _POLL_SECONDS = 0.1
 _SUPPORTED_TOOLS = {"ffmpeg", "ffprobe", "yt-dlp", "sockseek"}
 
@@ -99,6 +102,15 @@ def configure(cancel_file=None, tools=None):
     _tools = {} if tools is None else dict(tools)
 
 
+@contextmanager
+def use_tools(tools):
+    token = _scoped_tools.set(tools)
+    try:
+        yield
+    finally:
+        _scoped_tools.reset(token)
+
+
 def check_cancelled():
     """Raise KeyboardInterrupt if the configured cancellation marker exists."""
     if _cancel_file is not None and _cancel_file.exists():
@@ -176,7 +188,7 @@ def run_command(args, **kwargs):
     """
     if not isinstance(args, (str, bytes, os.PathLike)) and args:
         name = os.fspath(args[0])
-        replacement = _tools.get(name)
+        replacement = _scoped_tools.get().get(name) or _tools.get(name)
         if replacement is None and name in _SUPPORTED_TOOLS and shutil.which(name) is None:
             replacement = find_executable(name)
         if replacement is not None:

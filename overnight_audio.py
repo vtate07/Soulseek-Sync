@@ -1,10 +1,12 @@
 """Discover provenance and verify an upgrade in private staging."""
+import csv
 import json
 from pathlib import Path
 import re
 import shutil
 
 import soulseek_dj_sync as sync
+from overnight_library import alignment, digest
 
 
 YOUTUBE = 'youtube_opus_q0'
@@ -20,26 +22,42 @@ def eligible_tracks(cfg):
         selections = [dict(row) for row in db.execute('SELECT * FROM playlist_selections')]
         checks = {row['path']: row['fingerprint'] for row in db.execute(
             "SELECT path,fingerprint FROM extended_smart_checks WHERE status='UPGRADED'")}
+    # The exported quality audit can retain older provenance if the active
+    # database was relocated or rebuilt. The live audit has precedence.
+    try:
+        with (sync.REPORT_DIR / 'latest_quality_report.csv').open(encoding='utf-8-sig', newline='') as stream:
+            rows.extend(row for row in csv.DictReader(stream) if row.get('output_file') and
+                        {'audio_source', 'status', 'source_artist', 'source_title', 'source_ref'} <= row.keys())
+    except (OSError, UnicodeError, csv.Error):
+        pass
     names = {p['url']: p['name'] for p in cfg['playlists']}
     # Saved URLs can have multiple destination-specific selection keys.
     memberships = {}
     for selection in selections:
-        url = selection['playlist_url'].split('\x1f', 1)[0]
+        url = selection['playlist_url']
         name = names.get(url)
+        if name is None and url.startswith('destination:'):
+            folder = Path(selection['output_file']).parent
+            name = next((p['name'] for p in cfg['playlists']
+                         if sync.destination_playlist(p, folder)['_selection_key'] == url), None)
         if name:
             memberships.setdefault(selection['output_file'], set()).add(name)
     root = Path(cfg['output_dir']).expanduser().resolve()
     by_path = {}
     for row in rows:
         path = row['output_file']
-        if row['item_name'] and row['status'] in (*PROVENANCE_STATES, 'NORMAL_FALLBACK', 'EXTENDED_DOWNLOADED'):
+        if row.get('item_name') and row['status'] in (*PROVENANCE_STATES, 'NORMAL_FALLBACK', 'EXTENDED_DOWNLOADED'):
             memberships.setdefault(path, set()).add(row['item_name'])
-        if row['status'] not in PROVENANCE_STATES:
+        legacy_fallback = ('YouTube Opus -> MP3 quality 0 (VBR);' in (row.get('reason') or '')
+                           or (row.get('reason') or '').startswith('Manual YouTube replacement ('))
+        if legacy_fallback and not row['audio_source'] and row['status'] in (*PROVENANCE_STATES, 'NORMAL_FALLBACK'):
+            row['audio_source'] = YOUTUBE
+        if row['status'] not in PROVENANCE_STATES and not legacy_fallback:
             continue
         # Playlist summaries and passive scans can carry no provenance. A published
         # Soulseek replacement has a known audit source or an actual source file.
         if (not row['audio_source'] and row['status'] in ('PASS_BASIC_SCREEN', 'REVIEW_SPECTRUM')
-                and (not row['source_file'] or row['source_file'] == path)):
+                and (not row.get('source_file') or row['source_file'] == path)):
             continue
         by_path.setdefault(path, row)
     eligible = []
@@ -62,9 +80,9 @@ def eligible_tracks(cfg):
             if root / sync.slug(name) in path.parents:
                 playlists.add(name)
         item = {'artist': audit['source_artist'], 'title': audit['source_title'],
-                'uri': audit['source_ref'] or '', 'media_id': audit['media_id'], 'seconds': 0}
+                'uri': audit['source_ref'] or '', 'media_id': audit.get('media_id'), 'seconds': 0}
         try:
-            payload = json.loads(audit['credits_json'] or '{}')
+            payload = json.loads(audit.get('credits_json') or '{}')
             for key in ('artists', 'featured_artists', 'remixers'):
                 value = payload.get(key)
                 if isinstance(value, list) and all(isinstance(name, str) for name in value):
@@ -109,6 +127,8 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
             or (candidate.size and incoming.stat().st_size != candidate.size)):
         raise ValueError('Incomplete or unexpected audio file in transfer staging')
     original = check_original(track)
+    original_path = Path(track['path'])
+    original_hash = digest(original_path)
     metadata = sync.probe(incoming)
     error = sync.validate_input(incoming, metadata)
     if error:
@@ -148,6 +168,12 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
         raise ValueError(f'No measurable spectral improvement over the original ({before} → {after})')
     if event['spectrum_db'] is not None and event['spectrum_db'] < float(cfg.get('spectrum_cutoff_db', -28)):
         raise ValueError('Replacement has weak high-frequency support at the configured threshold')
+    replacement = sync.probe(staged)
+    safe, alignment_note = alignment(original_path, staged, original, replacement, work)
     check_original(track)
-    return {'staged': str(staged), 'original': {**original, 'cutoff_hz': baseline}, 'candidate': metadata,
-            'replacement': {**sync.probe(staged), 'cutoff_hz': cutoff}, 'quality': event['reason']}
+    if digest(original_path) != original_hash:
+        raise ValueError('Original changed during verification')
+    return {'staged': str(staged), 'original_hash': original_hash, 'staged_hash': digest(staged),
+            'original': {**original, 'cutoff_hz': baseline}, 'candidate': metadata,
+            'replacement': {**replacement, 'cutoff_hz': cutoff}, 'quality': event['reason'],
+            'safe': safe, 'alignment': alignment_note}

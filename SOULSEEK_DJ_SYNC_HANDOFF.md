@@ -95,3 +95,17 @@ python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" --help
 ```
 
 Only after confirming it works, optionally delete the two old helper scripts (`smart_sync.py`, `extended_mix_upgrader.py`). New report output is automatically rooted inside the project folder.
+
+## Overnight Quality Upgrade
+
+Open the dedicated desktop window from the main GUI. [Start a session](SOULSEEK_DJ_SYNC_README.md#start-a-session) documents the daemon command, dashboard controls and default limits.
+
+- `overnight_audio.py` reads YouTube fallback provenance in the quality audit and playlist selections. It reuses Soulseek matching and existing audio screening and requires a measurable spectral improvement.
+- `overnight_backend.py` submits search and exact-share jobs to one operator-managed loopback daemon. Sockseek owns its credentials and remote queue recovery. The 3.0.6 API reports byte progress but does not expose search queue length or live position. [Sockseek daemon API](https://github.com/fiso64/sockseek/blob/v3.0.6/docs/openapi.json)
+- `overnight_upgrade.py` checkpoints submission intent, job identifiers, candidate and verification details, and peer observations in `sessions.sqlite3`. On restart it reconciles known and ambiguous submissions. A daemon restart can require new searches. Preserve the app-data and staging directories together.
+- `overnight_ranking.py` estimates wait plus transfer time and adjusts the ranking using reliability, identity confidence and quality history. Production 3.0.6 adapts using wait to first byte, observed throughput and outcomes. Position-based estimation has mocked coverage.
+- `overnight_library.py` checks waveform alignment before automatic publication. Its file hashes, backup and journal support same-path replacement, interrupted-publication recovery and rollback. Backups persist after rollback.
+- `overnight_gui.py` owns the Tk dashboard and background scheduler. Main-window integration coordinates normal desktop downloads with overnight jobs. An advisory lock prevents multiple overnight schedulers sharing the same app-data folder.
+- Reports use the existing report directory. The CSV summarizes tracks and the JSON contains candidate attempts, evidence, outcomes and remaining work. Session state, peer history, staging, backups and reports are local runtime data.
+
+Offline checks use simulated queue time, mocked transfer snapshots, a local Sockseek mock daemon and synthetic FFmpeg files. Run `python3 -m unittest test_overnight_upgrade test_overnight_library` for focused coverage, or `python3 -m unittest discover` for the full regression suite.
