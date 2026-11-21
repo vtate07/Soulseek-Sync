@@ -47,6 +47,9 @@ def window():
     item.filedialog = Mock()
     item.plan = plan()
     item.active, item.closing, item.retry_insert = True, False, False
+    item.scanning = False
+    item.scan_progress = Mock()
+    item.scan_status = Var()
     item.controls = []
     item.cancel_button = Mock()
     item.copy_button, item.open_copy_button = Mock(), Mock()
@@ -212,6 +215,72 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.w.workflow.scan_playlist.call_args.kwargs['plan_path'], self.w.plan['path'])
         self.w.api_module.create_api.assert_not_called()
 
+    def test_scan_animates_with_unknown_then_known_progress_and_blocks_duplicate(self):
+        entered, next_track, completed = (threading.Event() for _ in range(3))
+
+        def scan(*args, cancel, progress, **kwargs):
+            progress({'phase': 'snapshot'})
+            entered.set()
+            if next_track.wait(3):
+                progress({'phase': 'search', 'current': 11, 'total': 80})
+            completed.wait(3)
+            return {**plan(), 'phase': 'review'}
+
+        self.w.workflow.scan_playlist.side_effect = scan
+        scan_button = Mock()
+        self.w.controls.append((scan_button, 'normal'))
+        self.w.scan()
+        thread = self.w.runner.thread
+        try:
+            self.assertTrue(entered.wait(2))
+            scan_button.state.assert_called_with(('disabled',))
+            self.w.scan_progress.start.assert_called_once()
+            self.w.scan()
+            self.w.scan(resume=True)
+            self.w.workflow.scan_playlist.assert_called_once()
+            self.w.poll()
+            self.assertEqual(self.w.scan_status.get(), 'Reading playlist metadata…')
+            self.assertFalse(self.w.scan_progress.stop.called)
+            next_track.set()
+            kind, payload = self.w.runner.events.get(timeout=2)
+            self.w.runner.events.put((kind, payload))
+            self.w.poll()
+            self.assertEqual(self.w.scan_status.get(), 'Scanning 12 of 80 tracks')
+        finally:
+            next_track.set()
+            completed.set()
+            thread.join(3)
+        self.w.poll()
+        self.w.scan_progress.stop.assert_called_once()
+        self.w.scan_progress.grid_remove.assert_called_once()
+        self.assertEqual(self.w.scan_status.get(), 'Scan completed')
+        scan_button.state.assert_called_with(('!disabled',))
+
+    def test_cancel_stops_animation_and_resume_reuses_the_partial_scan(self):
+        entered = threading.Event()
+
+        def scan(*args, cancel, progress, **kwargs):
+            entered.set()
+            cancel.wait(3)
+            return {**plan(), 'phase': 'cancelled'}
+
+        self.w.workflow.scan_playlist.side_effect = scan
+        self.w.scan()
+        self.assertTrue(entered.wait(2))
+        self.w.cancel()
+        self.assertEqual(self.w.scan_status.get(), 'Pausing scan…')
+        self.w.runner.thread.join(3)
+        self.w.poll()
+        self.w.scan_progress.stop.assert_called_once()
+        self.assertEqual(self.w.scan_status.get(), 'Scan paused')
+        self.w.workflow.scan_playlist.side_effect = None
+        self.w.workflow.scan_playlist.return_value = {**plan(), 'phase': 'review'}
+        self.w.scan(resume=True)
+        self.w.runner.thread.join(3)
+        self.w.poll()
+        self.assertEqual(self.w.scan_status.get(), 'Scan completed')
+        self.assertEqual(self.w.workflow.scan_playlist.call_args.kwargs['plan_path'], plan()['path'])
+
     def test_append_passes_selected_saved_playlist_to_workflow(self):
         self.w.saved_targets = {'Download Set': 'PLdestination123'}
         self.w.append_target.get.return_value = 'Download Set'
@@ -256,6 +325,8 @@ class WindowTests(unittest.TestCase):
         self.w.workflow.load_plan.assert_called_once_with("/tmp/partial.json")
         self.w._set_plan.assert_called_once_with(self.w.workflow.load_plan.return_value)
         self.w.messagebox.askyesno.assert_not_called()
+        self.w.scan_progress.stop.assert_called_once()
+        self.assertEqual(self.w.scan_status.get(), 'Scan failed')
 
     def test_saved_failure_shows_category_and_resume_action(self):
         value = plan()

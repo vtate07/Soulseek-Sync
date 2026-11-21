@@ -11,6 +11,7 @@ import threading
 
 
 TOOLS = ("sockseek", "ffmpeg", "ffprobe", "yt-dlp")
+PLAYLIST_FOLDER_SETTING = 'last_custom_playlist_folder'
 TERMINAL = {"COMPLETED", "EXISTING", "FALLBACK", "REVIEW", "FAILED", "STOPPED"}
 STATE_LABELS = {'METADATA': 'Reading metadata', 'CHECKING': 'Checking', 'SEARCHING': 'Searching',
                 'DOWNLOADING': 'Downloading', 'VALIDATING': 'Validating', 'ANALYZING': 'Analyzing',
@@ -39,12 +40,14 @@ def build_command(engine, mode, source, folder, events, cancel, limit="", exclud
         return command + ["_replace-review", "--track", source]
     if not source.strip() or not folder.strip():
         raise ValueError("Select a source and destination folder.")
-    if mode == "Saved Playlist":
+    if mode in {"Saved Playlist", "Playlist URL"}:
         command += ["playlist", source.strip()]
         if playlist_output_dir is not None:
             if not str(playlist_output_dir).strip():
                 raise ValueError("Select a destination folder.")
             command += ['--output-dir', str(playlist_output_dir)]
+            if mode == "Playlist URL":
+                command.append('--custom-destination')
         if str(limit).strip():
             try:
                 number = int(limit)
@@ -298,6 +301,9 @@ class Application:
         self.single_playlist = tk.StringVar()
         self.saved_target = tk.StringVar(value='Own playlist folder')
         self.source = tk.StringVar()
+        self.playlist_url = tk.StringVar()
+        self.url_destination = tk.StringVar(value='default')
+        self.custom_playlist_folder = cfg.get(PLAYLIST_FOLDER_SETTING, '')
         self.library_root = cfg['output_dir']
         self.folder = tk.StringVar(value=cfg["output_dir"])
         self.folders = {'Saved Playlist': cfg['output_dir'], 'Single Song': cfg['output_dir']}
@@ -314,7 +320,7 @@ class Application:
         modes = ttk.Frame(frame)
         modes.grid(row=0, column=1, sticky='w')
         self.mode_buttons = []
-        for name in ('Saved Playlist', 'Single Song'):
+        for name in ('Saved Playlist', 'Single Song', 'Playlist URL'):
             button = ttk.Radiobutton(modes, text=name, value=name, variable=self.mode,
                                      style='Toolbutton', command=self._mode_changed)
             button.pack(side='left', padx=(0, 6))
@@ -332,6 +338,11 @@ class Application:
         self.manage_button = ttk.Button(frame, text="Manage", command=self.manage)
         self.manage_button.grid(row=1, column=2, padx=(6, 0))
         self.controls.append(self.manage_button)
+        self.url_label = ttk.Label(frame, text='Playlist URL')
+        self.url_label.grid(row=1, column=0, sticky='w', padx=(0, 10), pady=4)
+        self.url_entry = ttk.Entry(frame, textvariable=self.playlist_url)
+        self.url_entry.grid(row=1, column=1, columnspan=2, sticky='ew', pady=4)
+        self.controls.append(self.url_entry)
         self.target_label = ttk.Label(frame, text='Save to Playlist')
         self.target_label.grid(row=2, column=0, sticky='w', padx=(0, 10), pady=4)
         self.target_box = ttk.Combobox(frame, textvariable=self.saved_target, state='readonly')
@@ -343,14 +354,23 @@ class Application:
         self.source_entry = ttk.Entry(frame, textvariable=self.source)
         self.source_entry.grid(row=2, column=1, sticky='ew', pady=4)
         self.controls.append(self.source_entry)
+        self.destination_label = ttk.Label(frame, text='Download destination')
+        self.destination_label.grid(row=2, column=0, sticky='w', padx=(0, 10), pady=4)
+        self.destination_options = ttk.Frame(frame)
+        self.destination_options.grid(row=2, column=1, columnspan=2, sticky='w')
+        for label, value in (('Default music library', 'default'), ('Custom folder', 'custom')):
+            option = ttk.Radiobutton(self.destination_options, text=label, value=value,
+                                     variable=self.url_destination, command=self._url_destination_selected)
+            option.pack(side='left', padx=(0, 12))
+            self.controls.append(option)
         self.folder_label = ttk.Label(frame, text='Library root')
         self.folder_label.grid(row=3, column=0, sticky='w', padx=(0, 10), pady=4)
-        folder_entry = ttk.Entry(frame, textvariable=self.folder)
-        folder_entry.grid(row=3, column=1, sticky='ew', pady=4)
-        self.controls.append(folder_entry)
-        browse = ttk.Button(frame, text="Browse", command=self.browse)
-        browse.grid(row=3, column=2, padx=(6, 0))
-        self.controls.append(browse)
+        self.folder_entry = ttk.Entry(frame, textvariable=self.folder)
+        self.folder_entry.grid(row=3, column=1, sticky='ew', pady=4)
+        self.controls.append(self.folder_entry)
+        self.browse_button = ttk.Button(frame, text="Browse", command=self.browse)
+        self.browse_button.grid(row=3, column=2, padx=(6, 0))
+        self.controls.append(self.browse_button)
         self.limit_entry = self._row(frame, 4, "Track count (optional)", ttk.Entry(frame, textvariable=self.limit))
         self.limit_side_box = ttk.Combobox(frame, textvariable=self.limit_side, values=('First', 'Last'),
                                           width=7, state='readonly')
@@ -402,12 +422,19 @@ class Application:
 
     def _states(self):
         playlist = self.mode.get() == 'Saved Playlist'
+        by_url = self.mode.get() == 'Playlist URL'
+        default_url_folder = by_url and self.url_destination.get() == 'default'
         for widget in (self.source_label, self.source_entry):
-            widget.grid_remove() if playlist else widget.grid()
+            widget.grid_remove() if playlist or by_url else widget.grid()
         for widget in (self.target_label, self.target_box):
             widget.grid() if playlist else widget.grid_remove()
+        for widget in (self.playlist_label, self.playlist_box, self.manage_button):
+            widget.grid_remove() if by_url else widget.grid()
+        for widget in (self.url_label, self.url_entry, self.destination_label, self.destination_options):
+            widget.grid() if by_url else widget.grid_remove()
         self.playlist_label.configure(text='Source Playlist' if playlist else 'Save to Playlist')
-        self.folder_label.configure(text='Library root' if playlist and self.saved_target.get() == 'Own playlist folder'
+        self.folder_label.configure(text='Library root' if default_url_folder or
+                                    (playlist and self.saved_target.get() == 'Own playlist folder')
                                     else 'Destination folder')
         self.target_box.configure(values=['Own playlist folder', 'Custom folder'] + list(self.single_names))
         self.playlist_box.configure(textvariable=self.playlist if playlist else self.single_playlist,
@@ -417,9 +444,12 @@ class Application:
         if not self.worker.busy:
             self.playlist_box.configure(state='readonly')
             self.target_box.configure(state='readonly')
-            self.source_entry.configure(state="disabled" if playlist else "normal")
-            self.limit_entry.configure(state="normal" if playlist else "disabled")
-            self.limit_side_box.configure(state="readonly" if playlist else "disabled")
+            self.source_entry.configure(state="disabled" if playlist or by_url else "normal")
+            self.limit_entry.configure(state="normal" if playlist or by_url else "disabled")
+            self.limit_side_box.configure(state="readonly" if playlist or by_url else "disabled")
+            if default_url_folder:
+                self.folder_entry.configure(state='readonly')
+                self.browse_button.configure(state='disabled')
         self.cancel_button.configure(state="normal" if self.worker.busy else "disabled")
         self._update_replace_button()
 
@@ -480,6 +510,10 @@ class Application:
     def _folder_changed(self, *args):
         if self.setting_folder:
             return
+        if self.mode.get() == 'Playlist URL':
+            if self.url_destination.get() == 'custom':
+                self.custom_playlist_folder = self.folder.get()
+            return
         self.folders[self.mode.get()] = self.folder.get()
         if self.mode.get() == 'Single Song':
             self.single_playlist.set('Custom folder')
@@ -491,10 +525,19 @@ class Application:
     def _mode_changed(self):
         self.folders[self.current_mode] = self.folder.get()
         self.current_mode = self.mode.get()
+        if self.current_mode == 'Playlist URL':
+            self._url_destination_selected()
+            return
         self._set_folder(self.folders[self.current_mode])
         if self.current_mode == 'Saved Playlist':
             self._saved_target_selected()
         self._playlist_selected()
+        self._states()
+
+    def _url_destination_selected(self):
+        folder = (self.custom_playlist_folder if self.url_destination.get() == 'custom'
+                  else self.engine.config_load()['output_dir'])
+        self._set_folder(folder)
         self._states()
 
     def _playlist_selected(self, event=None):
@@ -521,9 +564,30 @@ class Application:
                                     else 'Destination folder')
 
     def browse(self):
+        if self.mode.get() == 'Playlist URL':
+            if self.url_destination.get() == 'custom':
+                self._guard(self._browse_playlist_folder)
+            return
         folder = self.filedialog.askdirectory(parent=self.root, initialdir=self.folder.get() or None)
         if folder:
             self.folder.set(folder)
+
+    def _browse_playlist_folder(self):
+        initial = Path(self.custom_playlist_folder).expanduser()
+        if not self.custom_playlist_folder or not initial.is_dir():
+            initial = Path(self.engine.config_load()['output_dir']).expanduser()
+        folder = self.filedialog.askdirectory(parent=self.root, initialdir=str(initial) if initial.is_dir() else None,
+                                              mustexist=False)
+        if folder:
+            folder = str(self.engine.writable_playlist_folder(folder))
+            self._remember_playlist_folder(folder)
+            self.folder.set(folder)
+
+    def _remember_playlist_folder(self, folder):
+        cfg = self.engine.config_load()
+        if cfg.get(PLAYLIST_FOLDER_SETTING) != folder:
+            cfg[PLAYLIST_FOLDER_SETTING] = folder
+            self.engine.config_save(cfg)
 
     def open_folder(self):
         folder = Path(self.folder.get()).expanduser()
@@ -572,7 +636,12 @@ class Application:
             return
         import youtube_extended_gui
         initial = None
-        if self.mode.get() == 'Saved Playlist':
+        if self.mode.get() == 'Playlist URL':
+            try:
+                initial = youtube_extended_gui.source_playlist_url(self.playlist_url.get())
+            except ValueError:
+                pass
+        elif self.mode.get() == 'Saved Playlist':
             matches = [p for p in self.engine.config_load().get('playlists', [])
                        if p['name'] == self.playlist.get() and self.engine.is_supported_playlist(p['url'])]
             if len(matches) == 1:
@@ -695,13 +764,21 @@ class Application:
         if self.worker.busy or (updater is not None and updater.active) or not self.check_tools():
             return
         cfg = self.engine.config_load()
-        playlist_mode = self.mode.get() == "Saved Playlist"
+        mode = self.mode.get()
+        playlist_mode = mode == "Saved Playlist"
+        by_url = mode == "Playlist URL"
         source = self.source.get()
         if playlist_mode:
             matches = [p for p in cfg.get('playlists', []) if p['name'].casefold() == self.playlist.get().casefold()]
             if len(matches) != 1:
                 raise ValueError('Choose one uniquely named playlist. Use Manage to add or correct saved playlists.')
             source = matches[0]['url']
+        elif by_url:
+            from youtube_extended_gui import source_playlist_url
+            from soundcloud_support import is_soundcloud_playlist
+            source = self.playlist_url.get().strip()
+            if not is_soundcloud_playlist(source):
+                source = source_playlist_url(source)
         folder = self.folder.get().strip()
         if folder:
             folder = str(Path(folder).expanduser().resolve())
@@ -710,20 +787,32 @@ class Application:
             playlist_output_dir = str(Path(folder) / self.engine.slug(matches[0]['name'])) if folder else ''
             if self.saved_target.get() != 'Own playlist folder':
                 playlist_output_dir = folder
-        build_command(self.engine.__file__, self.mode.get(), source, folder, "events", "cancel", self.limit.get(),
+        elif by_url and self.url_destination.get() == 'custom':
+            folder = str(self.engine.writable_playlist_folder(folder))
+            playlist_output_dir = folder
+        build_command(self.engine.__file__, mode, source, folder, "events", "cancel", self.limit.get(),
                       playlist_output_dir=playlist_output_dir)
+        if by_url:
+            from spotify_source import CLIENT_ID_SETTING, playlist_id
+            if playlist_id(source) and not cfg.get(CLIENT_ID_SETTING):
+                from youtube_extended_gui import edit_spotify_client_id
+                if not edit_spotify_client_id(self.engine, self.root):
+                    return
+            if playlist_output_dir is not None:
+                self._remember_playlist_folder(folder)
+                self.custom_playlist_folder = folder
         if playlist_mode and self.saved_target.get() == 'Own playlist folder':
             self.library_root = folder
             cfg["output_dir"] = folder
             self.engine.config_save(cfg)
         self._set_folder(folder)
-        self.folders[self.mode.get()] = folder
-        if playlist_mode:
+        self.folders[mode] = folder
+        if playlist_mode or by_url:
             options = {'limit_from_end': True} if self.limit_side.get() == 'Last' and self.limit.get().strip() else {}
-            self.worker.start(self.engine.__file__, self.mode.get(), source, folder, self.limit.get(),
+            self.worker.start(self.engine.__file__, mode, source, folder, self.limit.get(),
                               playlist_output_dir=playlist_output_dir, **options)
         else:
-            self.worker.start(self.engine.__file__, self.mode.get(), source, folder, self.limit.get())
+            self.worker.start(self.engine.__file__, mode, source, folder, self.limit.get())
         self.model = JobModel()
         self.notice = ""
         self.tree.delete(*self.tree.get_children())

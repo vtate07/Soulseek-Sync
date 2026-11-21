@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import errno
 import hashlib
 import json
 import math
@@ -42,6 +43,7 @@ from song_titles import EXTENDED_LABEL, RADIO_LABEL, VIDEO_WORDS, clean_title, _
 import dj_sync_runtime as runtime
 from dj_sync_runtime import run_command
 import soundcloud_support as soundcloud
+import spotify_source
 
 HOME = Path.home()
 DEST = HOME / "Music" / "Updated Mixxx"
@@ -146,6 +148,9 @@ def db():
                 cx.execute("UPDATE extended_smart_checks SET checked_at='' WHERE status!='UPGRADED'")
         if 'media_id' not in {r[1] for r in cx.execute('PRAGMA table_info(events)')}:
             cx.execute('ALTER TABLE events ADD COLUMN media_id TEXT')
+        for column, kind in (('source_playlist_url', 'TEXT'), ('custom_playlist_destination', 'INTEGER')):
+            if column not in {r[1] for r in cx.execute('PRAGMA table_info(events)')}:
+                cx.execute(f'ALTER TABLE events ADD COLUMN {column} {kind}')
         cx.execute("CREATE INDEX IF NOT EXISTS ix_source_ref ON events(source_ref)")
         cx.commit()
         with cx:
@@ -157,7 +162,8 @@ def db():
 def record(*, connection=None, **kwargs):
     fields = ("created_at", "source_ref", "item_name", "source_artist", "source_title",
               "source_file", "output_file", "input_codec", "input_bitrate", "sample_rate",
-              "input_bitdepth", "spectrum_db", "spectrum_png", "status", "reason", "cutoff_hz", "audio_source", "credits_json", "media_id")
+              "input_bitdepth", "spectrum_db", "spectrum_png", "status", "reason", "cutoff_hz", "audio_source",
+              "credits_json", "media_id", "source_playlist_url", "custom_playlist_destination")
     vals = {k: kwargs.get(k) for k in fields}
     vals["created_at"] = timestamp()
     vals["reason"] = vals["reason"] or ""
@@ -524,9 +530,10 @@ def validate_soundcloud_audio(meta):
     return None
 
 
-def failure_event(uri, item, artist, title, why, status="DOWNLOAD_FAILED", *, media_id=None):
+def failure_event(uri, item, artist, title, why, status="DOWNLOAD_FAILED", *, media_id=None, source_playlist_url=None):
     record(source_ref=uri, item_name=item, source_artist=artist, source_title=title,
-           status=status, reason=why or "Source search/transfer failed", media_id=media_id)
+           status=status, reason=why or "Source search/transfer failed", media_id=media_id,
+           source_playlist_url=source_playlist_url)
 
 
 def hook(args):
@@ -597,6 +604,21 @@ def is_supported_playlist(value):
     return is_youtube_playlist(value) or soundcloud.is_soundcloud_playlist(value)
 
 
+def playlist_reference(url):
+    """Stable report reference without SoundCloud share credentials."""
+    if not url:
+        return None
+    spotify_id = spotify_source.playlist_id(url)
+    if spotify_id:
+        return 'https://open.spotify.com/playlist/' + spotify_id
+    parts = urlsplit(url)
+    if is_youtube_playlist(url):
+        return 'https://www.youtube.com/playlist?list=' + quote(parse_qs(parts.query)['list'][0], safe='')
+    if soundcloud.is_soundcloud_playlist(url):
+        return 'https://' + parts.hostname + '/' + '/'.join(parts.path.strip('/').split('/')[:3])
+    return None
+
+
 def source_media_id(item):
     if item.get('media_id'):
         return item['media_id']
@@ -613,6 +635,20 @@ def source_media_id(item):
 
 def selection_ref(item):
     return source_media_id(item) if item.get('provider') == 'soundcloud' else item['uri']
+
+
+def writable_playlist_folder(folder):
+    if not str(folder).strip():
+        raise ValueError('Choose a custom destination folder.')
+    path = Path(folder).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f'Destination folder does not exist or is not a directory: {path}')
+    try:
+        with tempfile.NamedTemporaryFile(prefix='.dj-sync-write-', dir=path):
+            pass
+    except OSError as exc:
+        raise ValueError(f'Destination folder is not writable: {path} ({exc.strerror or exc})') from exc
+    return path
 
 
 def destination_playlist(playlist, folder):
@@ -649,6 +685,15 @@ def playlist_metadata(playlist, limit=None, runner=None, *, limit_from_end=False
         raise ValueError("Track limit must be positive")
     tail = limit if limit_from_end else None
     extraction_limit = None if tail else limit
+    spotify_id = spotify_source.playlist_id(playlist['url'])
+    if spotify_id:
+        client_id = config_load().get(spotify_source.CLIENT_ID_SETTING, '')
+        title, entries = spotify_source.read_playlist(spotify_id, client_id, limit, runtime.check_cancelled,
+                                                      limit_from_end=bool(tail))
+        if playlist.get('name') == playlist_reference(playlist['url']):
+            playlist['name'] = title
+        tracks = [entry if isinstance(entry, dict) else {} for entry in entries]
+        return [{**entry, 'provider': 'spotify', 'title': entry.get('name')} for entry in tracks]
     if soundcloud.is_soundcloud_url(playlist['url']):
         options = {'limit_from_end': True} if tail else {}
         return soundcloud.playlist_entries(playlist['url'], limit=limit, runner=runner, **options)
@@ -668,6 +713,14 @@ def playlist_metadata(playlist, limit=None, runner=None, *, limit_from_end=False
 
 def playlist_track(entry, runner=None):
     """Use the normal version only as identity/duration metadata, never as audio."""
+    if entry.get('provider') == 'spotify':
+        title, artists, seconds, available = spotify_source.track_metadata(entry)
+        ident = str(entry.get('id') or '')
+        if not available or not re.fullmatch(r'[A-Za-z0-9]{22}', ident):
+            raise ValueError('Spotify entry has no usable track ID, artist or duration')
+        uri = f'https://open.spotify.com/track/{ident}'
+        return {'provider': 'spotify', 'id': ident, 'uri': uri, 'media_id': 'spotify:' + ident,
+                'artist': ', '.join(artists), 'artists': artists, 'title': title, 'seconds': seconds}
     if (entry.get('provider') == 'soundcloud' or
             str(entry.get('ie_key') or entry.get('extractor_key') or entry.get('extractor') or '').lower().startswith('soundcloud') or
             any(soundcloud.is_soundcloud_url(str(entry.get(key) or '')) for key in ('url', 'webpage_url'))):
@@ -980,7 +1033,8 @@ def export_report():
     path = REPORT_DIR / "latest_quality_report.csv"
     cols = ("created_at", "status", "item_name", "source_artist", "source_title", "source_ref",
             "input_codec", "input_bitrate", "sample_rate", "input_bitdepth", "spectrum_db",
-            "source_file", "output_file", "spectrum_png", "cutoff_hz", "audio_source", "credits_json", "media_id", "reason")
+            "source_file", "output_file", "spectrum_png", "cutoff_hz", "audio_source", "credits_json", "media_id", "reason",
+            "source_playlist_url", "custom_playlist_destination")
     with db() as cx, path.open("w", newline="", encoding="utf-8-sig") as h:
         writer = csv.writer(h)
         writer.writerow(cols)
@@ -1102,6 +1156,8 @@ def parse_args():
     target = playlist.add_mutually_exclusive_group()
     target.add_argument('-o', '--output-dir', help='Exact local destination folder')
     target.add_argument('--into-playlist', help='Append into this saved playlist local folder (name)')
+    playlist.add_argument('--custom-destination', action='store_true',
+                          help='Require an existing writable --output-dir and exclude new files from Overnight')
     song = sub.add_parser("song", help="Single YouTube/SoundCloud track URL or Artist - Song")
     song.add_argument("query")
     song.add_argument('-o', '--output-dir', help='Destination folder (otherwise choose interactively)')
@@ -1156,14 +1212,24 @@ def main():
         if args.command == "_hook":
             hook(args)
         elif args.command == "playlist":
-            if not is_supported_playlist(args.url):
-                raise ValueError("YouTube or SoundCloud playlist URL required")
+            spotify_id = spotify_source.playlist_id(args.url)
+            if not (spotify_id or is_supported_playlist(args.url)):
+                raise ValueError("YouTube, SoundCloud or Spotify playlist URL required")
             options = {'limit_from_end': True} if args.last and args.limit is not None else {}
             if args.preview:
+                if spotify_id:
+                    raise ValueError('Use YouTube Replacement Finder to scan a Spotify playlist.')
                 sys.exit(preview_playlist(args.url, limit=args.limit, **options))
-            saved = next((p for p in config_load()["playlists"] if p["url"] == args.url),
-                         {"name": args.url, "url": args.url})
+            reference = playlist_reference(args.url)
+            saved = next((p for p in config_load()["playlists"] if p["url"] == args.url), None)
+            if saved is None:
+                saved = {"name": reference if args.custom_destination or spotify_id else args.url, "url": args.url}
             output = args.output_dir
+            if args.custom_destination:
+                if output is None:
+                    raise ValueError('Custom folder downloads require --output-dir')
+                output = writable_playlist_folder(output)
+                saved = {**saved, '_custom_destination': True}
             if args.into_playlist:
                 cfg = config_load()
                 matches = [p for p in cfg['playlists'] if p['name'].casefold() == args.into_playlist.casefold()]
@@ -2002,7 +2068,7 @@ PASS = {'PASS_BASIC_SCREEN', 'SKIPPED_SOCKSEEK_INDEX', 'EXTENDED_UPGRADED',
         'EXTENDED_DOWNLOADED', 'EXTENDED_EXISTING', 'NORMAL_FALLBACK', 'SOURCE_DOWNLOADED', 'SOURCE_EXISTING'}
 FAILURE = {'DOWNLOAD_FAILED', 'BAD_QUALITY', 'PROCESSING_FAILED', 'MISSING', 'CONFLICT', 'SPECTRUM_REJECTED'}
 CHECK_COOLDOWN_DAYS = 14
-COLUMNS = ['playlist', 'type', 'track', 'status', 'details', 'local_file', 'spectrum_png']
+COLUMNS = ['playlist', 'type', 'track', 'status', 'details', 'local_file', 'spectrum_png', 'source_playlist_url']
 
 
 def ensure_tables():
@@ -2027,6 +2093,9 @@ def existing_playlist_track(playlist, item):
     with db() as cx:
         row = cx.execute("SELECT * FROM playlist_selections WHERE playlist_url=? AND source_ref=?",
                          (playlist.get('_selection_key', playlist['url']), selection_ref(item))).fetchone()
+        published_custom = (set() if exact_folder or row else
+                            {event[0] for event in cx.execute(
+                                'SELECT output_file FROM events WHERE custom_playlist_destination=1')})
         history = cx.execute("SELECT source_ref,output_file,media_id FROM events WHERE output_file IS NOT NULL "
                              "AND status IN ('PASS_BASIC_SCREEN','REVIEW_SPECTRUM','SKIPPED_SOCKSEEK_INDEX',"
                              "'EXTENDED_DOWNLOADED','EXTENDED_UPGRADED','NORMAL_FALLBACK','EXTENDED_EXISTING',"
@@ -2037,7 +2106,7 @@ def existing_playlist_track(playlist, item):
     else:
         prior = next((r for r in history if (r['media_id'] == source_media_id(item) or r['source_ref'] == item['uri'] or
                       (youtube_id(item['uri']) and youtube_id(r['source_ref']) == youtube_id(item['uri']))) and
-                      r['output_file'] and Path(r['output_file']).is_file() and
+                      r['output_file'] and r['output_file'] not in published_custom and Path(r['output_file']).is_file() and
                       root in Path(r['output_file']).resolve().parents and
                       (not exact_folder or Path(r['output_file']).resolve().parent == root)), None)
         if not prior:
@@ -2109,12 +2178,37 @@ def new_download_path(folder, identity, source_ref):
     return path
 
 
+def publish_new_download(pending, destination):
+    """Publish beside the staging file while refusing a filename claimed during transfer."""
+    if os.name == 'nt':
+        pending.rename(destination)  # Windows rename fails if the destination exists.
+        return
+    try:
+        os.link(pending, destination)
+    except OSError as exc:
+        if exc.errno not in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM):
+            raise
+        # Some removable filesystems do not support hard links.
+        with destination.open('xb'):
+            pass
+        try:
+            pending.replace(destination)
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+
+
 def download_playlist_track(playlist, item, source, destination, *, candidate=None, existing=None, runner=None, progress=None,
                             extended_candidate=True, provider='soulseek', review_replacement=False):
     """Validate in staging, then publish atomically; never overwrite an untracked file."""
     cfg = config_load()
-    destination = Path(destination) if review_replacement else Path(destination).resolve()
-    if destination.exists() and (existing is None or destination != existing['path']):
+    destination = Path(destination)
+    if not review_replacement:
+        destination = destination.parent.resolve() / destination.name
+    custom = playlist.get('_custom_destination')
+    if custom and destination.parent != Path(playlist['output_dir']):
+        raise ValueError('Custom destination folder moved or changed.')
+    if destination.is_symlink() or (destination.exists() and (existing is None or destination != existing['path'])):
         raise RuntimeError('Untracked destination already exists; refusing to overwrite: ' + str(destination))
     DATA.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='playlist-track-', dir=DATA) as work:
@@ -2233,8 +2327,13 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
                      reason=quality_reason, spectrum_png=event['spectrum_png'], spectrum_db=event['spectrum_db'],
                      cutoff_hz=event['cutoff_hz'],
                      audio_source='soundcloud_best_q0' if provider == 'soundcloud' else event['audio_source'],
-                     credits_json=credits_payload(item), media_id=source_media_id(item))
-        destination.parent.mkdir(parents=True, exist_ok=True)
+                     credits_json=credits_payload(item), media_id=source_media_id(item),
+                     source_playlist_url=playlist_reference(playlist.get('url')),
+                     custom_playlist_destination=1 if custom else None)
+        if not custom:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+        elif destination.parent.resolve() != destination.parent or not destination.parent.is_dir():
+            raise ValueError(f'Custom destination folder is no longer available: {destination.parent}')
         if progress:
             progress('SAVING', 'Audio verified; publishing final MP3')
         with tempfile.NamedTemporaryFile(prefix='.dj-selected-', suffix='.mp3', dir=destination.parent, delete=False) as temp:
@@ -2246,16 +2345,23 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
             runtime.check_cancelled()
             if review_replacement:
                 publish_review_replacement(destination, pending, existing['fingerprint'], audit)
-            elif destination.exists():
-                if not existing or (existing.get('fingerprint') and existing['fingerprint'] != fingerprint(destination)):
+            elif existing and destination.exists():
+                if destination.is_symlink() or (existing.get('fingerprint') and existing['fingerprint'] != fingerprint(destination)):
                     raise RuntimeError('Destination changed during sync; refusing to replace it')
                 backup_dir = HOME / 'Music' / 'DJ Sync Backups' / 'Extended Mixes'
                 backup_dir.mkdir(parents=True, exist_ok=True)
                 backup = backup_dir / (slug(destination.stem) + '-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '.mp3')
                 shutil.copy2(destination, backup)
                 print('Original backed up:', backup)
-            if not review_replacement:
                 pending.replace(destination)
+                record(**audit)
+            else:
+                if custom:
+                    publish_new_download(pending, destination)
+                else:
+                    if destination.exists() or destination.is_symlink():
+                        raise RuntimeError('Destination changed during sync; refusing to replace it')
+                    pending.replace(destination)
                 record(**audit)
         finally:
             pending.unlink(missing_ok=True)
@@ -2327,7 +2433,7 @@ def record_soulseek_report(playlist, item, status, diagnostics):
     if diagnostics:
         record(source_ref=item['uri'], item_name=playlist['name'], source_artist=item['artist'],
                source_title=item['title'], status=status, reason='\n'.join(diagnostics),
-               media_id=source_media_id(item))
+               media_id=source_media_id(item), source_playlist_url=playlist_reference(playlist.get('url')))
 
 
 def download_soulseek_candidates(playlist, item, destination, candidates, diagnostics, *,
@@ -2498,6 +2604,11 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
     rows, failures, checks = [], 0, 0
     soundcloud_choices = None
     for number, entry in enumerate(entries, 1):
+        if playlist.get('_custom_destination'):
+            folder = Path(playlist['output_dir'])
+            if folder.resolve() != folder or not folder.is_dir():
+                tracker.stop()
+                raise ValueError(f'Custom destination folder is no longer available: {folder}')
         item = None
         try:
             tracker.update(number - 1, 'METADATA')
@@ -2621,6 +2732,7 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                    audio_source=quality_audit['audio_source'] if quality_audit else None,
                    credits_json=credits_payload(item),
                    media_id=source_media_id(item),
+                   source_playlist_url=playlist_reference(playlist.get('url')),
                    spectrum_png=png)
             rows.append({'playlist': playlist['name'], 'type': 'selection', 'track': identity,
                          'status': status, 'details': reason, 'local_file': str(path), 'spectrum_png': png})
@@ -2640,7 +2752,8 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
             failure_event(uri, playlist['name'], item['artist'] if item else '',
                           item['title'] if item else str(entry.get('title') or ''), str(exc),
                           media_id=source_media_id(item) if item else
-                          ('soundcloud:' + str(entry['id']) if soundcloud.is_soundcloud_url(playlist['url']) and entry.get('id') else None))
+                          ('soundcloud:' + str(entry['id']) if soundcloud.is_soundcloud_url(playlist['url']) and entry.get('id') else None),
+                          source_playlist_url=playlist_reference(playlist['url']))
             if isinstance(exc, SockseekError) and exc.fatal:
                 tracker.stop()
                 print('Sockseek aborted; stopping without further downloads.', file=sys.stderr)
@@ -2979,14 +3092,17 @@ def smart_run(*, playlists=None, limit=None, auto_upgrade=True, max_extended=0,
     issues = []
     exit_codes = []
     from_soundcloud = soundcloud.is_soundcloud_url(playlists[0]['url'])
+    from_spotify = bool(spotify_source.playlist_id(playlists[0]['url']))
     print('\nSINGLE-PLAYLIST SYNC - ' + ('REQUESTED SOUNDCLOUD VERSIONS' if from_soundcloud else 'EXTENDED FIRST'))
     print('Music:', sync.config_load()['output_dir'])
     print('Playlist:', playlists[0]['name'])
     print('Each track: SoundCloud metadata -> normal Soulseek search -> best SoundCloud fallback' if from_soundcloud else
-          'Each track: YouTube metadata -> extended search -> verified download (normal only as fallback)')
+          ('Each track: Spotify metadata' if from_spotify else 'Each track: YouTube metadata') +
+          ' -> extended search -> verified download (normal only as fallback)')
     if playlists[0].get('output_dir'):
         print('Destination:', playlists[0]['output_dir'])
     for n, playlist in enumerate(playlists, 1):
+        first_row = len(issues)
         print(f'\n[{n}/{len(playlists)}] {playlist["name"]}', flush=True)
         mark = snapshot_event_id()
         print('[1/2] Resolving songs and ' + ('searching requested versions...' if from_soundcloud else
@@ -3005,22 +3121,25 @@ def smart_run(*, playlists=None, limit=None, auto_upgrade=True, max_extended=0,
         new_events = [e for e in events_since(mark) if not e['output_file'] or
                       not Path(e['output_file']).resolve().is_relative_to(DATA.resolve())]
         issues.extend(event_report(playlist, new_events))
+        fatal = rc < 0 or rc in (134, 137)
         if rc:
             issues.append({'playlist': playlist['name'], 'type': 'audio',
                            'track': 'Playlist sync', 'status': 'DOWNLOAD_FAILED',
                            'details': f'Playlist sync returned code {rc}; completed files are preserved.',
                            'local_file': '', 'spectrum_png': ''})
-            if rc < 0 or rc in (134, 137):
-                print('Sockseek aborted or was killed. Stopping sync to avoid repeated crashes.')
-                break
-        print('[2/2] Checking playlist coverage...', flush=True)
-        if include_coverage:
+        if include_coverage and not from_spotify and not fatal:
+            print('[2/2] Checking playlist coverage...', flush=True)
             try:
                 issues.extend(report_coverage(playlist, limit=limit, **options))
             except Exception as e:
                 issues.append({'playlist': playlist['name'], 'type': 'playlist',
                                'track': 'Playlist coverage', 'status': 'COVERAGE_UNAVAILABLE',
                                'details': str(e), 'local_file': '', 'spectrum_png': ''})
+        for row in issues[first_row:]:
+            row['source_playlist_url'] = playlist_reference(playlist['url'])
+        if fatal:
+            print('Sockseek aborted or was killed. Stopping sync to avoid repeated crashes.')
+            break
     issues = _dedupe_issues(issues)
     report, _ = write_csv(issues)
     print_summary(issues, exit_codes, report)

@@ -210,13 +210,16 @@ def scan_playlist(api, url, directory, *, limit, plan_path, cancel, progress, sp
             finder.save_plan(plan)
         plan['phase'] = 'search'
         completed = {}
+        total = len(plan['rows'])
         for row in plan['rows']:
             finder._check(cancel)
             if row['state'] == 'UNAVAILABLE':
                 continue
+            finder._event(plan, progress, current=row['index'], total=total)
             if not row.get('available'):
                 _resolve(row, api, cache)
                 if row['state'] == 'UNAVAILABLE':
+                    finder.save_plan(plan)
                     continue
             queries = _queries(row['identity'])
             for platform in PLATFORMS:
@@ -260,18 +263,19 @@ def scan_playlist(api, url, directory, *, limit, plan_path, cancel, progress, sp
                     completed[key] = list(old.values())
             row['state'] = ('PENDING' if any(row['searches'].get(p) in (None, 'Search Paused') for p in PLATFORMS)
                             else 'MATCHES' if row['candidates'] else 'NO_MATCH')
-            if (row['index'] + 1) % 10 == 0:
-                finder.save_plan(plan)
-            finder._event(plan, progress, index=row['index'], title=row['title'], status=row['state'])
+            finder.save_plan(plan)
+            finder._event(plan, progress, index=row['index'], total=total, title=row['title'], status=row['state'])
+        finder._check(cancel)
         plan['messages'] = list(failures.values())
         if not spotify_client_id:
             plan['messages'].append('Add a Spotify Client ID and use Resume Scan to search Spotify.')
         plan['phase'] = 'paused' if failures else 'review'
-    except finder._Cancelled:
-        plan['phase'] = 'cancelled'
     except Exception as exc:
-        plan['phase'] = 'paused'
-        plan['messages'] = [str(exc)] if isinstance(exc, finder.PlanError) else ['SoundCloud scan interrupted. Resume Scan to retry.']
+        if isinstance(exc, finder._Cancelled) or type(exc).__name__ == 'UpdaterCancelled':
+            plan['phase'] = 'cancelled'
+        else:
+            plan['phase'] = 'error'
+            plan['messages'] = [str(exc)] if isinstance(exc, finder.PlanError) else ['SoundCloud scan interrupted. Resume Scan to retry.']
     finder.save_plan(plan)
     return plan
 

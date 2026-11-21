@@ -13,6 +13,9 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 
+CLIENT_ID_SETTING = 'spotify_client_id'
+
+
 def playlist_id(value):
     value = str(value or '').strip()
     parts = urlsplit(value)
@@ -21,6 +24,16 @@ def playlist_id(value):
     else:
         match = re.fullmatch(r'spotify:playlist:([A-Za-z0-9]{22})', value)
     return match[1] if match else None
+
+
+def track_metadata(track):
+    track = track if isinstance(track, dict) else {}
+    title = track.get('name') or 'Unavailable Spotify track'
+    artists = [artist['name'] for artist in track.get('artists') or [] if artist.get('name')]
+    duration = track.get('duration_ms')
+    seconds = duration / 1000 if type(duration) is int and duration > 0 else 0
+    available = bool(track.get('type') == 'track' and artists and seconds and track.get('name'))
+    return title, artists, seconds, available
 
 
 def _json(url, *, data=None, headers=None):

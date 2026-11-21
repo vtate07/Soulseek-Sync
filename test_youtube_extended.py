@@ -636,6 +636,9 @@ class ExtendedTests(unittest.TestCase):
         plan = workflow.load_plan(events[-1]['path'])
         self.assertEqual(plan['phase'], 'quota')
         self.assertEqual(plan['rows'][0]['state'], 'PENDING')
+        self.assertNotIn('total', events[0])
+        current = next(event for event in events if 'current' in event)
+        self.assertEqual((current['current'], current['total']), (0, len(plan['rows'])))
         self.api.fail_get = None
         self.assertEqual(self.scan(plan_path=plan['path'])['phase'], 'review')
 

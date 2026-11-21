@@ -102,6 +102,14 @@ Only after confirming it works, optionally delete the two old helper scripts (`s
 
 Each platform records search completion separately. Interrupted or rate-limited searches retain the other provider’s results. Local sync rechecks approved equivalents and longer versions against the current SoundCloud identity before using them. The audit keeps the original SoundCloud URL and track ID, stores the match URL in the credits payload, and records audio provenance separately. The normal quality verification and Overnight eligibility rules then apply to the resulting file.
 
+## Scan progress and playlist destinations
+
+The Finder uses its existing worker queue. YouTube, Spotify, and SoundCloud scans report the track position and total once the metadata snapshot is available. Tk animates the progress bar independently of requests. Completed rows are checkpointed in the plan. Cancellation and provider pauses leave the plan available for **Resume Scan**.
+
+**Playlist URL** passes an unsaved source to the existing `playlist` worker command. The default uses the library settings. The custom option passes `--output-dir` and `--custom-destination`, validates the exact directory in the GUI and worker, and remembers the path in `last_custom_playlist_folder`. Spotify uses its existing read-only PKCE importer and feeds identity and duration into the shared download and quality pipeline.
+
+Destination-specific selection keys still record verified files per source and folder. The audit records `source_playlist_url` and marks files published to a direct custom destination. Overnight reads that flag from live history or the exported quality audit. The Spotify track ID remains associated with a verified YouTube fallback. Track-level publication uses staging in the destination filesystem and preserves files claimed by another download.
+
 ## Overnight Quality Upgrade
 
 Open the desktop window from the main GUI. The README covers automatic daemon startup, runtime settings and the review workflow. [Start a session](SOULSEEK_DJ_SYNC_README.md#start-a-session)

@@ -7,14 +7,18 @@ folder selection fail closed unless a test explicitly supplies a fake.
 import contextlib
 import copy
 import csv
+import errno
 import io
+import json
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import overnight_audio
 import soulseek_dj_sync as sync
 
 
@@ -153,6 +157,139 @@ class CleanupDestinationTests(unittest.TestCase):
                 output.unlink()
         self.assertEqual(len(self.images), 3)
         self.assert_no_image_references()
+
+    def run_playlist(self, url, folder=None):
+        arguments = ['engine', 'playlist', url]
+        if folder is not None:
+            arguments += ['--output-dir', str(folder), '--custom-destination']
+        with patch.object(sys, 'argv', arguments), self.assertRaises(SystemExit) as exit_code:
+            sync.main()
+        return exit_code.exception.code
+
+    def test_imports_use_one_exact_destination_and_retain_provider_history(self):
+        custom = self.library / 'Unmanaged export'
+        custom.mkdir()
+        collision = custom / 'Artist - Song.mp3'
+        collision.write_bytes(b'existing file')
+        self.mock('check_spectrogram', return_value=True)
+        self.mock('search_extended_candidates', return_value=([], 'No safe extended match'))
+        youtube = 'https://www.youtube.com/playlist?list=PLabcdefghijk'
+        soundcloud = 'https://soundcloud.com/artist/sets/set'
+        spotify = 'https://open.spotify.com/playlist/' + 'a' * 22
+        spotify_track = 'b' * 22
+        normal_entry = {'id': self.item['id'], 'artist': 'Artist', 'track': 'Song', 'duration': 200}
+        sc_item = {**self.item, 'uri': 'https://soundcloud.com/artist/song',
+                   'id': 'soundcloud:101', 'provider': 'soundcloud'}
+        candidate = sync.Candidate(200, r'peer\Music\Song.mp3', 'Song.mp3', '.mp3', 'offline query')
+        self.mock('search_normal_candidates', side_effect=lambda item, **kwargs:
+                  [candidate] if item.get('provider') == 'soundcloud' and item['id'] == 'soundcloud:101' else [])
+        self.mock('get_direct_link', return_value='slsk://peer/Music/Song.mp3')
+
+        def transfer(cmd, *args, **kwargs):
+            stage = Path(cmd[cmd.index('--output-dir') + 1])
+            (stage / 'Song.mp3').write_bytes(b'Soulseek MP3')
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def extractor(cmd, **kwargs):
+            if '--skip-download' in cmd or '--flat-playlist' in cmd:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({'entries': [normal_entry]}), '')
+            stage = Path(cmd[cmd.index('-o') + 1]).parent
+            if 'youtube.com' in cmd[-1]:
+                (stage / 'Song.opus').write_bytes(b'YouTube audio')
+            (stage / 'Song.mp3').write_bytes(b'Fallback MP3')
+            return subprocess.CompletedProcess(cmd, 0)
+
+        self.mock('run_command', side_effect=extractor)
+        self.mock('run_peer_transfer', side_effect=transfer)
+        with patch.object(sync.soundcloud, 'playlist_entries', return_value=[
+                {'url': sc_item['uri']}, {'url': sc_item['uri'] + '-2'}]) as soundcloud_import, patch.object(
+                sync.soundcloud, 'track_metadata', side_effect=[
+                    sc_item, {**sc_item, 'uri': sc_item['uri'] + '-2', 'id': 'soundcloud:102'}]), patch.object(
+                sync.spotify_source, 'read_playlist', return_value=('Spotify Set', [{
+                    'id': spotify_track, 'type': 'track', 'name': 'Song',
+                    'artists': [{'name': 'Artist'}], 'duration_ms': 200000}])) as spotify_import:
+            self.assertEqual(self.run_playlist(youtube, custom), 0)
+            self.assertEqual(self.run_playlist(soundcloud + '/s-Private?secret_token=x', custom), 0)
+            self.assertEqual(self.run_playlist(spotify, custom), 0)
+        self.assertIn('secret_token=x', soundcloud_import.call_args.args[0])
+        self.assertEqual(spotify_import.call_args.args[0], 'a' * 22)
+        self.assertEqual(collision.read_bytes(), b'existing file')
+        self.assertEqual(sorted(path.name for path in custom.iterdir()),
+                         [f'Artist - Song ({n}).mp3' for n in range(2, 6)] + [collision.name])
+        self.assertEqual(sorted(path.read_bytes() for path in custom.iterdir()),
+                         [b'Fallback MP3'] * 3 + [b'Soulseek MP3', b'existing file'])
+        self.assertEqual(list(sync.DATA.glob('playlist-track-*')), [])
+        with sync.db() as cx:
+            rows = cx.execute('SELECT * FROM events WHERE custom_playlist_destination=1').fetchall()
+            self.assertEqual({(row['source_playlist_url'], row['audio_source'], row['media_id']) for row in rows},
+                             {(youtube, 'youtube_opus_q0', 'youtube:' + self.item['id']),
+                              (soundcloud, None, 'soundcloud:101'),
+                              (soundcloud, 'soundcloud_best_q0', 'soundcloud:102'),
+                              (spotify, 'youtube_opus_q0', 'spotify:' + spotify_track)})
+            source = cx.execute('SELECT source_ref FROM events WHERE source_playlist_url=? AND status=?',
+                                (spotify, 'NORMAL_FALLBACK')).fetchone()
+            self.assertEqual(source['source_ref'], 'https://open.spotify.com/track/' + spotify_track)
+        with (sync.REPORT_DIR / 'smart_sync_latest.csv').open(newline='', encoding='utf-8-sig') as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertTrue(rows)
+        self.assertEqual({row['source_playlist_url'] for row in rows}, {spotify})
+        self.assertEqual(overnight_audio.eligible_tracks(self.cfg), [])
+        self.assertEqual(self.cfg, self.original_cfg)
+        self.save.assert_not_called()
+        self.cfg['playlists'] = [{'url': youtube, 'name': 'Saved Set'}]
+        self.assertEqual(self.run_playlist(youtube), 0)
+        managed = self.library / 'Saved Set' / 'Artist - Song.mp3'
+        self.assertTrue(managed.is_file())
+        self.assertEqual([row['path'] for row in overnight_audio.eligible_tracks(self.cfg)], [str(managed)])
+
+    def test_missing_unwritable_and_non_directory_custom_folders_fail_preflight(self):
+        source = 'https://www.youtube.com/playlist?list=PLabcdefghijk'
+        file = self.root / 'File'
+        file.touch()
+        smart_run = self.mock('smart_run')
+        self.assertEqual(self.run_playlist(source, self.root / 'Missing'), 1)
+        self.assertEqual(self.run_playlist(source, file), 1)
+        with patch.object(sync.tempfile, 'NamedTemporaryFile', side_effect=PermissionError('read only')):
+            self.assertEqual(self.run_playlist(source, self.custom), 1)
+        smart_run.assert_not_called()
+        self.assertEqual(list(self.custom.iterdir()), [])
+
+    def test_custom_folder_removed_during_transfer_is_not_recreated(self):
+        sync.ensure_tables()
+        self.mock('check_spectrogram', return_value=True)
+        playlist = sync.destination_playlist({'name': 'Set', 'url': 'test', '_custom_destination': True}, self.custom)
+        destination = self.custom / 'Song.mp3'
+
+        def transfer(cmd, **kwargs):
+            stage = Path(cmd[cmd.index('-o') + 1]).parent
+            (stage / 'Song.opus').write_bytes(b'opus')
+            (stage / 'Song.mp3').write_bytes(b'mp3')
+            self.custom.rmdir()
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with self.assertRaisesRegex(ValueError, 'no longer available'):
+            sync.download_playlist_track(playlist, self.item, self.item['uri'], destination,
+                                         provider='youtube', runner=transfer)
+        self.assertFalse(self.custom.exists())
+        self.assertEqual(list(sync.DATA.glob('playlist-track-*')), [])
+
+    def test_publication_rejects_late_collisions_and_supports_removable_and_windows_filesystems(self):
+        pending, destination = self.custom / '.staged.mp3', self.custom / 'Song.mp3'
+        pending.write_bytes(b'new')
+        destination.write_bytes(b'existing')
+        with self.assertRaises(FileExistsError):
+            sync.publish_new_download(pending, destination)
+        self.assertEqual(destination.read_bytes(), b'existing')
+        with patch.object(sync.os, 'link', side_effect=OSError(errno.EOPNOTSUPP, 'no hard links')):
+            with self.assertRaises(FileExistsError):
+                sync.publish_new_download(pending, destination)
+            destination.unlink()
+            sync.publish_new_download(pending, destination)
+        self.assertEqual(destination.read_bytes(), b'new')
+        windows_pending = Mock()
+        with patch.object(sync.os, 'name', 'nt'):
+            sync.publish_new_download(windows_pending, destination)
+        windows_pending.rename.assert_called_once_with(destination)
 
     def test_rejected_input_still_cleans_its_image(self):
         sync.ensure_tables()

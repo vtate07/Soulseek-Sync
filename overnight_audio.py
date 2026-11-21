@@ -31,6 +31,7 @@ def eligible_tracks(cfg):
                         {'audio_source', 'status', 'source_artist', 'source_title', 'source_ref'} <= row.keys())
     except (OSError, UnicodeError, csv.Error):
         pass
+    custom_files = {row['output_file'] for row in rows if str(row.get('custom_playlist_destination')) == '1'}
     names = {p['url']: p['name'] for p in cfg['playlists']}
     # Saved URLs can have multiple destination-specific selection keys.
     memberships = {}
@@ -63,7 +64,7 @@ def eligible_tracks(cfg):
         by_path.setdefault(path, row)
     eligible = []
     for filename, audit in by_path.items():
-        if audit['audio_source'] != YOUTUBE:
+        if audit['audio_source'] != YOUTUBE or filename in custom_files:
             continue
         path = Path(filename)
         try:

@@ -7,12 +7,33 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 import soundcloud_matches
 import soundcloud_support
-from spotify_source import playlist_id as spotify_playlist_id
+from spotify_source import CLIENT_ID_SETTING as SPOTIFY_CLIENT_ID, playlist_id as spotify_playlist_id
 from youtube_extended import (DEFAULT_MIN_DURATION_INCREASE, MAX_DURATION_INCREASE, PlanError,
                               playlist_id as youtube_playlist_id, replacement_is_longer)
 
 
-SPOTIFY_CLIENT_ID = 'spotify_client_id'
+def edit_spotify_client_id(engine, parent):
+    from tkinter import simpledialog
+
+    settings = engine.config_load()
+    value = simpledialog.askstring(
+        'Spotify Client ID',
+        'Enter your Spotify app Client ID. Register http://127.0.0.1:8765/callback '
+        'as a redirect URI in that app. Leave the field blank and select OK to clear the saved ID.',
+        initialvalue=settings.get(SPOTIFY_CLIENT_ID, ''),
+        parent=parent,
+    )
+    if value is None:
+        return None
+    value = value.strip()
+    if value and not re.fullmatch(r'[a-fA-F0-9]{32}', value):
+        raise ValueError('Enter the 32-character Client ID from your Spotify developer app.')
+    if value:
+        settings[SPOTIFY_CLIENT_ID] = value
+    else:
+        settings.pop(SPOTIFY_CLIENT_ID, None)
+    engine.config_save(settings)
+    return value
 
 
 def video_url(video_id):
@@ -47,7 +68,12 @@ def source_playlist_url(value):
     if soundcloud_support.is_soundcloud_playlist(value):
         return soundcloud_support.public_url(value)
     ident = spotify_playlist_id(value)
-    return f'https://open.spotify.com/playlist/{ident}' if ident else playlist_url(value)
+    if ident:
+        return f'https://open.spotify.com/playlist/{ident}'
+    try:
+        return playlist_url(value)
+    except ValueError:
+        raise ValueError('Enter a YouTube, SoundCloud, or Spotify playlist URL.') from None
 
 
 def first_n(value):
@@ -219,6 +245,8 @@ class Window:
         self.limit_side = tk.StringVar(self.top, value="First N")
         self.min_duration_increase = tk.StringVar(self.top, value=str(DEFAULT_MIN_DURATION_INCREASE))
         self.status = tk.StringVar(self.top, value="Scan a playlist to review replacements.")
+        self.scan_status = tk.StringVar(self.top)
+        self.scanning = False
         self.path_text = tk.StringVar(self.top, value="Plan: not saved yet")
         self.choice = tk.StringVar(self.top)
         self.credit_details = tk.StringVar(self.top)
@@ -253,13 +281,18 @@ class Window:
         entry(scan, self.limit, 0, 3, width=7)
         button(scan, "Load Scan", self.load, 1, 0)
         ttk.Style(self.top).configure("Scan.TButton", padding=(20, 8), font="TkHeadingFont")
-        button(scan, "Scan", self.scan, 1, 1).configure(style="Scan.TButton", default="active")
+        self.scan_button = button(scan, "Scan", self.scan, 1, 1)
+        self.scan_button.configure(style="Scan.TButton")
         button(scan, "Resume Scan", lambda: self.scan(resume=True), 1, 2)
         self.cancel_button = ttk.Button(scan, text="Cancel", command=self.cancel)
         self.cancel_button.grid(row=1, column=3)
         ttk.Label(scan, text="Minimum duration increase (seconds)").grid(row=2, column=0, sticky="w")
         entry(scan, self.min_duration_increase, 2, width=7).grid(sticky="w")
         button(scan, "Spotify Client ID…", self.edit_spotify_client_id, 2, 2).grid(columnspan=2)
+        self.scan_progress = ttk.Progressbar(scan, mode="indeterminate")
+        self.scan_progress.grid(row=3, column=1, padx=4, pady=3, sticky="ew")
+        self.scan_progress.grid_remove()
+        ttk.Label(scan, textvariable=self.scan_status).grid(row=4, column=0, columnspan=4, sticky="w", padx=4)
         review = frame(3)
         review.rowconfigure(0, weight=1)
         columns = ("original_artist", "original", "duration", "proposed_artist", "proposal", "proposal_duration",
@@ -385,33 +418,27 @@ class Window:
         started = self.runner.start(name, operation)
         if started:
             self._enabled(False)
+            if name == "Scan":
+                self.scanning = True
+                self.scan_status.set("Scanning playlist…")
+                self.scan_progress.grid()
+                self.scan_progress.start(35)
             self._log(name + " started.")
         return started
 
-    def edit_spotify_client_id(self):
-        from tkinter import simpledialog
+    def _finish_scan(self, phase):
+        self.scanning = False
+        self.scan_progress.stop()
+        self.scan_progress.grid_remove()
+        self.scan_status.set({"review": "Scan completed", "paused": "Scan paused", "cancelled": "Scan paused",
+                              "quota": "Scan paused", "budget": "Scan paused"}.get(phase, "Scan failed"))
 
-        settings = self.engine.config_load()
-        value = simpledialog.askstring(
-            'Spotify Client ID',
-            'Enter your Spotify app Client ID. Register http://127.0.0.1:8765/callback '
-            'as a redirect URI in that app. Leave the field blank and select OK to clear the saved ID.',
-            initialvalue=settings.get(SPOTIFY_CLIENT_ID, ''),
-            parent=self.top,
-        )
-        if value is None:
-            return None
-        value = value.strip()
-        if value and not re.fullmatch(r'[a-fA-F0-9]{32}', value):
-            raise ValueError('Enter the 32-character Client ID from your Spotify developer app.')
-        if value:
-            settings[SPOTIFY_CLIENT_ID] = value
-        else:
-            settings.pop(SPOTIFY_CLIENT_ID, None)
-        self.engine.config_save(settings)
-        return value
+    def edit_spotify_client_id(self):
+        return edit_spotify_client_id(self.engine, self.top)
 
     def scan(self, resume=False):
+        if self.busy or self.closing or not self.active:
+            return
         url, limit = source_playlist_url(self.source.get()), first_n(self.limit.get())
         if resume and not self.plan:
             raise ValueError("Load a saved scan before resuming.")
@@ -746,6 +773,8 @@ class Window:
     def cancel(self):
         self.runner.cancel.set()
         if self.active:
+            if self.scanning:
+                self.scan_status.set("Pausing scan…")
             self._log("Cancellation requested. Saving partial scan results; please wait.")
 
     def close(self):
@@ -784,6 +813,14 @@ class Window:
                     index = payload.get("index")
                     detail = f" · Track {index + 1}: {payload.get('status', '')}" if isinstance(index, int) else ""
                     self.status.set("Working: " + str(payload.get("phase", "request"))[:60] + detail)
+                    if self.scanning and not self.runner.cancel.is_set():
+                        index = payload.get("current", index)
+                        total = payload.get("total")
+                        if isinstance(index, int) and isinstance(total, int) and 0 <= index < total:
+                            self.scan_status.set(f"Scanning {index + 1} of {total} tracks")
+                        elif payload.get("phase") in {"snapshot", "metadata", "search"}:
+                            self.scan_status.set("Searching for matches…" if payload["phase"] == "search"
+                                                 else "Reading playlist metadata…")
                     if payload.get("path"):
                         self.pending_path = payload["path"]
                         self.path_text.set("Plan: " + str(payload["path"]))
@@ -791,14 +828,20 @@ class Window:
                 name, error = payload
                 self._log(error_text(error, name))
                 path = getattr(self, 'pending_path', None)
+                recovered_phase = None
                 if name in {"Scan", "Copy", "Edit"} and path:
                     try:
-                        self._set_plan(self.workflow.load_plan(path))
+                        recovered = self.workflow.load_plan(path)
+                        self._set_plan(recovered)
+                        recovered_phase = recovered.get("phase")
                     except Exception:
                         pass
                 if name in {"Copy", "Edit"}:
                     from youtube_extended import RecoveryRequired
                     self.retry_insert = isinstance(error, RecoveryRequired) and error.retry_insert
+                if name == "Scan":
+                    self._finish_scan(recovered_phase if recovered_phase in {"quota", "budget", "paused", "cancelled"}
+                                      else None)
             else:
                 name, result = payload
                 if name == "Connect":
@@ -818,6 +861,8 @@ class Window:
                         self._log("Playlist edit paused. Use the resume button to continue.")
                 elif name in {"Scan", "Load"}:
                     self._set_plan(result)
+                    if name == "Scan":
+                        self._finish_scan(result.get("phase"))
                     from youtube_extended import FinderRequestError
                     message = FinderRequestError.messages.get(result.get('failure'))
                     if result.get('messages'):

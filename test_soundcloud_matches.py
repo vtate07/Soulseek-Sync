@@ -141,10 +141,14 @@ class SoundCloudMatchTests(unittest.TestCase):
     def test_cancel_and_resume_keep_completed_rows(self):
         cancel = threading.Event()
         api = Provider([{'id': '17', 'url': TRACK}, {'id': '17', 'url': TRACK}])
+        events = []
         def progress(event):
+            events.append(event)
             if event['index'] == 0:
                 cancel.set()
         canceled = self.scan(api, cancel=cancel, progress=progress)
+        self.assertNotIn('total', events[0])
+        self.assertEqual((events[-1]['index'], events[-1]['total']), (0, 2))
         self.assertEqual(canceled['phase'], 'cancelled')
         self.assertEqual(canceled['rows'][0]['state'], 'NO_MATCH')
         self.assertEqual(canceled['rows'][1]['state'], 'PENDING')

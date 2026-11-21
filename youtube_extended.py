@@ -825,11 +825,7 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
                                                         limit_from_end=limit_from_end)
             plan['source'] = {'id': source_id, 'title': title, **provider}
             for index, track in enumerate(tracks):
-                track = track or {}
-                title = track.get('name') or 'Unavailable Spotify track'
-                artists = [artist['name'] for artist in track.get('artists', []) if artist.get('name')]
-                seconds = (track.get('duration_ms') or 0) / 1000
-                available = bool(track.get('type') == 'track' and artists and seconds)
+                title, artists, seconds, available = spotify_source.track_metadata(track)
                 plan['rows'].append({'index': index, 'playlist_item_id': f'{source_id}:{index}',
                                      'spotify_track_id': track.get('id') if available else None,
                                      'video_id': None, 'title': title, 'track': title, 'artists': artists,
@@ -869,10 +865,12 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
             save_plan(plan)
             _event(plan, progress, message='Original durations saved')
         plan['phase'] = 'search'
+        total = len(plan['rows'])
         for row in plan['rows']:
             _check(cancel)
             if row['state'] != 'PENDING':
                 continue
+            _event(plan, progress, current=row['index'], total=total)
             if spotify_id and row['available'] and not row.get('spotify_original_checked'):
                 row['video_id'] = _find_original(api, cache, row, cancel)
                 row['spotify_original_checked'] = True
@@ -956,7 +954,7 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
                         if any(candidate['rating'] == 'Strong' for candidate in row['candidates']):
                             row['finder_search_complete'] = True
                     save_plan(plan)
-                    _event(plan, progress, index=row['index'], status='Reviewing search results')
+                    _event(plan, progress, index=row['index'], total=total, status='Reviewing search results')
                     if finder and row.get('finder_search_complete'):
                         break
                 row['state'] = ('MATCHES' if any(c['eligible'] for c in row['candidates'])
@@ -964,7 +962,7 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
             if spotify_id and row['state'] == 'UNAVAILABLE':
                 row['metadata_failure'] = 'spotify_unmatched' if row['available'] else 'spotify_unsupported'
             save_plan(plan)
-            _event(plan, progress, index=row['index'], title=row['title'], status=row['state'])
+            _event(plan, progress, index=row['index'], total=total, title=row['title'], status=row['state'])
         _check(cancel)
         plan['phase'] = 'review'
         save_plan(plan)

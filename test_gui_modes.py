@@ -5,9 +5,10 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import soulseek_dj_gui as gui
+from soulseek_dj_sync import writable_playlist_folder
 
 
 class Variable:
@@ -37,7 +38,8 @@ class ModeControlsTests(unittest.TestCase):
             {'name': 'bassline', 'url': 'https://www.youtube.com/playlist?list=bassline'},
             {'name': 'house', 'url': 'https://www.youtube.com/playlist?list=house'}]}
         self.engine = SimpleNamespace(config_load=lambda: copy.deepcopy(self.cfg), config_save=Mock(),
-                                      slug=lambda name: name, __file__='engine')
+                                      slug=lambda name: name, __file__='engine',
+                                      writable_playlist_folder=writable_playlist_folder)
         self.tk = SimpleNamespace(StringVar=Variable, BooleanVar=Variable, Text=Mock(side_effect=lambda *a, **k: Mock()))
         self.ttk = SimpleNamespace(**{name: Mock(side_effect=lambda *a, **k: Mock()) for name in
             ('Frame', 'Label', 'Combobox', 'Entry', 'Button', 'Treeview', 'Scrollbar', 'Checkbutton')})
@@ -59,12 +61,74 @@ class ModeControlsTests(unittest.TestCase):
     def single(self):
         self.app.mode_buttons[1].invoke()
 
-    def test_two_mode_buttons_replace_mode_dropdown(self):
-        self.assertEqual(self.ttk.Radiobutton.call_count, 2)
+    def test_mode_and_destination_buttons(self):
         self.assertEqual([call.kwargs['value'] for call in self.ttk.Radiobutton.call_args_list],
-                         ['Saved Playlist', 'Single Song'])
+                         ['Saved Playlist', 'Single Song', 'Playlist URL', 'default', 'custom'])
         self.assertEqual(self.ttk.Combobox.call_count, 3)
         self.assertEqual(self.ttk.Combobox.call_args.kwargs['values'], ('First', 'Last'))
+
+    def url_mode(self):
+        self.app.mode_buttons[2].invoke()
+        self.app.worker = Mock(busy=False)
+
+    def test_url_browse_remembers_exact_folder_and_default_switch_preserves_library(self):
+        custom = self.root / 'New DJ set – export'
+        custom.mkdir()
+        self.url_mode()
+        self.app.folder_entry.configure.assert_called_with(state='readonly')
+        self.app.url_destination.set('custom')
+        self.app._url_destination_selected()
+        self.dialog.askdirectory.return_value = str(custom)
+        self.app.browse()
+        self.assertEqual(self.app.folder.get(), str(custom))
+        settings = self.engine.config_save.call_args.args[0]
+        self.assertEqual(settings, {**self.cfg, gui.PLAYLIST_FOLDER_SETTING: str(custom)})
+        self.app.url_destination.set('default')
+        self.app._url_destination_selected()
+        self.assertEqual(self.app.folder.get(), str(self.library))
+        self.app.url_destination.set('custom')
+        self.app._url_destination_selected()
+        self.assertEqual(self.app.folder.get(), str(custom))
+        self.app.mode_buttons[0].invoke()
+        self.assertEqual(self.app.folder.get(), str(self.library))
+
+    def test_url_mode_starts_unsaved_playlist_with_selected_destination(self):
+        self.cfg['playlists'] = []
+        self.cfg['spotify_client_id'] = 'a' * 32
+        custom = self.root / 'Export'
+        custom.mkdir()
+        self.url_mode()
+        for url in ('https://www.youtube.com/playlist?list=PLabcdefghijk',
+                    'https://soundcloud.com/artist/sets/set/s-Share?secret_token=token',
+                    'https://open.spotify.com/playlist/' + 'a' * 22):
+            with self.subTest(url=url):
+                self.app.playlist_url.set(url)
+                self.app.url_destination.set('custom')
+                self.app._url_destination_selected()
+                self.app.folder.set(str(custom))
+                self.app._start()
+                call = self.app.worker.start.call_args
+                command = gui.build_command(*call.args[:4], 'events', 'cancel', **call.kwargs)
+                self.assertEqual(command[-5:], ['playlist', url, '--output-dir', str(custom), '--custom-destination'])
+        self.app.url_destination.set('default')
+        self.app._url_destination_selected()
+        self.app._start()
+        self.assertIsNone(self.app.worker.start.call_args.kwargs['playlist_output_dir'])
+        self.assertEqual(self.app.worker.start.call_args.args[3], str(self.library))
+        self.assertEqual(self.cfg['playlists'], [])
+
+    def test_url_mode_rejects_missing_folder_before_start_or_spotify_setup(self):
+        self.url_mode()
+        self.app.playlist_url.set('spotify:playlist:' + 'a' * 22)
+        self.app.url_destination.set('custom')
+        self.app._url_destination_selected()
+        self.app.folder.set(str(self.root / 'Missing'))
+        with patch('youtube_extended_gui.edit_spotify_client_id') as prompt:
+            with self.assertRaisesRegex(ValueError, 'does not exist'):
+                self.app._start()
+        self.app.worker.start.assert_not_called()
+        self.engine.config_save.assert_not_called()
+        prompt.assert_not_called()
 
     def test_youtube_replacement_uses_the_selected_review_without_resetting_the_list(self):
         self.app.worker = Mock(busy=False)
