@@ -75,10 +75,14 @@ def eligible_tracks(cfg):
                 continue
             published = (sync.published_audio_quality(path, cfg) if audit['audio_source'] in
                          ('soulseek_native', *sync.EXTRACTED_MP3_SOURCES) else None)
+            bitrate_review = sync.cached_bitrate_review(path, cfg)
+            if not bitrate_review and published:
+                bitrate_review = next((item for item in published['measurements']
+                                       if item.get('spectral_ceiling') or item.get('upconversion')), None)
         except OSError:
             continue
-        if audit['audio_source'] != YOUTUBE and not (
-                published and (published['last_resort'] or published['rank'] >= 2)):
+        if audit['audio_source'] != YOUTUBE and not (bitrate_review or (
+                published and (published['last_resort'] or published['rank'] >= 2))):
             continue
         if not (audit['source_artist'] and audit['source_title']):
             continue
@@ -108,6 +112,12 @@ def eligible_tracks(cfg):
                            default=0.0)
             bandwidth = max((18000 - result['cutoff_hz']
                              for result in published['measurements'] if result.get('cutoff_hz')), default=0)
+        if bitrate_review:
+            priority = max(priority, 3 + bool(bitrate_review.get('upconversion')))
+            explanation = bitrate_review['reason']
+            ceiling = bitrate_review.get('spectral_ceiling')
+            if ceiling:
+                bandwidth = 18000 - ceiling['edge_hz']
         eligible.append({'path': filename, 'fingerprint': signature, 'priority': priority,
                          'priority_evidence': explanation, 'priority_coverage': severity, 'priority_bandwidth': bandwidth,
                          'item': item, 'playlists': sorted(playlists), 'source': audit['audio_source']})

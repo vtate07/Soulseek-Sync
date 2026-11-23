@@ -349,57 +349,99 @@ def analyze_audio(path, *, cfg=None, policy='scan', expected_bytes=None, expecte
                                 expected_duration=expected_duration)
 
 
+def pcm_sha256(path, depth):
+    command = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(path),
+               '-map', '0:a:0', '-c:a', f'pcm_s{depth}le', '-f', 'hash', '-hash', 'sha256', '-']
+    proc = run_command(command, capture_output=True, text=True, timeout=180)
+    digest = proc.stdout.strip().removeprefix('SHA256=').lower()
+    return digest if not proc.returncode and re.fullmatch('[a-f0-9]{64}', digest) else None
+
+
+def mp3_reencode_sha256(path):
+    """Fingerprint one independently reproducible 320 kbps encode of a reference."""
+    with tempfile.TemporaryDirectory(prefix='dj-mp3-reference-') as work:
+        encoded = Path(work) / 'reference.mp3'
+        command = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(path), '-map', '0:a:0',
+                   '-map_metadata', '-1', '-c:a', 'libmp3lame', '-b:a', '320k', str(encoded)]
+        proc = run_command(command, capture_output=True, timeout=180)
+        return pcm_sha256(encoded, 24) if not proc.returncode else None
+
+
 def check_pcm_provenance(path, evidence, policy):
-    """Corroborate a FLAC/PCM copy against previously scanned low-bitrate audio."""
+    """Look for exact PCM correspondence to an independently scanned low-bitrate MP3."""
     meta = evidence['metadata']
     codec = meta['codec']
     frames = evidence.get('decoded_samples_per_channel', 0)
     if not frames or evidence.get('decoded_duration', 0) < 10 or evidence.get('high_band_db') is None:
         return
-    reference = policy == 'scan' and codec == 'mp3' and meta.get('container') == 'mp3' and 0 < meta['kbps'] <= 160
-    if not reference and not (codec == 'flac' or codec.startswith('pcm_')):
+    mp3 = codec == 'mp3' and meta.get('container') == 'mp3'
+    reference = policy == 'scan' and mp3 and 0 < meta['kbps'] <= 160
+    encoded_mp3 = mp3 and 315 <= meta['kbps'] <= 325
+    lossless = codec == 'flac' or codec.startswith('pcm_')
+    if not (reference or encoded_mp3 or lossless):
         return
     key = (meta['sample_rate'], meta['channels'], frames)
+    formats = ('16', '24', 'mp3-320') if reference else (
+        ('mp3-320',) if encoded_mp3 else ('16' if 0 < meta['bit_depth'] <= 16 else '24',))
     with db() as cx:
-        matches = {} if reference else dict(cx.execute(
-            'SELECT digest, kbps FROM pcm_quality_references WHERE rate=? AND channels=? AND frames=?', key))
+        matches = {} if reference else {digest: kbps for digest, kbps in cx.execute(
+            'SELECT digest, kbps FROM pcm_quality_references WHERE rate=? AND channels=? AND frames=?', key)
+                                        if digest.partition(':')[0] in formats}
     if not (reference or matches):
         return
-    depths = (16, 24) if reference else (16 if 0 < meta['bit_depth'] <= 16 else 24,)
-    hashes = dict(evidence.get('pcm_hashes', {}))
+    hashes = {name: digest for name, digest in evidence.get('pcm_hashes', {}).items() if name in formats}
     original_hashes = hashes.copy()
     try:
-        for depth in depths:
-            format_key = str(depth)
-            if format_key not in hashes:
-                command = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(path),
-                           '-map', '0:a:0', '-c:a', f'pcm_s{depth}le', '-f', 'hash', '-hash', 'sha256', '-']
-                proc = run_command(command, capture_output=True, text=True, timeout=180)
-                digest = proc.stdout.strip().removeprefix('SHA256=')
-                if not proc.returncode and re.fullmatch('[a-fA-F0-9]{64}', digest):
-                    hashes[format_key] = f'{depth}:{digest}'
+        for format_key in formats:
+            if format_key in hashes:
+                continue
+            if format_key == 'mp3-320':
+                digest = mp3_reencode_sha256(path) if reference else pcm_sha256(path, 24)
+            else:
+                digest = pcm_sha256(path, int(format_key))
+            if digest:
+                hashes[format_key] = f'{format_key}:{digest}'
         if quality_identity(path) != evidence['file_identity']:
             return
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return
-    if hashes != original_hashes:
-        with db() as cx:
-            row = cx.execute('SELECT payload FROM audio_measurements WHERE identity=? AND version=?',
-                             (evidence['file_identity'], audio_quality.VERSION)).fetchone()
-            if row:
-                cx.execute('UPDATE audio_measurements SET payload=? WHERE identity=? AND version=?',
-                           (json.dumps({**json.loads(row['payload']), 'pcm_hashes': hashes}),
-                            evidence['file_identity'], audio_quality.VERSION))
     if reference:
         with db() as cx:
             cx.executemany('INSERT OR IGNORE INTO pcm_quality_references VALUES (?, ?, ?, ?, ?)',
                            ((*key, digest, meta['kbps']) for digest in hashes.values()))
     else:
         for digest in hashes.values():
-            if digest in matches:
-                evidence['upconversion'] = (f'Confirmed fake-quality transcode: lossless audio matches the full decoded PCM '
-                                           f'of a scanned {matches[digest]:.0f} kbps MP3')
-                break
+            if digest not in matches:
+                continue
+            comparison = ('full decoded PCM of a reproduced 320 kbps encode from'
+                          if encoded_mp3 else 'full decoded PCM of')
+            evidence['upconversion'] = (f'Confirmed fake-quality transcode: matches the {comparison} '
+                                        f'a scanned {matches[digest]:.0f} kbps MP3')
+            break
+    if hashes != original_hashes or evidence.get('upconversion'):
+        with db() as cx:
+            row = cx.execute('SELECT payload FROM audio_measurements WHERE identity=? AND version=?',
+                             (evidence['file_identity'], audio_quality.VERSION)).fetchone()
+            if row:
+                payload = {**json.loads(row['payload']), 'pcm_hashes': hashes}
+                if evidence.get('upconversion'):
+                    payload['upconversion'] = evidence['upconversion']
+                cx.execute('UPDATE audio_measurements SET payload=? WHERE identity=? AND version=?',
+                           (json.dumps(payload), evidence['file_identity'], audio_quality.VERSION))
+
+
+def cached_bitrate_review(path, cfg):
+    """Read new bitrate evidence without running a full decode during catalog discovery."""
+    with db() as cx:
+        row = cx.execute('SELECT payload FROM audio_measurements WHERE identity=? AND version=?',
+                         (quality_identity(path), audio_quality.VERSION)).fetchone()
+    if row:
+        evidence = json.loads(row['payload'])
+        if evidence.get('spectral_ceiling') or evidence.get('upconversion'):
+            result = audio_quality.assess(evidence, preset=cfg.get('quality_preset'))
+            if result['status'] == 'REVIEW':
+                return result
+    return None
 
 
 def published_audio_quality(path, cfg=None):

@@ -12,6 +12,15 @@ import spectrum_cutoff as detector
 
 
 class BandEvidenceTests(unittest.TestCase):
+    def test_ceiling_requires_a_consistent_majority_of_excerpt_estimates(self):
+        def excerpt(edge):
+            return dict(edge_hz=edge, drop_db=55, stopband_db=-65)
+        recurring = [excerpt(15800), excerpt(16000), excerpt(16100), excerpt(15900), excerpt(16300)]
+        evidence = detector.sustained_ceiling(recurring + [{}, {}])
+        self.assertEqual((evidence['matching'], evidence['sampled']), (5, 7))
+        self.assertEqual(evidence['edge_hz'], 16000)
+        self.assertIsNone(detector.sustained_ceiling(recurring[:4] + [excerpt(14500), {}, {}]))
+
     def test_isolated_high_frequency_bin_does_not_hide_an_edge(self):
         bands = [1.0 if i < 86 else 1e-7 for i in range(128)]
         bands[110] = 1.0

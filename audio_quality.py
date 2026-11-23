@@ -12,9 +12,9 @@ import tempfile
 import threading
 
 from dj_sync_runtime import run_command
-from spectrum_cutoff import measure_spectrum
+from spectrum_cutoff import measure_spectrum, sustained_ceiling
 
-VERSION = 3
+VERSION = 4
 SCAN_EXTENSIONS = frozenset({
     '.mp3', '.flac', '.wav', '.wave', '.aif', '.aiff', '.aifc',
     '.m4a', '.aac', '.ogg', '.opus', '.alac', '.wma', '.mp2', '.wv',
@@ -119,6 +119,12 @@ def quality_indicators(evidence, preset):
         info['high_band'] = f'Weak high band ({band:.1f} dB relative to 11–15.5 kHz)'
     if (edge and weak) or (preset == 'Strict' and (edge or weak or cutoff is None)):
         warnings.update(info)
+    ceiling = evidence.get('spectral_ceiling')
+    if ceiling:
+        warnings['sustained_ceiling'] = (
+            f"Sustained near-{ceiling['edge_hz'] / 1000:.1f} kHz ceiling in "
+            f"{ceiling['matching']} of {ceiling['sampled']} excerpts "
+            f"(median {ceiling['drop_db']:.0f} dB drop). Possible lossy transcode or intentional filtering")
     severe = severe_edge
     for n, peak in enumerate(evidence.get('channel_peaks', ()), 1):
         code = f'clip_{n}'
@@ -308,7 +314,12 @@ def measure(path, metadata):
         measured['flac_sample_duration'] = flac_declared_duration(path)
     elif metadata['codec'].startswith('pcm_'):
         measured['pcm_declared_duration'] = pcm_declared_duration(path, metadata)
-    cutoff, hf = measure_spectrum(path, measured['decoded_duration']) if channels <= 2 else (None, None)
+    segments = ([] if metadata.get('container') == 'mp3' and metadata['kbps'] >= 300
+                and rate >= 44100 and measured['decoded_duration'] >= 10 else None)
+    cutoff, hf = (measure_spectrum(path, measured['decoded_duration'], ceiling_segments=segments)
+                  if channels <= 2 else (None, None))
+    if segments:
+        measured.update(ceiling_segments=segments, spectral_ceiling=sustained_ceiling(segments))
     measured.update(cutoff_hz=cutoff, high_band_db=hf)
     return measured
 
@@ -422,11 +433,14 @@ def quality_gain(original, candidate, preset=None):
     if (candidate.get('status') == 'FAIL' or candidate.get('decode_error') or candidate.get('upconversion')
             or not original.get('decoded_duration') or not candidate.get('decoded_duration')):
         return None
-    before, after = original.get('cutoff_hz'), candidate.get('cutoff_hz')
+    ceiling = original.get('spectral_ceiling')
+    before = ceiling['edge_hz'] if ceiling else original.get('cutoff_hz')
+    after = candidate.get('cutoff_hz')
     old_band, new_band = original.get('high_band_db'), candidate.get('high_band_db')
     old_clip = any(clipping_matches(peak, preset) for peak in original.get('channel_peaks', ()))
     new_clip = any(clipping_matches(peak, preset) for peak in candidate.get('channel_peaks', ()))
-    if new_clip or candidate.get('native_low_bitrate') or (before and after and after < before - 750):
+    if (new_clip or candidate.get('spectral_ceiling') or candidate.get('native_low_bitrate')
+            or (before and after and after < before - 750)):
         return None
     if (before and after and before <= 17000 and after >= 18000 and after - before >= 1500
             and old_band is not None and new_band is not None and new_band - old_band >= 12):
@@ -456,6 +470,8 @@ def csv_row(path, result):
                 decoded_duration=result.get('decoded_duration'),
                 decoded_samples_per_channel=result.get('decoded_samples_per_channel'),
                 cutoff_hz=result.get('cutoff_hz'), high_band_db=result.get('high_band_db'),
+                spectral_ceiling=json.dumps(result.get('spectral_ceiling')),
+                ceiling_segments=json.dumps(result.get('ceiling_segments', [])),
                 decode_error=result.get('decode_error'), strict_decoded_duration=result.get('strict_decoded_duration'),
                 strict_decoded_samples_per_channel=result.get('strict_decoded_samples_per_channel'),
                 normal_decode_completed=result.get('normal_decode_completed'),

@@ -14,5 +14,5 @@ def stub_media(stack, *, cutoff=20000, high_band=-10):
 
     stack.enter_context(patch.object(audio_quality, 'decode', side_effect=decode))
     stack.enter_context(patch.object(audio_quality, 'measure_spectrum',
-                                   side_effect=lambda path, duration: (edge(path, duration), band(path, duration))))
+                                   side_effect=lambda path, duration, **options: (edge(path, duration), band(path, duration))))
     return edge, band

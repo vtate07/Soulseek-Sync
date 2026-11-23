@@ -96,7 +96,45 @@ def _edge(bands):
     return None
 
 
-def measure_spectrum(path, duration):
+def _ceiling(bands):
+    """Measure a broad transition into a sustained stopband in one channel."""
+    reference = statistics.median(bands[43:71])  # 8–13.3 kHz
+    if reference <= 1e-8 or reference < max(bands) * 1e-5:
+        return None
+    power_db = [10 * math.log10(max(value / reference, 1e-15)) for value in bands]
+    supported = []
+    for i in range(54, 95):
+        before = statistics.median(power_db[i - 9:i - 3])
+        after = statistics.median(power_db[i + 3:i + 10])
+        tail = power_db[i + 3:112]
+        drop = before - after
+        suppressed = sum(band <= before - 35 for band in tail) / len(tail)
+        if before >= -24 and after <= -50 and drop >= 40 and suppressed >= .88:
+            supported.append((drop, i, after))
+    if not supported:
+        return None
+    drop, _, after = max(supported)
+    # Adjacent bins can be equally plausible within the transition width.
+    edge = statistics.median(i * BAND_HZ for contrast, i, _ in supported if contrast >= drop - 3)
+    return dict(edge_hz=edge, drop_db=round(drop, 1), stopband_db=round(after, 1))
+
+
+def sustained_ceiling(segments):
+    """Summarize a consistent ceiling, without inferring encoder ancestry."""
+    populated = [row for row in segments if row.get('edge_hz')]
+    if not populated:
+        return None
+    cluster = max(([row for row in populated if abs(row['edge_hz'] - center['edge_hz']) <= 2 * BAND_HZ]
+                   for center in populated), key=len)
+    if len(cluster) < 5 or len(cluster) < .70 * len(segments):
+        return None
+    return dict(edge_hz=statistics.median(row['edge_hz'] for row in cluster),
+                matching=len(cluster), sampled=len(segments),
+                drop_db=round(statistics.median(row['drop_db'] for row in cluster), 1),
+                stopband_db=round(statistics.median(row['stopband_db'] for row in cluster), 1))
+
+
+def measure_spectrum(path, duration, *, ceiling_segments=None):
     """Return (spectral extent in Hz, high-to-mid band ratio in dB).
 
     Below 18 kHz this is an apparent sharp low-pass edge. At/above 18 kHz it
@@ -105,11 +143,13 @@ def measure_spectrum(path, duration):
     A caller can gate on result is not None and result >= DEFAULT_CUTOFF_HZ;
     this is evidence of spectral support, never certification of provenance.
 
-    Decode at most three two-second excerpts, 16 FFT frames per channel per
-    excerpt. Stereo channels are never summed for analysis. Memory is bounded
-    independently of track length (one <=768 KB f32 stereo excerpt plus FFTs).
-    FFmpeg has single-thread limits and a 20-second timeout per excerpt. Any
-    decode failure makes the whole result inconclusive. At least two sampled
+    The base measurement uses three two-second excerpts and 16 FFT frames per
+    channel. If requested, ceiling evidence adds four excerpts at eight frames
+    per channel, and requires continued stopband suppression across the track.
+    Stereo channels are never summed for analysis. Memory is bounded to one
+    stereo excerpt and its FFTs. FFmpeg has single-thread limits and a
+    20-second timeout per excerpt. Failed excerpts count as inconclusive.
+    At least two sampled
     positions must agree on low-pass versus high-band support, and no sampled
     position may be inconclusive (one position suffices for short clips).
     Low edges must agree within two bands;
@@ -129,10 +169,15 @@ def measure_spectrum(path, duration):
         return None, None
     if not math.isfinite(duration) or duration < FFT_SIZE / SAMPLE_RATE:
         return None, None
-    positions = sorted({max(0.0, min(duration - SEGMENT_SECONDS, duration * f))
-                        for f in (0.12, 0.48, 0.80)})
+    limit = max(0.0, duration - SEGMENT_SECONDS)
+    positions = {min(limit, duration * f) for f in (0.12, 0.48, 0.80)}
+    extra = ({min(limit, duration * f) for f in (0.05, 0.24, 0.64, 0.94)}
+             if ceiling_segments is not None else set())
     edges, energy = [], []
-    for position in positions:
+    for position in sorted(positions | extra):
+        segment = {'position_s': round(position, 2)}
+        if ceiling_segments is not None:
+            ceiling_segments.append(segment)
         command = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
                    "-threads", "1", "-filter_threads", "1",
                    "-filter_complex_threads", "1", "-ss", str(position),
@@ -145,20 +190,20 @@ def measure_spectrum(path, duration):
                                     stderr=subprocess.DEVNULL, timeout=20,
                                     check=False)
         except (OSError, ValueError, subprocess.SubprocessError):
-            return None, None
+            continue
         if result.returncode or len(result.stdout) % 8:
-            return None, None
+            continue
         pcm = array.array("f")
         pcm.frombytes(result.stdout)
         if sys.byteorder != "little":
             pcm.byteswap()
         frames = len(pcm) // 2
         if frames < FFT_SIZE or any(not math.isfinite(v) for v in pcm):
-            return None, None
-        count = min(FRAMES_PER_CHANNEL, frames // FFT_SIZE)
+            continue
+        count = min(FRAMES_PER_CHANNEL if position in positions else 8, frames // FFT_SIZE)
         offsets = [round(i * (frames - FFT_SIZE) / max(1, count - 1))
                    for i in range(count)]
-        position_edges = []
+        position_edges, ceilings = [], []
         for channel in (0, 1):
             bands = [0.0] * (FFT_SIZE // 2 // BAND_BINS)
             for offset in offsets:
@@ -166,16 +211,24 @@ def measure_spectrum(path, duration):
                 power = _power_bands(samples)
                 for i, value in enumerate(power):
                     bands[i] += value / count
-            # Ignore quiet windows, and keep energy independent of edge detection.
+            # Track the band ratio even when there is no measurable edge.
             mid = sum(bands[59:83])
             high = sum(bands[92:107])
-            if mid > 1e-3:
+            if position in positions and mid > 1e-3:
                 energy.append((mid, high))
-            edge = _edge(bands)
-            if edge is not None:
-                position_edges.append(edge)
+            if position in positions:
+                edge = _edge(bands)
+                if edge is not None:
+                    position_edges.append(edge)
+            if ceiling_segments is not None:
+                ceilings.append(_ceiling(bands))
         if position_edges:
             edges.append(max(position_edges))
+        if (ceilings and all(ceilings)
+                and abs(ceilings[0]['edge_hz'] - ceilings[1]['edge_hz']) <= 4 * BAND_HZ):
+            segment.update(edge_hz=statistics.mean(edge['edge_hz'] for edge in ceilings),
+                           drop_db=min(edge['drop_db'] for edge in ceilings),
+                           stopband_db=max(edge['stopband_db'] for edge in ceilings))
     strongest = sorted(energy, reverse=True)[:6]
     ratio = (round(10 * math.log10(max(sum(high for _, high in strongest), 1e-18)
                                   / sum(mid for mid, _ in strongest)), 1) if strongest else None)

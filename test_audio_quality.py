@@ -63,6 +63,14 @@ class NativeQualityTests(unittest.TestCase):
                  'anoisesrc=r=48000:d=24:seed=412:amplitude=0.5[n];'
                  'sinc=r=48000:lp=16000:lptaps=2047[i];[n][i]afir=gtype=none[o]',
                  '-map', '[o]', '-t', 24, '-c:a', 'flac')
+        cls.make('filtered-320.mp3', '-i', cls.file('filtered.flac'), '-b:a', '320k')
+        cls.make('dark-320.mp3', '-filter_complex',
+                 'aevalsrc=0.22*sin(2*PI*55*t)*(0.55+0.45*cos(2*PI*2*t))'
+                 '+0.08*sin(2*PI*110*t)+0.035*sin(2*PI*880*t):s=44100:d=24[bass];'
+                 'anoisesrc=color=pink:r=44100:d=24:seed=549:a=0.30,'
+                 'lowpass=f=5200:p=2,volume=0.14[ambience];'
+                 '[bass][ambience]amix=inputs=2:normalize=0[out]',
+                 '-map', '[out]', '-c:a', 'libmp3lame', '-b:a', '320k')
         cls.make('clipped.flac', '-i', cls.file('master.flac'), '-af', 'volume=12', '-c:a', 'flac')
         cls.make('loud.flac', '-i', cls.file('master.flac'), '-af',
                  'volume=2.34,pan=stereo|c0=c0|c1=0.25*c0', '-c:a', 'flac')
@@ -228,7 +236,7 @@ class NativeQualityTests(unittest.TestCase):
             'moderate.wav': ['PASS', 'REVIEW', 'REVIEW'],
             'clipped.flac': ['REVIEW'] * 3,
             'filtered.flac': ['PASS', 'REVIEW', 'REVIEW'],
-            'limited-320.mp3': ['PASS', 'REVIEW', 'REVIEW'],
+            'limited-320.mp3': ['REVIEW'] * 3,
             'wide-320.mp3': ['PASS'] * 3,
             'boundary.flac': ['FAIL'] * 3,
             'truncated.wav': ['FAIL'] * 3,
@@ -251,7 +259,50 @@ class NativeQualityTests(unittest.TestCase):
         self.assertIn('128 kbps MP3', matched['upconversion'])
         self.assertEqual(matched['status'], 'REVIEW')
         self.assertNotIn('upconversion', self.analyze('master.flac'))
-        self.assertNotIn('upconversion', self.analyze('wide-320.mp3'))
+        for preset in audio_quality.PRESETS:
+            recoded = self.analyze('wide-320.mp3', cfg={**self.cfg, 'quality_preset': preset})
+            self.assertEqual(recoded['status'], 'REVIEW')
+            self.assertIn('128 kbps MP3', recoded['upconversion'])
+            self.assertNotIn('upconversion', self.analyze('direct.mp3', cfg={**self.cfg, 'quality_preset': preset}))
+            self.assertNotIn('upconversion', self.analyze('filtered-320.mp3', cfg={**self.cfg, 'quality_preset': preset}))
+
+    def test_ceiling_separates_dark_audio_from_repeatable_band_limiting(self):
+        clean = self.analyze('direct.mp3')
+        self.assertEqual(clean['status'], 'PASS')
+        self.assertIsNone(clean['spectral_ceiling'])
+        dark = self.analyze('dark-320.mp3')
+        self.assertEqual(dark['status'], 'PASS')
+        self.assertIsNone(dark['spectral_ceiling'])
+        filtered = self.analyze('filtered-320.mp3')
+        self.assertNotEqual(filtered['status'], 'FAIL')
+        self.assertNotIn('upconversion', filtered)
+        suspected = self.analyze('limited-320.mp3')
+        self.assertEqual(suspected['status'], 'REVIEW')
+        self.assertIn('sustained_ceiling', suspected['codes'])
+        self.assertNotIn('upconversion', suspected)
+        self.assertGreaterEqual(suspected['spectral_ceiling']['matching'], 5)
+        self.assertAlmostEqual(suspected['spectral_ceiling']['edge_hz'], 15500, delta=600)
+
+    def test_new_ceiling_evidence_prioritizes_existing_pass_once_per_path(self):
+        track = self.library / 'Artist - Song.mp3'
+        shutil.copyfile(self.file('limited-320.mp3'), track)
+        baseline = self.library / 'Artist - Another.mp3'
+        shutil.copyfile(self.file('direct.mp3'), baseline)
+        sync.record(source_ref=self.item['uri'], output_file=str(track), source_artist='Artist',
+                    source_title='Song', status='PASS_BASIC_SCREEN', audio_source='soulseek_native')
+        sync.record(source_ref='song:another', output_file=str(baseline), source_artist='Artist',
+                    source_title='Another', status='PASS_BASIC_SCREEN', audio_source='youtube_opus_q0')
+        self.assertEqual([item['path'] for item in overnight_audio.eligible_tracks(self.cfg)], [str(baseline)])
+        digest = sync.audio_digest(track)
+        list(sync.scan_quality([track, track]))
+        sync.record(source_ref=self.item['uri'], output_file=str(track), source_artist='Artist',
+                    source_title='Song', status='PASS_BASIC_SCREEN', audio_source='soulseek_native')
+        for _ in range(2):
+            candidates = overnight_audio.eligible_tracks(self.cfg)
+            self.assertEqual([item['path'] for item in candidates], [str(track), str(baseline)])
+            self.assertGreater(candidates[0]['priority'], candidates[1]['priority'])
+            self.assertIn('ceiling', candidates[0]['priority_evidence'])
+        self.assertEqual(sync.audio_digest(track), digest)
 
     def test_clipping_channels_and_loud_clean_control(self):
         row = self.analyze('clipped.flac')
@@ -355,7 +406,7 @@ class NativeQualityTests(unittest.TestCase):
         self.cfg['quality_preset'] = 'Strict'
         self.analyze('wide-128.mp3')
         options = {
-            'Best': ['clipped.flac', 'wide.flac', 'direct.mp3'],
+            'Best': ['clipped.flac', 'wide-320.mp3', 'direct.mp3'],
             'Warning': ['filtered.flac'],
             'Outlier': ['clipped.flac', 'limited-320.mp3'],
             'Only clipped': ['clipped.flac'],
@@ -393,6 +444,9 @@ class NativeQualityTests(unittest.TestCase):
         self.assertEqual(list(states.values()), ['FALLBACK', 'REVIEW', 'REVIEW', 'LAST_RESORT', 'FAILED',
                                                  'FALLBACK', 'LAST_RESORT'])
         self.assertEqual(len(rows), 6)
+        outlier = next(Path(row['local_file']) for row in rows if row['track'].endswith('Outlier'))
+        self.assertEqual(outlier.read_bytes(), self.file('limited-320.mp3').read_bytes())
+        self.assertIn('ceiling', sync.published_audio_quality(outlier)['reason'])
         self.assertEqual(len(calls), 10)
         self.assertEqual(sync.quality_reviews(), [])
         self.assertFalse(list(sync.DATA.glob('ranked-*')))
@@ -400,7 +454,7 @@ class NativeQualityTests(unittest.TestCase):
             self.assertEqual(cx.execute("SELECT COUNT(*) FROM events WHERE status='FAKE_QUALITY_SKIPPED'").fetchone()[0], 1)
             self.assertEqual(cx.execute('SELECT COUNT(*) FROM published_audio_quality').fetchone()[0], 6)
         priorities = overnight_audio.eligible_tracks(self.cfg)
-        self.assertEqual([track['item']['title'] for track in priorities], ['Lower native', 'Only clipped'])
+        self.assertEqual({track['item']['title'] for track in priorities}, {'Lower native', 'Only clipped', 'Outlier', 'Warning'})
 
 
     def test_previously_held_review_publishes_automatically_if_no_better_share(self):
