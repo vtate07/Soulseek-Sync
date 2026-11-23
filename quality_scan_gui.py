@@ -1,4 +1,4 @@
-"""Responsive, read-only quality scans and the staged-candidate review queue."""
+"""Read-only quality scans and recovery for earlier staged downloads."""
 from pathlib import Path
 import queue
 import threading
@@ -14,7 +14,8 @@ def show(app):
     cfg = engine.config_load()
     playlists = {'Playlist: ' + p['name']: p for p in cfg.get('playlists', [])}
     source = tk.StringVar(value='Custom folder')
-    status = tk.StringVar(value='Choose a downloaded playlist, folder, or pending download.')
+    preset = tk.StringVar(value=engine.audio_quality.preset_name(cfg.get('quality_preset')))
+    status = tk.StringVar(value='Choose a downloaded playlist or folder.')
     detail = tk.StringVar(value='')
     tasks = queue.Queue()
     rows, pending = [], {}
@@ -24,11 +25,26 @@ def show(app):
     toolbar = ttk.Frame(frame)
     toolbar.pack(fill='x', pady=(0, 8))
     ttk.Combobox(toolbar, textvariable=source, state='readonly', width=40,
-                 values=('Custom folder', *playlists, 'Pending downloads')).pack(side='left')
+                 values=('Custom folder', *playlists, 'Earlier staged downloads')).pack(side='left')
     start = ttk.Button(toolbar, text='Open', command=lambda: refresh())
     start.pack(side='left', padx=6)
     cancel = ttk.Button(toolbar, text='Stop', command=stop.set, state='disabled')
     cancel.pack(side='left')
+    ttk.Label(toolbar, text='Quality preset').pack(side='left', padx=(12, 5))
+    preset_box = ttk.Combobox(toolbar, textvariable=preset, state='readonly', width=10,
+                              values=tuple(engine.audio_quality.PRESETS))
+    preset_box.pack(side='left')
+
+    def save_preset(_event=None):
+        try:
+            current = engine.config_load()
+            current['quality_preset'] = preset.get()
+            engine.config_save(current)
+            status.set(f'{preset.get()} saved. Open the selection again to apply it to the displayed results.')
+        except (OSError, ValueError) as exc:
+            status.set(str(exc))
+
+    preset_box.bind('<<ComboboxSelected>>', save_preset)
     ttk.Label(frame, textvariable=status, wraplength=970).pack(anchor='w')
     table = ttk.Frame(frame)
     table.pack(fill='both', expand=True, pady=8)
@@ -51,6 +67,7 @@ def show(app):
     def buttons():
         index = selected()
         start.configure(state='disabled' if busy else 'normal')
+        preset_box.configure(state='disabled' if busy else 'readonly')
         cancel.configure(state='normal' if busy else 'disabled')
         save.configure(state='normal' if rows and not busy else 'disabled')
         for button in (picture, listen):
@@ -79,6 +96,7 @@ def show(app):
                     f"Ch {n} peak {channel['peak']:.3f}, {channel['near_full_scale_percent']:.3f}% near rail, "
                     f"{channel['longest_flat_top']} flat-top samples"
                     for n, channel in enumerate(peaks, 1)))
+            measurements.extend(analysis.get('information', ()))
             if index in pending:
                 measurements.append(f"Intended destination {pending[index]['destination']}")
             detail.set('\n'.join((str(file), analysis['reason'], ' · '.join(measurements))).strip())
@@ -116,7 +134,7 @@ def show(app):
         status.set('Finding files…')
 
         def run():
-            if target == 'Pending downloads':
+            if target == 'Earlier staged downloads':
                 entries = engine.quality_reviews()
                 for entry in entries:
                     file = Path(entry['source'] or entry['path'])
@@ -189,7 +207,8 @@ def show(app):
                 rows.append((file, analysis))
                 if entry:
                     pending[index] = entry
-                tree.insert('', 'end', iid=str(index), values=(analysis['status'], file.name, analysis['reason']))
+                tree.insert('', 'end', iid=str(index), values=('LAST RESORT' if analysis.get('last_resort') else analysis['status'],
+                                                                       file.name, analysis['reason']))
         window.after(100, poll)
 
     save = ttk.Button(actions, text='Export CSV', command=save_report)

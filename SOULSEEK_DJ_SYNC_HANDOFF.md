@@ -74,7 +74,7 @@ python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" scan "$HOME/Music/Upd
 ## Smart Sync phases and policies
 
 1. **Download:** Sockseek reads YouTube playlist metadata and searches Soulseek. Existing indexes prevent repeat downloads. Sources restricted to FLAC, PCM WAV and MP3; 44.1/48 kHz, at most 24 bit for lossless; low-bitrate MP3s are rejected. 320 kbps MP3 is the output target. Actual source quality cannot be established from the file extension.
-2. **Processing:** The staged source and any generated MP3 use the shared read-only native analyzer. Confirmed failures stay outside the library, questionable Soulseek files wait for approval, and existing-library scans leave audio and tags in place.
+2. **Processing:** The staged source and any generated MP3 use the shared read-only native analyzer. Confirmed failures stay outside the library, playable flagged Soulseek files publish with their warnings, and existing-library scans leave audio and tags in place.
 3. **Extended versions:** After playlist downloads complete, the script searches longer tracks labeled extended/12-inch/full-length without applying the original YouTube duration filter. It checks artist, version identity, duration, codec and spectrum; only strong matches may replace the original MP3. Existing originals are backed up. A 14-day check cache minimizes repeat network searches; it lives in the persistent SQLite database.
 4. **Review:** Print and save failed downloads, audio flags, uncertain extended matches and unconfirmed YouTube playlist entries. Latest CSV is `DJ Sync Reports/smart_sync_latest.csv`; PNGs live in `DJ Sync Reports/Spectrograms/`.
 
@@ -129,6 +129,10 @@ Run `python3 -m unittest test_overnight_upgrade test_overnight_backend test_over
 
 The `audio_measurements` table is keyed by device, inode, size, mtime, ctime and analyzer version. Bump the version when raw measurements or their interpretation changes incompatibly. Transfer-specific expectations and the high-band policy are evaluated after cache lookup. Confirmed native-header truncation is distinct from an uncertain estimate or expected-track mismatch. Unreadable tools or interrupted analysis should not be cached as clean results.
 
-`audio_review_queue` tracks staged candidates under the application data directory. Approval checks the prepared MP3 hash and publishes without overwriting existing audio. Dismissed and approved files remain recoverable in the review directory. Overnight keeps its own staged approval and alignment policies while using the shared analyzer. The legacy events table retains its historical labels for compatibility. New scans and their companion CSV use PASS, REVIEW and FAIL.
+The `audio_review_queue` is a legacy recovery path. Matching ready entries are revalidated and can publish on rerun. New REVIEW files publish through bounded candidate ranking. `published_audio_quality` stores the source and prepared measurements and the last-resort flag by path and file identity. Changing presets reclassifies cached measurements.
+
+`pcm_quality_references` stores decoded PCM hashes for scanned low-bitrate MP3s. A corroborating lossless match requires matching sample rate, channels, frame count, and full normalized PCM. Cutoff evidence alone remains advisory.
+
+Overnight puts last-resort and substantial-warning Soulseek files ahead of legacy YouTube fallback upgrades. Candidate and existing-file measurements must demonstrate improvement, and compatible waveform alignment is required for a same-path upgrade. An uncertain comparison stays available for review when bounded search ends. The events table retains historical labels for compatibility.
 
 See the README for the GUI and the companion CSV contract. The Mixxx exporter can consume the report without accessing the quality database or adding quality fields to cue and beatgrid XML. Run `python3 -m unittest test_audio_quality test_spectrum_cutoff` for synthetic fixtures and `python3 -m unittest discover` for the full suite.

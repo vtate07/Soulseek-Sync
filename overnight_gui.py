@@ -419,8 +419,10 @@ class OvernightWindow:
             rows = {}
             for track in tracks:
                 item, path = track['item'], track['path']
-                flag = 'Excluded' if path in self.hidden_tracks else 'Included'
-                rows[path] = (item['artist'], item['title'], flag, '', '', '', '', '', '', ', '.join(track['playlists']))
+                flag = ('Excluded' if path in self.hidden_tracks else
+                        'Upgrade prioritized' if track.get('priority') else 'Included')
+                rows[path] = (item['artist'], item['title'], flag, '', '', '', '', '',
+                              track.get('priority_evidence', ''), ', '.join(track['playlists']))
         for key in self.rows.keys() - rows.keys():
             self.tree.delete(key)
         for key, values in rows.items():
@@ -552,6 +554,9 @@ class OvernightWindow:
             if not track:
                 return
             if action == 'apply' and track['status'] != 'review' or action == 'rollback' and track['status'] != 'upgraded':
+                return
+            if action == 'apply' and track['verified'].get('improved') is False:
+                detail.set(track['verified']['alignment'])
                 return
             prompt = ('Replace the original at its existing path? Confirm the recording and check cues in your DJ app. '
                       'The original will be backed up.' if action == 'apply' else

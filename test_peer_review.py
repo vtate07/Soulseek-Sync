@@ -27,7 +27,7 @@ class PeerReviewTests(unittest.TestCase):
         self.playlist = {"name": "Offline", "url": "playlist:offline"}
         self.item = {"id": "abcdefghijk", "uri": "https://www.youtube.com/watch?v=abcdefghijk",
                      "artist": "Artist", "title": "Song", "seconds": 200}
-        self.cfg = {"output_dir": str(self.output), "keep_lossless_sources": False,
+        self.cfg = {'quality_preset': 'Strict', "output_dir": str(self.output), "keep_lossless_sources": False,
                     "playlists": [self.playlist]}
         for name, value in {"HOME": self.root / "home", "DATA": self.root / "data",
                             "DATABASE": self.root / "data" / "quality.sqlite3",
@@ -316,14 +316,6 @@ class PeerReviewTests(unittest.TestCase):
                         (stage / self.candidate().filename).rename(stage / self.candidate(extended=True).filename)
                     return result
 
-                if provider == 'soulseek':
-                    with self.assertRaises(sync.QualityReviewPending):
-                        sync.download_playlist_track(self.playlist, self.item, 'slsk://Peer/song.mp3',
-                            destination, candidate=self.candidate(extended=extended),
-                            extended_candidate=extended, runner=runner)
-                    self.assertFalse(destination.exists())
-                    self.assertTrue(any(row['destination'] == str(destination) for row in sync.quality_reviews()))
-                    continue
                 result = sync.download_playlist_track(self.playlist, self.item,
                     self.item["uri"] if provider == "youtube" else "slsk://Peer/song.mp3",
                     destination, candidate=None if provider == "youtube" else self.candidate(extended=extended),

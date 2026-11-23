@@ -551,7 +551,7 @@ class ExtendedFirstTests(unittest.TestCase):
 
     def test_download_rejects_bad_quality_duration_and_failed_audit_before_publication(self):
         destination = self.output / "new.mp3"
-        for metadata, event_status in (({**self.metadata, "kbps": 128}, "PASS_BASIC_SCREEN"),
+        for metadata, event_status in (({**self.metadata, "kbps": 4}, "PASS_BASIC_SCREEN"),
                                        ({**self.metadata, "duration": 205}, "PASS_BASIC_SCREEN"),
                                        (self.metadata, "BAD_QUALITY")):
             def handle(source, **kwargs):

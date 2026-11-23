@@ -74,8 +74,9 @@ class MatchingTests(unittest.TestCase):
                 sync, 'pace_search'), patch.object(sync, 'config_load', return_value=sync.default_config()):
             candidates = sync.search_normal_candidates(RIORDAN, runner=lambda *_a, **_k: result,
                                                        diagnostics=diagnostics)
-        self.assertEqual([c.username for c in candidates], ['fast', 'slower', 'larger queue', 'queued', 'no duration'])
-        self.assertIsNone(candidates[-1].seconds)
+        self.assertEqual([c.username for c in candidates], ['fast', 'slower', 'larger queue', 'queued', 'no duration', 'low bitrate'])
+        self.assertIsNone(candidates[-2].seconds)
+        self.assertLess(candidates[-1].bitrate, 315)
         self.assertTrue(any('126 results received' in line for line in diagnostics))
         self.assertTrue(any('128 kbps' in line for line in diagnostics))
 
@@ -98,7 +99,7 @@ class MatchingTests(unittest.TestCase):
     def test_empty_query_falls_back_and_reports_distinct_outcomes(self):
         for rows, expected in (([], 'No Soulseek search results'),
                                ([row('Riordan - Other.mp3', 318)], 'No matching Soulseek results'),
-                               ([row('Riordan - WGTF.mp3', 318, bitrate=96)], 'No acceptable Soulseek quality results')):
+                               ([row('Riordan - WGTF.mp3', 318, bitrate=4)], 'No acceptable Soulseek quality results')):
             with self.subTest(expected=expected), patch.object(sync, 'find_sockseek', return_value='mock-sockseek'), patch.object(
                     sync, 'pace_search'), patch.object(sync, 'config_load', return_value=sync.default_config()):
                 commands, diagnostics = [], []

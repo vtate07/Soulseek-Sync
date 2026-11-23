@@ -40,7 +40,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.playlist = {"name": "Offline", "url": "playlist:offline"}
         self.item = {"id": "abcdefghijk", "uri": "https://www.youtube.com/watch?v=abcdefghijk",
                      "artist": "Artist", "title": "Song", "seconds": 6}
-        self.cfg = {"output_dir": str(self.output), "keep_lossless_sources": False,
+        self.cfg = {'quality_preset': 'Strict', "output_dir": str(self.output), "keep_lossless_sources": False,
                     "playlists": [self.playlist]}
         for name, value in {"HOME": self.root / "home", "DATA": self.root / "data",
                             "DATABASE": self.root / "data" / "quality.sqlite3",
@@ -159,6 +159,7 @@ class YouTubeQ0Tests(unittest.TestCase):
     def test_review_replacement_updates_audio_backup_provenance_and_finished_row(self):
         destination, replacement, events = self.reviewed_download()
         self.mock('run_command', side_effect=self.runner)
+        self.mock('verify_same_path_gain')
         with patch.object(sync, 'EVENT_TRACKER', None), patch.object(sys, 'argv', [
             'engine', '--events-file', str(sync.EVENT_FILE), '_replace-review', '--track', json.dumps(replacement)
         ]):
@@ -203,6 +204,15 @@ class YouTubeQ0Tests(unittest.TestCase):
                                  else b'original review audio')
                 self.assertFalse((sync.HOME / 'Music' / 'DJ Sync Backups').exists())
                 self.assert_clean()
+
+    def test_uncertain_manual_replacement_preserves_original(self):
+        destination, replacement, _ = self.reviewed_download()
+        with patch.object(sync, 'run_command', side_effect=self.runner):
+            with self.assertRaisesRegex(RuntimeError, 'did not demonstrate a quality gain'):
+                sync.replace_review_with_youtube(replacement)
+        self.assertEqual(destination.read_bytes(), b'original review audio')
+        self.assertFalse((sync.HOME / 'Music' / 'DJ Sync Backups').exists())
+        self.assert_clean()
 
     def test_vbr_exception_is_youtube_only_not_normal_soulseek(self):
         for youtube in (False, True):

@@ -14,13 +14,16 @@ import quality_scan_gui
 
 TOOLS = ("sockseek", "ffmpeg", "ffprobe", "yt-dlp")
 PLAYLIST_FOLDER_SETTING = 'last_custom_playlist_folder'
-TERMINAL = {"COMPLETED", "EXISTING", "FALLBACK", "REVIEW", "FAILED", "STOPPED"}
+TERMINAL = {"COMPLETED", "EXISTING", "FALLBACK", "REVIEW", "LAST_RESORT", "FAILED", "STOPPED"}
 STATE_LABELS = {'METADATA': 'Reading metadata', 'CHECKING': 'Checking', 'SEARCHING': 'Searching',
                 'DOWNLOADING': 'Downloading', 'VALIDATING': 'Validating', 'ANALYZING': 'Analyzing',
-                'SAVING': 'Saving', 'RETRYING': 'Trying another source', 'YOUTUBE': 'YouTube fallback',
+                'SAVING': 'Saving', 'RETRYING': 'Failed — trying another candidate',
+                'CORRUPT_RETRY': 'Failed — corrupt or incomplete; retrying',
+                'FAKE_SKIPPED': 'Skipped — confirmed fake-quality transcode', 'YOUTUBE': 'YouTube fallback',
                 'SOUNDCLOUD': 'SoundCloud fallback',
-                'COMPLETED': 'Completed', 'EXISTING': 'Already downloaded', 'FALLBACK': 'Original used',
-                'REVIEW': 'Review recommended', 'FAILED': 'Failed', 'STOPPED': 'Stopped', 'PENDING': 'Waiting'}
+                'COMPLETED': 'Downloaded — Passed', 'EXISTING': 'Already downloaded', 'FALLBACK': 'Downloaded — Passed',
+                'REVIEW': 'Downloaded — Review suggested', 'LAST_RESORT': 'Downloaded — Last resort, upgrade prioritized',
+                'FAILED': 'Failed — no usable candidate', 'STOPPED': 'Stopped', 'PENDING': 'Waiting'}
 
 
 def add_playlist(cfg, name, url, validate):
@@ -111,7 +114,7 @@ class JobModel:
         states = [t.get("state", "PENDING") for t in self.tracks.values()]
         derived = {"completed": sum(s in {"COMPLETED", "EXISTING", 'FALLBACK'} for s in states),
                    "active": sum(s not in TERMINAL | {"PENDING"} for s in states),
-                   "pending": states.count("PENDING"), "review": states.count("REVIEW"),
+                   "pending": states.count("PENDING"), "review": states.count("REVIEW") + states.count("LAST_RESORT"),
                    "failed": states.count("FAILED")}
         for key in ("completed", "active", "pending", "failed"):
             if key in self.progress:
@@ -395,7 +398,7 @@ class Application:
         self.tree = ttk.Treeview(table, columns=("song", "state", "source", "details"),
                                  show="headings", selectmode="browse")
         self.tree.bind('<<TreeviewSelect>>', self._update_replace_button)
-        for name, width in (("song", 260), ("state", 150), ("source", 90), ("details", 330)):
+        for name, width in (("song", 260), ("state", 245), ("source", 90), ("details", 330)):
             self.tree.heading(name, text=name.title())
             self.tree.column(name, width=width, minwidth=60)
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
@@ -460,7 +463,7 @@ class Application:
         selection = self.tree.selection()
         if len(selection) == 1:
             track = self.model.tracks.get(int(selection[0]), {})
-            if track.get('state') == 'REVIEW':
+            if track.get('state') in ('REVIEW', 'LAST_RESORT'):
                 return track.get('replacement')
         return None
 

@@ -167,7 +167,8 @@ def create_session(tracks, scope, settings, endpoint, now, *, eligible_count=Non
             'tracks': [
                 {**track, 'id': str(uuid4()), 'status': 'pending', 'reason': '', 'candidates': {},
                  'attempts': [], 'diagnostics': [], 'queries_done': 0}
-                for track in by_path.values()]}
+                for track in sorted(by_path.values(), key=lambda t: (-t.get('priority', 0), -t.get('priority_coverage', 0),
+                                                             -t.get('priority_bandwidth', 0)))]}
 
 
 def candidate_key(candidate):
@@ -553,8 +554,14 @@ class Scheduler:
             return
         op = track.pop('transfer')
         incoming = Path(track.pop('incoming'))
-        op.update(result='verified', reason=verified['quality'])
+        op.update(result='rejected' if verified.get('improved') is False else 'verified',
+                  reason=verified.get('alignment', verified['quality']))
         track['attempts'][-1] = op
+        if verified.get('improved') is False:
+            track.update(status='pending', reason=verified['alignment'], compared=verified)
+            self.save()
+            return
+        track.pop('compared', None)
         track.update(status='review', reason=verified.get('alignment', verified['quality']), verified=verified)
         if self.state['automatic'] and verified.get('safe') and self.state['mode'] != 'stopping':
             self._prepare_action(track, 'apply', automatic=True)
@@ -638,7 +645,10 @@ class Scheduler:
         for key in ('report', 'backend_error', 'before_drain'):
             self.state.pop(key, None)
         for track in self.state['tracks']:
-            if track['status'] == 'pending':
+            if track['status'] in ('pending', 'paused') and track.get('compared'):
+                comparison = track.pop('compared')
+                track.update(status='review', reason=comparison['alignment'], verified=comparison)
+            elif track['status'] == 'pending':
                 track.update(status='paused', reason=track['reason'] or 'Saved for a future session')
         self.save()
         if self.daemon:
@@ -693,6 +703,11 @@ class Scheduler:
         queries = sync.artist_searches(track['item'])
         if not queries:
             track.update(status='failed', reason='No usable artist and song title')
+            return
+        if track['queries_done'] >= len(queries) and track.get('compared'):
+            comparison = track.pop('compared')
+            track.update(status='review', reason=comparison['alignment'], verified=comparison)
+            self.save()
             return
         if track['queries_done'] >= len(queries):
             last_attempt = track['attempts'][-1].get('reason', track['reason']) if track['attempts'] else track['reason']

@@ -67,6 +67,10 @@ class OvernightLibraryTests(unittest.TestCase):
         verified = self.verify(self.transcode)
         self.assertFalse(verified['safe'])
         self.assertTrue(Path(verified['staged']).is_file())
+        self.track['verified'] = verified
+        self.track['action'] = {'kind': 'apply', 'token': 'uncertain', 'previous': self.track['fingerprint']}
+        with self.assertRaisesRegex(ValueError, 'compatible improvement'):
+            library.apply(self.track, lambda: None)
         self.assertEqual(library.digest(self.path), library.digest(self.original))
 
     def test_verified_upgrade_preserves_tags_and_rollback_recovers(self):

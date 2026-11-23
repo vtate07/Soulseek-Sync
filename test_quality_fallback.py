@@ -30,7 +30,7 @@ class QualityFallbackTests(unittest.TestCase):
         self.playlist = {"name": "Offline", "url": "playlist:offline"}
         self.item = {"id": "abcdefghijk", "uri": "https://www.youtube.com/watch?v=abcdefghijk",
                      "artist": "Artist", "title": "Song", "seconds": 200}
-        self.cfg = {"output_dir": str(self.output), "keep_lossless_sources": False,
+        self.cfg = {'quality_preset': 'Strict', "output_dir": str(self.output), "keep_lossless_sources": False,
                     "playlists": [self.playlist], "spectrum_cutoff_db": -28}
         for name, value in {"HOME": self.root / "home", "DATA": self.root / "data",
                             "DATABASE": self.root / "data" / "quality.sqlite3",
@@ -160,25 +160,26 @@ class QualityFallbackTests(unittest.TestCase):
         self.assertEqual(self.cutoff.call_count, 2)
         self.assert_no_staging()
 
-    def test_normal_route_holds_low_cutoff_for_review(self):
+    def test_normal_route_publishes_low_cutoff_with_review(self):
         self.cutoff.return_value = 17900
         destination = self.output / 'selected.mp3'
-        with self.assertRaises(sync.QualityReviewPending):
-            sync.download_playlist_track(self.playlist, self.item, 'slsk://peer/Music/Song.mp3',
-                destination, candidate=self.candidate(), extended_candidate=False, runner=self.transfer_runner())
-        self.assertFalse(destination.exists())
-        entry, = sync.quality_reviews()
-        self.assertTrue(Path(entry['path']).is_file())
-        self.assertIn('cutoff', entry['reason'])
+        path, status, _ = sync.download_playlist_track(
+            self.playlist, self.item, 'slsk://peer/Music/Song.mp3', destination,
+            candidate=self.candidate(), extended_candidate=False, runner=self.transfer_runner())
+        self.assertEqual((path, status), (destination, 'REVIEW_SPECTRUM'))
+        self.assertTrue(destination.exists())
+        self.assertIn('cutoff', sync.published_audio_quality(path)['reason'])
+        self.assertEqual(sync.quality_reviews(), [])
         self.assert_no_staging()
 
-    def test_high_cutoff_with_weak_high_band_is_held_for_review(self):
+    def test_high_cutoff_with_weak_high_band_publishes_with_review(self):
         self.hf.return_value = -60
         destination = self.output / 'selected.mp3'
-        with self.assertRaisesRegex(sync.QualityReviewPending, 'Weak high band'):
-            sync.download_playlist_track(self.playlist, self.item, 'slsk://peer/song.mp3',
-                destination, candidate=self.candidate(), extended_candidate=False, runner=self.transfer_runner())
-        self.assertFalse(destination.exists())
+        path, status, _ = sync.download_playlist_track(
+            self.playlist, self.item, 'slsk://peer/song.mp3', destination,
+            candidate=self.candidate(), extended_candidate=False, runner=self.transfer_runner())
+        self.assertEqual(status, 'REVIEW_SPECTRUM')
+        self.assertIn('Weak high band', sync.published_audio_quality(path)['reason'])
 
     def test_three_different_normal_shares_then_youtube_and_no_fourth_share(self):
         candidates = [self.candidate(i) for i in range(7)]
@@ -433,7 +434,7 @@ class RealCutoffIntegrationTests(unittest.TestCase):
                     if result.returncode and 'Unknown encoder' in result.stderr:
                         self.skipTest('FFmpeg lacks libopus')
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    status, output = sync.handle_audio(source, cfg={'output_dir': str(root),
+                    status, output = sync.handle_audio(source, cfg={'quality_preset': 'Strict', 'output_dir': str(root),
                         'keep_lossless_sources': False}, strict_cutoff=True, allow_opus=True)
                     self.assertEqual(source.exists(), cutoff < sync.MIN_CUTOFF_HZ)
                     with sync.db() as db:

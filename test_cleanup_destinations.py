@@ -206,7 +206,7 @@ class CleanupDestinationTests(unittest.TestCase):
             rows = cx.execute('SELECT * FROM events WHERE custom_playlist_destination=1').fetchall()
             self.assertEqual({(row['source_playlist_url'], row['audio_source'], row['media_id']) for row in rows},
                              {(youtube, 'youtube_opus_q0', 'youtube:' + self.item['id']),
-                              (soundcloud, None, 'soundcloud:101'),
+                              (soundcloud, 'soulseek_native', 'soundcloud:101'),
                               (soundcloud, 'soundcloud_best_q0', 'soundcloud:102'),
                               (spotify, 'youtube_opus_q0', 'spotify:' + spotify_track)})
             source = cx.execute('SELECT source_ref FROM events WHERE source_playlist_url=? AND status=?',

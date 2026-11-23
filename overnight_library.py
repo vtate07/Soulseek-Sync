@@ -112,7 +112,7 @@ def copy_range(source, target, start, end):
         remaining -= len(chunk)
 
 
-def preserve_tags(original, replacement, prepared):
+def preserve_tags(original, replacement, prepared, *, allow_vbr=False):
     old_start, old_end = tag_bounds(original)
     new_start, new_end = tag_bounds(replacement)
     with original.open('rb') as old, replacement.open('rb') as new, prepared.open('wb') as out:
@@ -121,7 +121,7 @@ def preserve_tags(original, replacement, prepared):
         copy_range(old, out, old_end, original.stat().st_size)
         out.flush()
         os.fsync(out.fileno())
-    error = sync.validate_input(prepared, sync.probe(prepared))
+    error = sync.validate_input(prepared, sync.probe(prepared), allow_vbr=allow_vbr)
     if error:
         raise ValueError(error)
 
@@ -152,6 +152,8 @@ def atomic_copy(source, target, *, mode_source=None, expected=None):
 def apply(track, checkpoint):
     original = Path(track['path'])
     verified = track['verified']
+    if verified.get('improved') is False:
+        raise ValueError('Existing audio retained: the comparison did not verify a compatible improvement')
     staged = Path(verified['staged'])
     action = track['action']
     prepared = staged.parent / 'publication.mp3'

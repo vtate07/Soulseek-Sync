@@ -1,4 +1,5 @@
 """Deterministic native quality regressions. All media and databases are disposable."""
+import array
 import contextlib
 import csv
 import json
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 import audio_quality
 import soulseek_dj_sync as sync
+import overnight_audio
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'Requires FFmpeg and FFprobe')
@@ -51,6 +53,21 @@ class NativeQualityTests(unittest.TestCase):
                  'volume=2.34,pan=stereo|c0=c0|c1=0.25*c0', '-c:a', 'flac')
         cls.make('one-clipped.flac', '-i', cls.file('master.flac'), '-af',
                  'pan=stereo|c0=12*c0|c1=c0', '-c:a', 'flac')
+        cls.make('saturated.flac', '-i', cls.file('master.flac'),
+                 '-af', 'volume=5,asoftclip=type=tanh,volume=0.98', '-c:a', 'flac')
+        raw = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(cls.file('master.flac')),
+                                       '-c:a', 'pcm_f32le', '-f', 'f32le', 'pipe:1'])
+        for name, events, length, amplitude in (
+                ('isolated.wav', 1, 12, 1.535), ('mild.wav', 24, 95, 1.0),
+                ('moderate.wav', 18, 300, 1.0)):
+            samples = array.array('f', raw)
+            for event in range(events):
+                start = event * 44100 + 1000
+                samples[start:start + length] = array.array('f', [amplitude]) * length
+            pcm = cls.file('pcm.raw')
+            pcm.write_bytes(samples.tobytes())
+            cls.make(name, '-f', 'f32le', '-ar', '44100', '-ac', '1', '-i', pcm, '-c:a', 'pcm_f32le')
+        pcm.unlink()
         for preset, opts in [('wide', ()), ('limited', ('-cutoff', '15500'))]:
             cls.make(preset + '-128.mp3', '-i', cls.file('master.flac'), '-c:a', 'libmp3lame', '-b:a', '128k', *opts)
             cls.make(preset + '.flac', '-i', cls.file(preset + '-128.mp3'), '-c:a', 'flac')
@@ -127,15 +144,40 @@ class NativeQualityTests(unittest.TestCase):
                 self.assertEqual(analysis['status'], expected, analysis)
                 self.assertAlmostEqual(analysis['decoded_duration'], 24.0, places=2)
 
-    def test_spectral_limits_preserve_genuine_filtered_audio(self):
-        for name in ('filtered.flac', 'limited.flac', 'limited-320.mp3'):
-            result = self.analyze(name)
-            self.assertEqual(result['status'], 'REVIEW', (name, result))
-            self.assertLess(result['cutoff_hz'] or 0, 18000)
-        for name in ('wide.flac', 'wide-320.mp3'):
-            result = self.analyze(name)
-            self.assertEqual(result['status'], 'PASS', (name, result))
-            self.assertIn('Encoding history unverified', result['reason'])
+    def test_presets_calibrate_music_like_signals_and_reuse_cached_measurements(self):
+        statuses = {
+            'direct.mp3': ['PASS'] * 3,
+            'loud.flac': ['PASS'] * 3,
+            'saturated.flac': ['PASS'] * 3,
+            'isolated.wav': ['PASS'] * 3,
+            'mild.wav': ['PASS', 'PASS', 'REVIEW'],
+            'moderate.wav': ['PASS', 'REVIEW', 'REVIEW'],
+            'clipped.flac': ['REVIEW'] * 3,
+            'filtered.flac': ['PASS', 'REVIEW', 'REVIEW'],
+            'limited-320.mp3': ['PASS', 'REVIEW', 'REVIEW'],
+            'wide-320.mp3': ['PASS'] * 3,
+            'boundary.flac': ['FAIL'] * 3,
+            'truncated.wav': ['FAIL'] * 3,
+        }
+        for name, expected in statuses.items():
+            with self.subTest(name=name), patch.object(audio_quality, 'measure', wraps=audio_quality.measure) as measure:
+                rows = [self.analyze(name, cfg={**self.cfg, 'quality_preset': preset})
+                        for preset in audio_quality.PRESETS]
+                self.assertEqual([row['status'] for row in rows], expected,
+                                 [(row['preset'], row['reason'], row.get('channel_peaks')) for row in rows])
+                self.assertEqual(measure.call_count, 1)
+        isolated = self.analyze('isolated.wav')
+        self.assertAlmostEqual(isolated['channel_peaks'][0]['peak'], 1.535)
+        self.assertIn('no substantial flat-topping', ' '.join(isolated['information']))
+
+    def test_corroborates_lossless_upconversion_against_scanned_lower_bitrate_copy(self):
+        self.assertNotIn('upconversion', self.analyze('wide.flac'))
+        self.analyze('wide-128.mp3')
+        matched = self.analyze('wide.flac')
+        self.assertIn('128 kbps MP3', matched['upconversion'])
+        self.assertEqual(matched['status'], 'REVIEW')
+        self.assertNotIn('upconversion', self.analyze('master.flac'))
+        self.assertNotIn('upconversion', self.analyze('wide-320.mp3'))
 
     def test_clipping_channels_and_loud_clean_control(self):
         row = self.analyze('clipped.flac')
@@ -172,7 +214,7 @@ class NativeQualityTests(unittest.TestCase):
             report.parent.mkdir()
             sync.write_quality_csv(rows, report)
             with report.open(encoding='utf-8-sig') as stream:
-                self.assertEqual([row['status'] for row in csv.DictReader(stream)], ['REVIEW', 'PASS'])
+                self.assertEqual([row['status'] for row in csv.DictReader(stream)], ['PASS', 'PASS'])
             self.assertEqual(hashes, {p: sync.audio_digest(p) for p in files})
             # Same size and mtime, edited contents, different ctime.
             stat = first.stat()
@@ -186,7 +228,7 @@ class NativeQualityTests(unittest.TestCase):
                 sync.analyze_audio(second)
             self.assertEqual(measure.call_count, 3)
 
-    def test_corrupt_candidate_retries_and_review_requires_approval(self):
+    def test_corrupt_candidate_retries_and_review_preserves_existing_audio(self):
         target = self.library / 'selected.mp3'
         direct = self.file('direct.mp3')
         damaged = self.file('boundary.mp3')
@@ -219,20 +261,92 @@ class NativeQualityTests(unittest.TestCase):
 
         original = target.read_bytes()
         review = sync.Candidate(24, 'peer/Song.flac', 'Song.flac', '.flac', 'fixture')
+        self.cfg['quality_preset'] = 'Strict'
         with patch.object(sync, 'find_sockseek', return_value='mock'):
             def runner(cmd, **kwargs):
                 stage = Path(cmd[cmd.index('--output-dir') + 1])
                 shutil.copyfile(self.file('filtered.flac'), stage / review.filename)
                 return subprocess.CompletedProcess(cmd, 0)
-            with self.assertRaises(sync.QualityReviewPending):
-                sync.download_playlist_track(self.playlist, self.item, 'slsk://peer/Song.flac', target,
-                    runner=runner, candidate=review, extended_candidate=False,
-                    existing={'path': target, 'fingerprint': sync.fingerprint(target)})
-        entry, = sync.quality_reviews()
-        self.assertTrue(Path(entry['source']).is_file())
-        self.assertEqual(target.read_bytes(), original)
-        published = sync.approve_quality_review(target)
+            published, status, _ = sync.download_playlist_track(
+                self.playlist, self.item, 'slsk://peer/Song.flac', target,
+                runner=runner, candidate=review, extended_candidate=False,
+                existing={'path': target, 'fingerprint': sync.fingerprint(target)})
+        self.assertEqual(status, 'REVIEW_SPECTRUM')
         self.assertNotEqual(published, target)
         self.assertTrue(published.is_file())
         self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(sync.quality_reviews(), [])
+
+    def test_mixed_playlist_selects_best_and_publishes_last_resorts(self):
+        self.cfg['quality_preset'] = 'Strict'
+        self.analyze('wide-128.mp3')
+        options = {
+            'Best': ['clipped.flac', 'wide.flac', 'direct.mp3'],
+            'Warning': ['filtered.flac'],
+            'Outlier': ['clipped.flac', 'limited-320.mp3'],
+            'Only clipped': ['clipped.flac'],
+            'Missing': ['boundary.flac'],
+            'After failure': ['direct.mp3'],
+            'Lower native': ['wide-128.mp3'],
+        }
+        items = [{**self.item, 'uri': f'song:{n}', 'id': str(n), 'title': title}
+                 for n, title in enumerate(options)]
+        fixtures, ranked = {}, {}
+        for n, (title, names) in enumerate(options.items()):
+            ranked[title] = []
+            for index, name in enumerate(names):
+                file = self.file(name)
+                peer = f'peer{n}-{index}'
+                remote = f'{title}{file.suffix}'
+                candidate = sync.Candidate(24, f'{peer}/{remote}', remote, file.suffix, 'fixture',
+                                           size=file.stat().st_size)
+                ranked[title].append(candidate)
+                fixtures[candidate.remote_path] = file
+        calls = []
+        def transfer(cmd, candidate, *_args, **_kwargs):
+            calls.append(candidate.remote_path)
+            stage = Path(cmd[cmd.index('--output-dir') + 1])
+            shutil.copyfile(fixtures[candidate.remote_path], stage / candidate.filename)
+            return subprocess.CompletedProcess(cmd, 0)
+        with patch.object(sync, 'find_sockseek', return_value='mock'), patch.object(sync, 'run_peer_transfer', transfer), \
+                patch.object(sync, 'search_normal_candidates', side_effect=lambda item, **kw: ranked[item['title']]), \
+                patch.object(sync, 'youtube_source_for', side_effect=RuntimeError('Fixture has no fallback')), \
+                patch.object(sync, 'emit_event') as events:
+            code, rows = sync.extended_first_playlist(self.playlist, tracks=items, discover_extended=False)
+        self.assertEqual(code, 1)
+        states = {call.kwargs['index']: call.kwargs['state'] for call in events.call_args_list
+                  if call.args == ('track',)}
+        self.assertEqual(list(states.values()), ['FALLBACK', 'REVIEW', 'REVIEW', 'LAST_RESORT', 'FAILED',
+                                                 'FALLBACK', 'LAST_RESORT'])
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(sync.quality_reviews(), [])
+        self.assertFalse(list(sync.DATA.glob('ranked-*')))
+        with sync.db() as cx:
+            self.assertEqual(cx.execute("SELECT COUNT(*) FROM events WHERE status='FAKE_QUALITY_SKIPPED'").fetchone()[0], 1)
+            self.assertEqual(cx.execute('SELECT COUNT(*) FROM published_audio_quality').fetchone()[0], 6)
+        priorities = overnight_audio.eligible_tracks(self.cfg)
+        self.assertEqual([track['item']['title'] for track in priorities], ['Lower native', 'Only clipped'])
+
+
+    def test_previously_held_review_publishes_automatically_if_no_better_share(self):
+        self.cfg['quality_preset'] = 'Strict'
+        archive = sync.DATA / 'audio-review' / 'legacy'
+        archive.mkdir(parents=True)
+        original = archive / 'source.flac'
+        prepared = archive / 'prepared.mp3'
+        shutil.copyfile(self.file('filtered.flac'), original)
+        shutil.copyfile(self.file('limited-320.mp3'), prepared)
+        destination = self.library / 'Song.mp3'
+        audit = dict(source_ref=self.item['uri'], source_title='Song', output_file=str(destination),
+                     audio_source=None, spectrum_png=None)
+        entry = dict(path=str(prepared), source=str(original), destination=str(destination),
+                     digest=sync.audio_digest(prepared), audit=audit, item=self.item, extended=False, ready=True)
+        with sync.db() as cx:
+            cx.execute('INSERT INTO audio_review_queue VALUES (?, ?)', (str(destination), json.dumps(entry)))
+        result, _, _ = sync.download_soulseek_candidates(
+            self.playlist, self.item, destination, [], [], extended_candidate=False,
+            existing=None, progress=None, attempted=set())
+        self.assertEqual(result[1], 'REVIEW_SPECTRUM')
+        self.assertEqual(destination.read_bytes(), prepared.read_bytes())
         self.assertEqual(sync.quality_reviews(), [])

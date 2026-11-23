@@ -12,7 +12,7 @@ import threading
 from dj_sync_runtime import run_command
 from spectrum_cutoff import measure_spectrum
 
-VERSION = 1
+VERSION = 2
 SCAN_EXTENSIONS = frozenset({
     '.mp3', '.flac', '.wav', '.wave', '.aif', '.aiff', '.aifc',
     '.m4a', '.aac', '.ogg', '.opus', '.alac', '.wma', '.mp2', '.wv',
@@ -20,47 +20,117 @@ SCAN_EXTENSIONS = frozenset({
 })
 RAIL = 0.999
 FLAT_STEP = 0.0003
+# Near-rail %, plateau %, minimum repeat events and occupied one-second sections.
+PRESETS = {
+    'Lenient': {'clip': (1.0, 0.25, 12, 3), 'edge': 12500, 'band': -45},
+    'Balanced': {'clip': (0.4, 0.10, 8, 2), 'edge': 16500, 'band': -30},
+    'Strict': {'clip': (0.15, 0.025, 4, 2), 'edge': 18000, 'band': -28},
+}
+DEFAULT_PRESET = 'Lenient'
+
+
+def preset_name(name):
+    return name if isinstance(name, str) and name in PRESETS else DEFAULT_PRESET
 
 
 class ChannelPeaks:
-    def __init__(self):
+    def __init__(self, rate):
+        self.rate = rate
+        self.minimum_flat = max(8, math.ceil(rate * 0.00015))
         self.peak = 0.0
         self.near = self.longest = self.flat = 0
-        self.run = self.flat_run = 0
-        self.previous = 0.0
+        self.run = self.flat_run = self.frames = 0
+        self.events = self.flat_samples = 0
+        self.sections = set()
+        self.previous = self.flat_start = 0.0
 
     def add(self, samples):
         high, low = max(samples), min(samples)
         self.peak = max(self.peak, high, -low)
+        offset = self.frames
+        self.frames += len(samples)
         if high < RAIL and low > -RAIL:
             self.run = self.flat_run = 0
-            self.previous = 0.0
             return
-        for sample in samples:
+        for index, sample in enumerate(samples, offset):
             if abs(sample) < RAIL:
                 self.run = self.flat_run = 0
+                continue
+            self.near += 1
+            contiguous = self.run and (sample > 0) == (self.previous > 0)
+            self.run = self.run + 1 if contiguous else 1
+            if (contiguous and abs(sample - self.previous) <= FLAT_STEP
+                    and abs(sample - self.flat_start) <= FLAT_STEP):
+                self.flat_run += 1
             else:
-                self.near += 1
-                contiguous = self.run and (sample > 0) == (self.previous > 0)
-                self.run = self.run + 1 if contiguous else 1
-                self.flat_run = self.flat_run + 1 if contiguous and abs(sample - self.previous) <= FLAT_STEP else 1
-                self.longest = max(self.longest, self.run)
-                self.flat = max(self.flat, self.flat_run)
+                self.flat_run = 1
+                self.flat_start = sample
             self.previous = sample
+            self.longest = max(self.longest, self.run)
+            self.flat = max(self.flat, self.flat_run)
+            if self.flat_run == self.minimum_flat:
+                self.events += 1
+                self.flat_samples += self.minimum_flat
+                self.sections.add((index + 1 - self.minimum_flat) // self.rate)
+            elif self.flat_run > self.minimum_flat:
+                self.flat_samples += 1
+            if self.flat_run >= self.minimum_flat:
+                self.sections.add(index // self.rate)
 
-    def report(self, frames, rate):
-        fraction = self.near / frames
-        level = 'substantial' if fraction >= 0.01 and self.flat >= 4 else (
-            'possible' if self.flat >= max(8, math.ceil(rate * 0.0002))
-            or (fraction >= 0.001 and self.longest >= 4) else 'none')
-        return dict(peak=round(self.peak, 6), near_full_scale_percent=round(100 * fraction, 5),
-                    longest_near_full_scale=self.longest, longest_flat_top=self.flat, clipping=level)
+    def report(self, frames):
+        row = dict(peak=round(self.peak, 6), near_full_scale_percent=round(100 * self.near / frames, 5),
+                   longest_near_full_scale=self.longest, longest_flat_top=self.flat,
+                   flat_top_percent=round(100 * self.flat_samples / frames, 5),
+                   flat_top_events=self.events, flat_top_sections=len(self.sections))
+        row['clipping'] = 'substantial' if clipping_matches(row, DEFAULT_PRESET) else (
+            'possible' if clipping_matches(row, 'Strict') else 'none')
+        return row
+
+
+def clipping_matches(peak, preset):
+    rail, flat, events, sections = PRESETS[preset]['clip']
+    return (peak['near_full_scale_percent'] >= rail and peak.get('flat_top_percent', 0) >= flat
+            and peak.get('flat_top_events', 0) >= events and peak.get('flat_top_sections', 0) >= sections)
+
+
+def quality_indicators(evidence, preset):
+    settings = PRESETS[preset]
+    cutoff, band = evidence.get('cutoff_hz'), evidence.get('high_band_db')
+    if cutoff is not None and (not math.isfinite(cutoff) or cutoff <= 0):
+        cutoff = None
+    weak = band is not None and band <= settings['band']
+    edge = cutoff is not None and cutoff < settings['edge']
+    warnings, info = {}, {}
+    severe_edge = cutoff is not None and cutoff < PRESETS[DEFAULT_PRESET]['edge'] and band is not None and band <= -45
+    if cutoff is None:
+        info['spectrum'] = 'Spectral extent inconclusive'
+    elif cutoff < 18000:
+        info['spectrum'] = f'Consistent sharp cutoff near {cutoff / 1000:.1f} kHz; filtering or a transcode is possible'
+    if band is not None and band <= -28:
+        info['high_band'] = f'Weak high band ({band:.1f} dB relative to 11–15.5 kHz)'
+    if (edge and weak) or (preset == 'Strict' and (edge or weak or cutoff is None)):
+        warnings.update(info)
+    severe = severe_edge
+    for n, peak in enumerate(evidence.get('channel_peaks', ()), 1):
+        code = f'clip_{n}'
+        if clipping_matches(peak, preset):
+            widespread = clipping_matches(peak, DEFAULT_PRESET)
+            severe |= widespread
+            warnings[code] = (
+                f"Channel {n}: {'Repeated severe flat-topping' if widespread else 'Repeated flat-topping'} "
+                f"across {peak['flat_top_sections']} one-second sections ({peak['flat_top_events']} events; "
+                f"{peak['flat_top_percent']:.2f}% of samples in flat tops, "
+                f"{peak['near_full_scale_percent']:.2f}% near full scale)")
+        elif peak['peak'] >= RAIL:
+            info[code] = f"Channel {n}: peak {peak['peak']:.3f}; no substantial flat-topping at this preset"
+    return warnings, info, severe
+
 
 
 def decode(path, metadata):
     """Stream native-rate float PCM through a pipe with bounded storage."""
     rate, channels = metadata['sample_rate'], metadata['channels']
-    peaks = [ChannelPeaks() for _ in range(channels)]
+    peaks = [ChannelPeaks(rate) for _ in range(channels)]
     frames = 0
     malformed = False
     reader_error = None
@@ -103,7 +173,7 @@ def decode(path, metadata):
     if result.returncode or malformed or not frames:
         errors = errors or 'Decoder did not produce a complete audio stream'
     return dict(decoded_samples_per_channel=frames, decoded_duration=frames / rate,
-                decode_error=errors[-800:], channel_peaks=[peak.report(frames, rate) for peak in peaks] if frames else [])
+                decode_error=errors[-800:], channel_peaks=[peak.report(frames) for peak in peaks] if frames else [])
 
 
 def mp3_declared_duration(path, rate):
@@ -193,11 +263,16 @@ def measure(path, metadata):
 
 
 def result(status, codes, reasons, evidence):
-    return dict(status=status, codes=codes, reason='; '.join(reasons), **evidence)
+    return {**evidence, 'status': status, 'codes': codes, 'reason': '; '.join(reasons)}
 
 
-def assess(evidence, *, high_band_threshold, policy_error=None, expected_duration=None):
+def assess(evidence, *, preset=DEFAULT_PRESET, policy_error=None, expected_duration=None):
     failures, warnings = {}, {}
+    preset = preset_name(preset)
+    if expected_duration is None:
+        expected_duration = evidence.get('expected_duration')
+    evidence = {**evidence, 'preset': preset, 'severity': 'none', 'information': [],
+                'expected_duration': expected_duration}
     meta = evidence['metadata']
     if policy_error:
         failures['format_policy'] = policy_error
@@ -237,30 +312,50 @@ def assess(evidence, *, high_band_threshold, policy_error=None, expected_duratio
             warnings['expected_duration'] = f'Decoded {decoded:.2f}s versus {expected_duration:.2f}s expected'
         if not (reference or declared or expected_duration or evidence.get('transfer_size_verified')):
             warnings['duration_unavailable'] = f'Decoded {decoded:.2f}s with no independent length reference'
-        cutoff = evidence.get('cutoff_hz')
-        hf = evidence.get('high_band_db')
-        if cutoff is None or not math.isfinite(cutoff) or cutoff <= 0:
-            warnings['spectrum'] = 'Spectral extent inconclusive'
-        elif cutoff < 18000:
-            warnings['spectrum'] = f'Consistent sharp cutoff near {cutoff / 1000:.1f} kHz, consistent with filtering or a transcode'
-        if hf is not None and hf < high_band_threshold:
-            warnings['high_band'] = f'Weak high band ({hf:.1f} dB relative to 11–15.5 kHz)'
-        for n, peak in enumerate(evidence.get('channel_peaks', ()), 1):
-            if peak['clipping'] != 'none':
-                warnings[f'clip_{n}'] = (f"Channel {n}: {peak['clipping']} clipping evidence, peak {peak['peak']:.3f}, "
-                                         f"{peak['near_full_scale_percent']:.2f}% near full scale, "
-                                         f"{peak['longest_flat_top']} consecutive flat-top samples")
+        quality, info, severe = quality_indicators(evidence, preset)
+        warnings.update(quality)
+        evidence['information'] = [detail for code, detail in info.items() if code not in warnings]
+        if evidence.get('native_low_bitrate'):
+            warnings['low_bitrate'] = (f"Playable MP3 reports {evidence['native_low_bitrate']:.0f} kbps; "
+                                       'below the preferred Soulseek bitrate')
+            severe = True
+        if evidence.get('upconversion'):
+            warnings['upconversion'] = evidence['upconversion']
+        evidence['severity'] = 'substantial' if severe else 'moderate' if warnings else 'none'
     if failures or warnings:
         return result('FAIL' if failures else 'REVIEW', [*failures, *warnings],
                       [*failures.values(), *warnings.values()], evidence)
-    return result('PASS', [], [f'Decoded {decoded:.2f}s cleanly with spectral support to about '
-                               f'{evidence["cutoff_hz"] / 1000:.1f} kHz. Encoding history unverified.'], evidence)
+    return result('PASS', [], [f'Decoded {decoded:.2f}s cleanly. Encoding history unverified.'], evidence)
+
+
+def quality_gain(original, candidate, preset=None):
+    """Require a clear improvement in one measured defect and no new warning in another."""
+    preset = preset_name(preset)
+    if (candidate.get('status') == 'FAIL' or candidate.get('upconversion')
+            or not original.get('decoded_duration') or not candidate.get('decoded_duration')):
+        return None
+    before, after = original.get('cutoff_hz'), candidate.get('cutoff_hz')
+    old_band, new_band = original.get('high_band_db'), candidate.get('high_band_db')
+    old_clip = any(clipping_matches(peak, preset) for peak in original.get('channel_peaks', ()))
+    new_clip = any(clipping_matches(peak, preset) for peak in candidate.get('channel_peaks', ()))
+    if new_clip or candidate.get('native_low_bitrate') or (before and after and after < before - 750):
+        return None
+    if (before and after and before <= 17000 and after >= 18000 and after - before >= 1500
+            and old_band is not None and new_band is not None and new_band - old_band >= 12):
+        return 'Broader audio bandwidth with substantially stronger high-band support'
+    severe_before = any(clipping_matches(peak, DEFAULT_PRESET) for peak in original.get('channel_peaks', ()))
+    if (old_clip and severe_before and before and after and after >= before - 500
+            and old_band is not None and new_band is not None and new_band >= old_band - 6):
+        return 'Repeated severe flat-topping cleared with comparable bandwidth'
+    return None
 
 
 def csv_row(path, result):
     meta = result.get('metadata', {})
     return dict(path=str(path), file_identity=result.get('file_identity', ''),
-                analyzer_version=VERSION, status=result['status'], reason=result['reason'],
+                analyzer_version=VERSION, preset=result.get('preset'), severity=result.get('severity'),
+                status=result['status'], reason=result['reason'], last_resort=bool(result.get('last_resort')),
+                information='; '.join(result.get('information', ())),
                 codes=','.join(result['codes']), container=meta.get('container'), codec=meta.get('codec'),
                 sample_rate=meta.get('sample_rate'), channels=meta.get('channels'), bitrate_kbps=meta.get('kbps'),
                 declared_duration=meta.get('declared_duration'), duration_reference=result.get('duration_reference'),

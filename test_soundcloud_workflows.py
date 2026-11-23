@@ -43,7 +43,7 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         self.yt_item = {**self.item, "provider": "youtube",
                         "uri": "https://www.youtube.com/watch?v=12345678901"}
         self.yt_item.pop("source_url")
-        self.cfg = {"output_dir": str(self.library), "keep_lossless_sources": False,
+        self.cfg = {'quality_preset': 'Strict', "output_dir": str(self.library), "keep_lossless_sources": False,
                     "playlists": [self.playlist, {"name": "Target B", "url": self.youtube["url"]}]}
         self.original_cfg = copy.deepcopy(self.cfg)
         for name, value in {"HOME": self.root / "home", "DATA": self.root / "data",
@@ -297,7 +297,7 @@ class SoundCloudWorkflowTests(unittest.TestCase):
                 self.png.side_effect = self.image_writer
                 self.probe.side_effect = self.metadata
                 self.probe.side_effect = lambda p: {**self.metadata(p), bad: 0}
-                with self.assertRaises((RuntimeError, sync.QualityReviewPending)):
+                with self.assertRaises(RuntimeError):
                     self.download()
                 self.assertEqual(list(self.target_b.iterdir()), [])
                 self.assert_clean()

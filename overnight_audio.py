@@ -64,7 +64,7 @@ def eligible_tracks(cfg):
         by_path.setdefault(path, row)
     eligible = []
     for filename, audit in by_path.items():
-        if audit['audio_source'] != YOUTUBE or filename in custom_files:
+        if filename in custom_files and audit['audio_source'] != 'soulseek_native':
             continue
         path = Path(filename)
         try:
@@ -73,7 +73,12 @@ def eligible_tracks(cfg):
             signature = sync.fingerprint(path)
             if checks.get(filename) == signature:
                 continue
+            published = (sync.published_audio_quality(path, cfg) if audit['audio_source'] in
+                         ('soulseek_native', *sync.EXTRACTED_MP3_SOURCES) else None)
         except OSError:
+            continue
+        if audit['audio_source'] != YOUTUBE and not (
+                published and (published['last_resort'] or published['rank'] >= 2)):
             continue
         if not (audit['source_artist'] and audit['source_title']):
             continue
@@ -91,9 +96,23 @@ def eligible_tracks(cfg):
                     item[key] = value
         except (AttributeError, ValueError):
             pass
-        eligible.append({'path': filename, 'fingerprint': signature,
-                         'item': item, 'playlists': sorted(playlists), 'source': YOUTUBE})
-    return sorted(eligible, key=lambda row: (row['item']['artist'].casefold(), row['item']['title'].casefold(), row['path']))
+        severity = 0.0
+        bandwidth = 0.0
+        explanation = ''
+        priority = 0
+        if published:
+            priority = published['rank'] + 1 if published['last_resort'] else 1
+            explanation = published['reason']
+            severity = max((peak.get('flat_top_percent', 0)
+                            for result in published['measurements'] for peak in result.get('channel_peaks', ())),
+                           default=0.0)
+            bandwidth = max((18000 - result['cutoff_hz']
+                             for result in published['measurements'] if result.get('cutoff_hz')), default=0)
+        eligible.append({'path': filename, 'fingerprint': signature, 'priority': priority,
+                         'priority_evidence': explanation, 'priority_coverage': severity, 'priority_bandwidth': bandwidth,
+                         'item': item, 'playlists': sorted(playlists), 'source': audit['audio_source']})
+    return sorted(eligible, key=lambda row: (-row['priority'], -row['priority_coverage'], -row['priority_bandwidth'],
+                                            row['item']['artist'].casefold(), row['item']['title'].casefold(), row['path']))
 
 
 def assess(item, candidate, tolerance):
@@ -137,7 +156,7 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
     original_hash = digest(original_path)
     quality = sync.analyze_audio(incoming, cfg=cfg, policy='soulseek',
                                  expected_bytes=candidate.size, expected_duration=candidate.seconds)
-    if quality['status'] == 'FAIL' or not quality.get('decoded_duration'):
+    if quality['status'] == 'FAIL' or quality.get('upconversion') or not quality.get('decoded_duration'):
         raise ValueError(quality['reason'])
     metadata = {**quality['metadata'], 'duration': quality['decoded_duration']}
     candidate.seconds = metadata['duration']
@@ -161,21 +180,30 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
                            'ORDER BY id DESC LIMIT 1', (str(source.resolve()),)).fetchone()
     if result != 'success' or event is None:
         raise ValueError(event['reason'] if event else 'Audio verification failed')
-    baseline = sync.analyze_audio(original_path, cfg=cfg).get('cutoff_hz')
-    cutoff = event['cutoff_hz']
+    baseline = sync.analyze_audio(original_path, cfg=cfg)
     replacement = sync.analyze_audio(staged, cfg=cfg)
-    safe, alignment_note = alignment(original_path, staged, original,
-                                     {**replacement['metadata'], 'duration': replacement['decoded_duration']}, work)
+    if replacement['status'] == 'FAIL' or not replacement.get('decoded_duration'):
+        raise ValueError(replacement['reason'])
+    original_meta = {**original, 'duration': baseline.get('decoded_duration') or original['duration'],
+                     'cutoff_hz': baseline.get('cutoff_hz')}
+    replacement_meta = {**replacement['metadata'], 'duration': replacement.get('decoded_duration'),
+                        'cutoff_hz': replacement.get('cutoff_hz')}
+    gain = sync.audio_quality.quality_gain(baseline, replacement, cfg.get('quality_preset'))
+    safe, alignment_note = alignment(original_path, staged, original_meta, replacement_meta, work)
+    if not gain:
+        alignment_note = 'Existing audio retained: comparison did not demonstrate a quality gain. ' + alignment_note
+    elif safe:
+        alignment_note = gain + '. ' + alignment_note
     if event['status'] != 'PASS_BASIC_SCREEN':
-        safe = False
-        alignment_note = event['reason'] + '; ' + alignment_note
-    if baseline is None or cutoff is None or cutoff - baseline < 500:
-        safe = False
-        alignment_note = 'Spectral improvement could not be established; ' + alignment_note
+        alignment_note += ' Candidate warnings: ' + event['reason']
+    # Alignment is required even for manual same-path replacement of compared audio.
+    improved = bool(gain and safe)
+    advisory_codes = {'spectrum', 'high_band'}
+    safe = (improved and sync.quality_rank(quality) < 2 and sync.quality_rank(replacement) < 2
+            and (set(quality['codes']) | set(replacement['codes'])) <= advisory_codes)
     check_original(track)
     if digest(original_path) != original_hash:
         raise ValueError('Original changed during verification')
     return {'staged': str(staged), 'original_hash': original_hash, 'staged_hash': digest(staged),
-            'original': {**original, 'cutoff_hz': baseline}, 'candidate': metadata,
-            'replacement': {**replacement['metadata'], 'duration': replacement['decoded_duration'], 'cutoff_hz': cutoff}, 'quality': event['reason'],
-            'safe': safe, 'alignment': alignment_note}
+            'original': original_meta, 'candidate': metadata, 'replacement': replacement_meta,
+            'quality': event['reason'], 'improved': improved, 'safe': safe, 'alignment': alignment_note}
