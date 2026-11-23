@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import soulseek_dj_sync as sync
+from quality_test_support import stub_media
 
 
 REAL_RUN = subprocess.run
@@ -43,9 +44,8 @@ class QualityFallbackTests(unittest.TestCase):
         self.mock("find_sockseek", return_value="offline-sockseek")
         self.mock("pace_search")
         self.probe = self.mock("probe", side_effect=self.metadata)
-        self.hf = self.mock("spectrum_estimate", return_value=-10)
         self.png = self.mock("spectrogram", return_value=str(sync.REPORT_DIR / "fake.png"))
-        self.cutoff = self.mock("estimate_cutoff", return_value=20000)
+        self.cutoff, self.hf = stub_media(self.stack)
         self.stack.enter_context(patch.object(sync.subprocess, "run", side_effect=AssertionError(
             "Real subprocess/network access forbidden in offline test")))
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -98,32 +98,16 @@ class QualityFallbackTests(unittest.TestCase):
         self.assertEqual(list(sync.DATA.glob("playlist-track-*")), [])
         self.assertEqual(list(self.output.glob(".dj-selected-*")), [])
 
-    def test_confirmed_source_cutoff_below_18k_is_deleted(self):
-        for cutoff in (17999, 16000):
-            with self.subTest(cutoff=cutoff):
-                src = self.source()
-                self.cutoff.return_value = cutoff
-                self.assertEqual(sync.handle_audio(src, strict_cutoff=True, allow_opus=True), ("failed", None))
-                self.assertFalse(src.exists())
-                self.assertEqual(list(src.parent.iterdir()), [])
-                self.assertFalse(sync.REVIEW_DIR.exists())
-        with sync.db() as cx:
-            self.assertEqual({r[0] for r in cx.execute("SELECT status FROM events")}, {"SPECTRUM_REJECTED"})
-
-    def test_missing_source_spectrogram_is_strict_failure(self):
-        src = self.source()
-        self.png.return_value = None
-        self.assertEqual(sync.handle_audio(src, strict_cutoff=True, allow_opus=True), ("failed", None))
-        self.assertFalse(src.exists())
-
-    def test_source_pass_encoded_below_18k_deletes_both(self):
+    def test_confirmed_source_cutoff_below_18k_preserves_source(self):
         self.fake_encoding()
-        for cutoff in (17999, 16000):
-            with self.subTest(encoded_cutoff=cutoff):
-                src = self.source()
-                self.cutoff.side_effect = [19000, cutoff]
-                self.assertEqual(sync.handle_audio(src, strict_cutoff=True, allow_opus=True), ("failed", None))
-                self.assertEqual(list(src.parent.iterdir()), [])
+        src = self.source()
+        self.cutoff.return_value = 16000
+        outcome, output = sync.handle_audio(src, strict_cutoff=True, allow_opus=True)
+        self.assertEqual(outcome, 'success')
+        self.assertTrue(output.is_file())
+        self.assertTrue(src.is_file())
+        with sync.db() as cx:
+            self.assertEqual({r[0] for r in cx.execute("SELECT status FROM events")}, {"REVIEW_SPECTRUM"})
 
     def test_inconclusive_encoded_spectrum_keeps_mp3_for_review(self):
         self.fake_encoding()
@@ -132,7 +116,7 @@ class QualityFallbackTests(unittest.TestCase):
         status, output = sync.handle_audio(src, strict_cutoff=True, allow_opus=True)
         self.assertEqual(status, 'success')
         self.assertTrue(output.is_file())
-        self.assertFalse(src.exists())
+        self.assertTrue(src.exists())
         with sync.db() as cx:
             row = cx.execute('SELECT status FROM events WHERE output_file=?', (str(output),)).fetchone()
         self.assertEqual(row['status'], 'REVIEW_SPECTRUM')
@@ -151,24 +135,6 @@ class QualityFallbackTests(unittest.TestCase):
         cmd = encoder.call_args.args[0]
         self.assertEqual(cmd[cmd.index("-c:a") + 1], "libmp3lame")
         self.assertEqual(cmd[cmd.index("-b:a") + 1], "320k")
-
-    def test_encoded_spectrogram_failure_does_not_publish(self):
-        src = self.source()
-        self.fake_encoding()
-        self.png.side_effect = ["source.png", None]
-        self.assertEqual(sync.handle_audio(src, strict_cutoff=True, allow_opus=True), ("failed", None))
-        self.assertEqual(list(src.parent.iterdir()), [])
-
-    def test_failed_youtube_below_18k_leaves_nothing_published(self):
-        self.cutoff.return_value = 17900
-        destination = self.output / "selected.mp3"
-        with self.assertRaises(RuntimeError):
-            sync.download_playlist_track(self.playlist, self.item, self.item["uri"], destination,
-                                         provider="youtube", extended_candidate=False,
-                                         runner=self.transfer_runner(".opus"))
-        self.assertFalse(destination.exists())
-        self.assertEqual(list(self.output.iterdir()), [])
-        self.assert_no_staging()
 
     def test_youtube_selector_is_opus_only_and_final_published_mp3_is_checked(self):
         commands = []
@@ -194,27 +160,25 @@ class QualityFallbackTests(unittest.TestCase):
         self.assertEqual(self.cutoff.call_count, 2)
         self.assert_no_staging()
 
-    def test_regular_normal_route_rejects_instead_of_old_review(self):
+    def test_normal_route_holds_low_cutoff_for_review(self):
         self.cutoff.return_value = 17900
-        self.hf.return_value = -60
-        destination = self.output / "selected.mp3"
-        with self.assertRaises(RuntimeError):
-            sync.download_playlist_track(self.playlist, self.item, "slsk://peer/Music/Song.mp3",
-                                         destination, candidate=self.candidate(), extended_candidate=False,
-                                         runner=self.transfer_runner())
+        destination = self.output / 'selected.mp3'
+        with self.assertRaises(sync.QualityReviewPending):
+            sync.download_playlist_track(self.playlist, self.item, 'slsk://peer/Music/Song.mp3',
+                destination, candidate=self.candidate(), extended_candidate=False, runner=self.transfer_runner())
         self.assertFalse(destination.exists())
-        with sync.db() as cx:
-            statuses = {r[0] for r in cx.execute("SELECT status FROM events")}
-        self.assertIn("SPECTRUM_REJECTED", statuses)
-        self.assertNotIn("REVIEW_SPECTRUM", statuses)
+        entry, = sync.quality_reviews()
+        self.assertTrue(Path(entry['path']).is_file())
+        self.assertIn('cutoff', entry['reason'])
         self.assert_no_staging()
 
-    def test_high_cutoff_normal_pass_is_not_blocked_by_legacy_hf_review(self):
+    def test_high_cutoff_with_weak_high_band_is_held_for_review(self):
         self.hf.return_value = -60
-        result = sync.download_playlist_track(self.playlist, self.item, "slsk://peer/song.mp3",
-                                             self.output / "selected.mp3", candidate=self.candidate(),
-                                             extended_candidate=False, runner=self.transfer_runner())
-        self.assertEqual(result[1], "PASS_BASIC_SCREEN")
+        destination = self.output / 'selected.mp3'
+        with self.assertRaisesRegex(sync.QualityReviewPending, 'Weak high band'):
+            sync.download_playlist_track(self.playlist, self.item, 'slsk://peer/song.mp3',
+                destination, candidate=self.candidate(), extended_candidate=False, runner=self.transfer_runner())
+        self.assertFalse(destination.exists())
 
     def test_three_different_normal_shares_then_youtube_and_no_fourth_share(self):
         candidates = [self.candidate(i) for i in range(7)]
@@ -303,7 +267,7 @@ class QualityFallbackTests(unittest.TestCase):
         backup = sync.HOME / "Music" / "DJ Sync Backups" / "Extended Mixes" / "prior.mp3"
         backup.parent.mkdir(parents=True)
         backup.write_bytes(b"prior backup")
-        self.cutoff.return_value = 16000
+        self.mock("probe", side_effect=ValueError("Undecodable transfer"))
         self.mock("search_normal_candidates", return_value=[self.candidate(i) for i in range(3)])
         self.mock("youtube_source_for", return_value=self.item)
         real_download = sync.download_playlist_track
@@ -385,49 +349,20 @@ class QualityFallbackTests(unittest.TestCase):
             sync.menu()
         single.assert_called_once_with(source)
 
-    def test_low_cutoff_cached_selection_forces_replacement_preserving_until_pass(self):
-        destination = self.output / "existing.mp3"
-        destination.write_bytes(b"old low cutoff")
-        sync.record(source_ref=self.item["uri"], output_file=str(destination),
-                    status="PASS_BASIC_SCREEN", cutoff_hz=16000)
-        sync.remember_selection(self.playlist, self.item, destination, "normal", True)
+    def test_low_cutoff_cached_selection_stays_in_library_with_review(self):
+        destination = self.output / 'existing.mp3'
+        destination.write_bytes(b'old low cutoff')
+        self.cutoff.return_value = 16000
+        sync.remember_selection(self.playlist, self.item, destination, 'normal', True)
         existing = sync.existing_playlist_track(self.playlist, self.item)
-        self.assertTrue(existing["needs_replacement"])
-        self.assertEqual(existing["checked_at"], "")
-        self.assertEqual(destination.read_bytes(), b"old low cutoff")
-        search = self.mock("search_extended_candidates", side_effect=AssertionError("Single route must not discover extended"))
-
-        def replace(playlist, item, target, **kwargs):
-            self.assertEqual(target, destination)
-            self.assertTrue(kwargs["existing"]["needs_replacement"])
-            self.assertEqual(target.read_bytes(), b"old low cutoff")
-            return (*sync.download_playlist_track(playlist, item, item["uri"], target,
-                    provider="youtube", existing=kwargs["existing"], runner=self.transfer_runner(".opus")), "new pass")
-
-        fallback = self.mock("download_with_fallback", side_effect=replace)
-        self.fake_encoding()
+        self.assertEqual(existing['quality'], 'REVIEW_SPECTRUM')
+        self.assertTrue(existing['checked_at'])
+        fallback = self.mock('download_with_fallback', side_effect=AssertionError('Unexpected replacement'))
         code, rows = sync.extended_first_playlist(self.playlist, tracks=[self.item], discover_extended=False)
         self.assertEqual(code, 0)
         self.assertEqual(len(rows), 1)
-        fallback.assert_called_once()
-        search.assert_not_called()
-        self.assertEqual(destination.read_bytes(), b"encoded MP3")
-        backups = list((sync.HOME / "Music" / "DJ Sync Backups" / "Extended Mixes").glob("*.mp3"))
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_bytes(), b"old low cutoff")
-
-    def test_low_cutoff_cached_selection_failure_keeps_existing(self):
-        destination = self.output / "existing.mp3"
-        destination.write_bytes(b"old low cutoff")
-        sync.record(source_ref=self.item["uri"], output_file=str(destination),
-                    status="PASS_BASIC_SCREEN", cutoff_hz=16000)
-        sync.remember_selection(self.playlist, self.item, destination, "extended", True)
-        fallback = self.mock("download_with_fallback", side_effect=RuntimeError("all sources rejected"))
-        code, rows = sync.extended_first_playlist(self.playlist, tracks=[self.item], discover_extended=False)
-        self.assertEqual((code, rows), (1, []))
-        fallback.assert_called_once()
-        self.assertEqual(destination.read_bytes(), b"old low cutoff")
-        self.assertFalse((sync.HOME / "Music" / "DJ Sync Backups").exists())
+        fallback.assert_not_called()
+        self.assertEqual(destination.read_bytes(), b'old low cutoff')
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/FFprobe not installed")
     def test_real_ffmpeg_fullband_noise_opus_to_mp3_checks_both_cutoffs(self):
@@ -500,7 +435,7 @@ class RealCutoffIntegrationTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     status, output = sync.handle_audio(source, cfg={'output_dir': str(root),
                         'keep_lossless_sources': False}, strict_cutoff=True, allow_opus=True)
-                    self.assertFalse(source.exists())
+                    self.assertEqual(source.exists(), cutoff < sync.MIN_CUTOFF_HZ)
                     with sync.db() as db:
                         audit = db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 1').fetchone()
                     self.assertIsNone(audit['spectrum_png'])
@@ -508,14 +443,9 @@ class RealCutoffIntegrationTests(unittest.TestCase):
                     if cutoff < sync.MIN_CUTOFF_HZ:
                         # Opus can smear a sharp edge enough to make it uncertain.
                         # Such audio must be review-only, never falsely certified.
-                        if audit['status'] == 'SPECTRUM_REJECTED':
-                            self.assertEqual((status, output), ('failed', None))
-                            self.assertLess(audit['cutoff_hz'], sync.MIN_CUTOFF_HZ)
-                            self.assertFalse(source.with_suffix('.mp3').exists())
-                        else:
-                            self.assertEqual(status, 'success')
-                            self.assertEqual(audit['status'], 'REVIEW_SPECTRUM')
-                            self.assertTrue(output.is_file())
+                        self.assertEqual(status, 'success')
+                        self.assertEqual(audit['status'], 'REVIEW_SPECTRUM')
+                        self.assertTrue(output.is_file())
                     else:
                         self.assertEqual(status, 'success')
                         self.assertGreaterEqual(audit['cutoff_hz'], sync.MIN_CUTOFF_HZ)

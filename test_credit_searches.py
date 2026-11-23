@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import soulseek_dj_sync as sync
+from quality_test_support import stub_media
 
 
 class CreditSearchTests(unittest.TestCase):
@@ -46,7 +47,6 @@ class CreditSearchTests(unittest.TestCase):
         for name, kwargs in {"config_load": {"return_value": self.cfg},
                              "need_tools": {}, "find_sockseek": {"return_value": "offline-sockseek"},
                              "pace_search": {}, "probe": {"return_value": self.metadata},
-                             "estimate_cutoff": {"return_value": 20000},
                              "tags": {"return_value": {}}}.items():
             self.stack.enter_context(patch.object(sync, name, **kwargs))
         self.stack.enter_context(patch.object(sync, "UNRESPONSIVE_USERS", set()))
@@ -58,6 +58,7 @@ class CreditSearchTests(unittest.TestCase):
         for name in ("connect", "connect_ex"):
             self.stack.enter_context(patch.object(socket.socket, name,
                 side_effect=AssertionError("Network forbidden")))
+        stub_media(self.stack)
         sync.ensure_tables()
 
     def candidate(self, name, *, folder="Music", username="Peer", seconds=200, structured=True):
@@ -328,9 +329,7 @@ class CreditSearchTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         destination = self.output / "published.mp3"
-        with patch.object(sync, "check_spectrogram", return_value=True), \
-                patch.object(sync, "spectrum_estimate", return_value=-10), \
-                patch.object(sync, "handle_audio", wraps=sync.handle_audio) as handle:
+        with patch.object(sync, "handle_audio", wraps=sync.handle_audio) as handle:
             sync.download_playlist_track(self.playlist, self.item, "slsk://Peer/Music/song.mp3",
                 destination, runner=runner, extended_candidate=False)
         self.assertEqual(json.loads(handle.call_args.kwargs["credits_json"]), decoded)

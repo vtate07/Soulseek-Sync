@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 
 import overnight_audio
 import soulseek_dj_sync as sync
+from quality_test_support import stub_media
 
 
 class CleanupDestinationTests(unittest.TestCase):
@@ -52,8 +53,7 @@ class CleanupDestinationTests(unittest.TestCase):
         self.mock("need_tools")
         self.mock("find_sockseek", return_value="offline-sockseek")
         self.probe = self.mock("probe", side_effect=self.metadata)
-        self.mock("estimate_cutoff", return_value=20000)
-        self.mock("spectrum_estimate", return_value=-10)
+        stub_media(self.stack)
         self.external = self.stack.enter_context(patch.object(subprocess, "run",
             side_effect=AssertionError("Unexpected real subprocess or picker")))
         for name in ("create_connection", "getaddrinfo"):
@@ -86,7 +86,7 @@ class CleanupDestinationTests(unittest.TestCase):
         return str(image)
 
     def assert_images_clean(self):
-        self.assertTrue(self.images, "Spectrum rendering was never exercised")
+        self.assertFalse(self.images, "Automatic verification should not render images")
         for _, image in self.images:
             self.assertFalse(image.exists(), str(image))
             self.assertFalse(image.parent.exists(), str(image.parent))
@@ -102,22 +102,6 @@ class CleanupDestinationTests(unittest.TestCase):
             rows = list(csv.DictReader(stream))
         self.assertTrue(rows)
         self.assertTrue(all(not row["spectrum_png"] for row in rows))
-
-    def test_check_spectrogram_cleans_success_failure_and_exception_partials(self):
-        source = self.root / "source.mp3"
-        source.write_bytes(b"audio")
-        for outcome in ("success", "failure", "exception"):
-            with self.subTest(outcome=outcome):
-                def render(path, label, *, output_dir=None):
-                    image = self.image_writer(path, label, output_dir=output_dir)
-                    if outcome == "exception":
-                        raise RuntimeError("renderer exploded after writing")
-                    return image if outcome == "success" else None
-                try:
-                    with patch.object(sync, "spectrogram", side_effect=render):
-                        self.assertIs(sync.check_spectrogram(source, "Label"), outcome == "success")
-                finally:
-                    self.assert_images_clean()
 
     def test_low_level_spectrogram_keeps_explicit_output_path_for_direct_callers(self):
         folder = self.root / "direct images"
@@ -135,7 +119,7 @@ class CleanupDestinationTests(unittest.TestCase):
         self.assertTrue(Path(png).resolve().is_relative_to(folder.resolve()))
         self.assertFalse(sync.REPORT_DIR.exists())
 
-    def test_runtime_input_and_post_conversion_images_are_removed_and_not_reported(self):
+    def test_verification_does_not_render_spectrograms(self):
         sync.ensure_tables()
         self.mock("spectrogram", side_effect=self.image_writer)
 
@@ -155,7 +139,7 @@ class CleanupDestinationTests(unittest.TestCase):
                 self.assertTrue(output.is_file())
                 self.assert_images_clean()
                 output.unlink()
-        self.assertEqual(len(self.images), 3)
+        self.assertEqual(len(self.images), 0)
         self.assert_no_image_references()
 
     def run_playlist(self, url, folder=None):
@@ -171,7 +155,6 @@ class CleanupDestinationTests(unittest.TestCase):
         custom.mkdir()
         collision = custom / 'Artist - Song.mp3'
         collision.write_bytes(b'existing file')
-        self.mock('check_spectrogram', return_value=True)
         self.mock('search_extended_candidates', return_value=([], 'No safe extended match'))
         youtube = 'https://www.youtube.com/playlist?list=PLabcdefghijk'
         soundcloud = 'https://soundcloud.com/artist/sets/set'
@@ -256,7 +239,6 @@ class CleanupDestinationTests(unittest.TestCase):
 
     def test_custom_folder_removed_during_transfer_is_not_recreated(self):
         sync.ensure_tables()
-        self.mock('check_spectrogram', return_value=True)
         playlist = sync.destination_playlist({'name': 'Set', 'url': 'test', '_custom_destination': True}, self.custom)
         destination = self.custom / 'Song.mp3'
 
@@ -291,72 +273,33 @@ class CleanupDestinationTests(unittest.TestCase):
             sync.publish_new_download(windows_pending, destination)
         windows_pending.rename.assert_called_once_with(destination)
 
-    def test_rejected_input_still_cleans_its_image(self):
+    def test_rejected_input_stays_intact_without_rendering(self):
         sync.ensure_tables()
         self.mock("spectrogram", side_effect=self.image_writer)
         self.probe.side_effect = lambda path: {**self.metadata(path), "kbps": 128}
         source = self.root / "bad.mp3"
         source.write_bytes(b"bad quality audio")
         self.assertEqual(sync.handle_audio(source)[0], "failed")
+        self.assertEqual(source.read_bytes(), b"bad quality audio")
         self.assert_images_clean()
         self.assert_no_image_references()
 
-    def test_failed_post_conversion_image_is_cleaned_and_never_published(self):
+    def test_youtube_verification_does_not_render_images(self):
         sync.ensure_tables()
+        def transfer(cmd, **kwargs):
+            stage = Path(cmd[cmd.index('-o') + 1]).parent
+            (stage / 'audio.opus').write_bytes(b'retained opus')
+            (stage / 'audio.mp3').write_bytes(b'q0 mp3')
+            return subprocess.CompletedProcess(cmd, 0, '', '')
 
-        def render(path, label, *, output_dir=None):
-            image = self.image_writer(path, label, output_dir=output_dir)
-            return None if Path(path).suffix == ".mp3" else image
-
-        self.mock("spectrogram", side_effect=render)
-
-        def encode(cmd, **kwargs):
-            Path(cmd[-1]).write_bytes(b"encoded audio")
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-
-        self.external.side_effect = encode
-        source = self.root / "source.flac"
-        source.write_bytes(b"audio")
-        self.assertEqual(sync.handle_audio(source, strict_cutoff=True), ("failed", None))
-        self.assertFalse(source.with_suffix(".mp3").exists())
-        self.assertEqual(list(self.root.glob(".dj-temp-*")), [])
-        self.assert_images_clean()
-        self.assert_no_image_references()
-
-    def test_youtube_opus_and_mp3_images_clean_on_success_and_failure(self):
-        sync.ensure_tables()
-        for failed_suffix in (None, ".opus", ".mp3"):
-            with self.subTest(failed_suffix=failed_suffix):
-                self.images.clear()
-
-                def render(path, label, *, output_dir=None):
-                    image = self.image_writer(path, label, output_dir=output_dir)
-                    return None if Path(path).suffix == failed_suffix else image
-
-                def transfer(cmd, **kwargs):
-                    stage = Path(cmd[cmd.index("-o") + 1]).parent
-                    (stage / "audio.opus").write_bytes(b"retained opus")
-                    (stage / "audio.mp3").write_bytes(b"q0 mp3")
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
-
-                destination = self.custom / "selected.mp3"
-                with patch.object(sync, "spectrogram", side_effect=render):
-                    args = ({"name": "Single", "url": "single:test", "output_dir": str(self.custom)},
-                            self.item, self.item["uri"], destination)
-                    if failed_suffix:
-                        with self.assertRaises(RuntimeError):
-                            sync.download_playlist_track(*args, provider="youtube", runner=transfer,
-                                                         extended_candidate=False)
-                        self.assertFalse(destination.exists())
-                    else:
-                        result = sync.download_playlist_track(*args, provider="youtube", runner=transfer,
-                                                              extended_candidate=False)
-                        self.assertEqual(result[:2], (destination, "PASS_BASIC_SCREEN"))
-                        self.assertIn(result[2], (None, ""))
-                        self.assertEqual([path.suffix for path, _ in self.images], [".opus", ".mp3"])
-                        destination.unlink()
-                self.assert_images_clean()
-                self.assertEqual(list(sync.DATA.glob("playlist-track-*")), [])
+        destination = self.custom / 'selected.mp3'
+        with patch.object(sync, 'spectrogram') as renderer:
+            result = sync.download_playlist_track(
+                {'name': 'Single', 'url': 'single:test'}, self.item, self.item['uri'], destination,
+                provider='youtube', runner=transfer, extended_candidate=False)
+            self.assertEqual(result[:2], (destination, 'PASS_BASIC_SCREEN'))
+            renderer.assert_not_called()
+        self.assertEqual(list(sync.DATA.glob('playlist-track-*')), [])
         self.assert_no_image_references()
 
     def setup_single(self):

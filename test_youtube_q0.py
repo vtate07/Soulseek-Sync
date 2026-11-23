@@ -19,14 +19,14 @@ import unittest
 from unittest.mock import patch
 
 import soulseek_dj_sync as sync
+from quality_test_support import stub_media
 from soulseek_dj_gui import JobModel
 
 
 REAL_RUN = subprocess.run
 REAL_PROBE = sync.probe
-REAL_CUTOFF = sync.estimate_cutoff
+from spectrum_cutoff import measure_spectrum as REAL_SPECTRUM
 REAL_SPECTROGRAM = sync.spectrogram
-REAL_SPECTRUM = sync.spectrum_estimate
 
 
 class YouTubeQ0Tests(unittest.TestCase):
@@ -58,9 +58,8 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.mock("need_tools")
         self.mock("find_sockseek", return_value="offline-sockseek")
         self.probe = self.mock("probe", side_effect=self.metadata)
-        self.cutoff = self.mock("estimate_cutoff", return_value=20000)
+        self.cutoff, self.hf = stub_media(self.stack)
         self.png = self.mock("spectrogram", return_value=str(sync.REPORT_DIR / "offline.png"))
-        self.spectrum = self.mock("spectrum_estimate", return_value=-10)
         self.external = self.stack.enter_context(patch.object(subprocess, "run",
             side_effect=AssertionError("Unexpected subprocess/second encoding")))
         for name in ("create_connection", "getaddrinfo"):
@@ -193,9 +192,12 @@ class YouTubeQ0Tests(unittest.TestCase):
                         destination.write_bytes(b'externally edited audio')
                     return self.runner(cmd, **kwargs)
 
-                self.cutoff.return_value = 20000 if change_destination else 16000
+                if not change_destination:
+                    self.probe.side_effect = ValueError('Undecodable fallback')
+                else:
+                    self.probe.side_effect = self.metadata
                 with patch.object(sync, 'run_command', side_effect=runner):
-                    with self.assertRaisesRegex(RuntimeError, 'changed or moved' if change_destination else 'cutoff'):
+                    with self.assertRaisesRegex(RuntimeError, 'changed or moved' if change_destination else 'Undecodable'):
                         sync.replace_review_with_youtube(replacement)
                 self.assertEqual(destination.read_bytes(), b'externally edited audio' if change_destination
                                  else b'original review audio')
@@ -237,7 +239,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         sync.remember_selection(self.playlist, self.item, destination, "normal", True)
         found = sync.existing_playlist_track(self.playlist, self.item)
         self.assertIsNotNone(found)
-        self.assertFalse(found["needs_replacement"])
+        self.assertEqual(found["quality"], "PASS_BASIC_SCREEN")
         self.assertEqual(found["path"], destination)
         with sync.db() as cx:
             cx.execute("UPDATE events SET audio_source=NULL")
@@ -249,33 +251,21 @@ class YouTubeQ0Tests(unittest.TestCase):
         found = sync.existing_playlist_track(self.playlist, self.item)
         self.assertIsNotNone(found)
         self.assertEqual(found["path"], destination)
-        self.assertFalse(found["needs_replacement"])
+        self.assertEqual(found["quality"], "PASS_BASIC_SCREEN")
 
-    def test_opus_and_mp3_reject_clear_18k_cutoff_but_keep_unknown_for_review(self):
-        for suffix in (".opus", ".mp3"):
-            for cutoff in (17999, None, float("nan"), float("inf")):
+    def test_opus_and_mp3_publish_with_review_for_low_or_unknown_spectra(self):
+        for suffix in ('.opus', '.mp3'):
+            for cutoff in (17999, None, float('nan'), float('inf')):
                 with self.subTest(suffix=suffix, cutoff=cutoff):
                     self.cutoff.side_effect = lambda p, d: cutoff if Path(p).suffix == suffix else 20000
-                    if cutoff == 17999:
-                        with self.assertRaises(RuntimeError):
-                            self.download()
-                    else:
-                        destination, status, _ = self.download()
-                        self.assertEqual(status, 'REVIEW_SPECTRUM')
-                        self.assertEqual(destination.read_bytes(), self.staged_bytes)
-                        destination.unlink()
-                    self.assertEqual(list(self.output.iterdir()), [])
+                    destination, status, _ = self.download()
+                    self.assertEqual(status, 'REVIEW_SPECTRUM')
+                    self.assertEqual(destination.read_bytes(), self.staged_bytes)
+                    destination.unlink()
                     self.assert_clean()
-            self.cutoff.side_effect = None
-            with self.subTest(suffix=suffix, missing_spectrogram=True):
-                self.png.side_effect = lambda p, *a, **k: None if Path(p).suffix == suffix else "offline.png"
-                with self.assertRaises(RuntimeError):
-                    self.download()
-                self.assertEqual(list(self.output.iterdir()), [])
-                self.assert_clean()
-            self.png.side_effect = None
+        self.cutoff.side_effect = None
         self.cutoff.return_value = 18000
-        self.assertEqual(self.download()[1], "PASS_BASIC_SCREEN")
+        self.assertEqual(self.download()[1], 'PASS_BASIC_SCREEN')
 
     def test_missing_retained_opus_or_ambiguous_mp3_cannot_publish(self):
         for bad in ("missing_opus", "extra_opus", "missing_mp3", "extra_mp3"):
@@ -363,9 +353,9 @@ class YouTubeQ0Tests(unittest.TestCase):
 
         self.external.side_effect = local_tool
         self.probe.side_effect = REAL_PROBE
-        self.cutoff.side_effect = REAL_CUTOFF
+        self.cutoff.side_effect = lambda *args: REAL_SPECTRUM(*args)[0]
         self.png.side_effect = REAL_SPECTROGRAM
-        self.spectrum.side_effect = REAL_SPECTRUM
+        self.hf.side_effect = lambda *args: REAL_SPECTRUM(*args)[1]
         destination, status, png = self.download(runner=runner)
         self.assertEqual(status, "PASS_BASIC_SCREEN")
         self.assertEqual(destination.read_bytes(), encoded_bytes[0])
@@ -381,7 +371,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.assertGreaterEqual(event["cutoff_hz"], 19000)
         self.assertEqual(event["audio_source"], "youtube_opus_q0")
         sync.remember_selection(self.playlist, self.item, destination, "normal", True)
-        self.assertFalse(sync.existing_playlist_track(self.playlist, self.item)["needs_replacement"])
+        self.assertIsNotNone(sync.existing_playlist_track(self.playlist, self.item))
         self.assert_clean()
 
 

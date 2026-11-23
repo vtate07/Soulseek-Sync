@@ -95,6 +95,7 @@ class MemorySafetyTests(unittest.TestCase):
         args = SimpleNamespace(action="success", path="source.flac", item="item", artist="artist",
                                title="title", uri="uri")
         with patch.object(sync, "handle_audio", return_value=("success", self.root / "track.mp3")), \
+                patch.object(sync, "analyze_audio", return_value={"status": "PASS"}), \
                 contextlib.redirect_stdout(output):
             sync.hook(args)
         self.assertEqual(output.getvalue(), f"success;{self.root / 'track.mp3'}\n")
@@ -114,7 +115,7 @@ class MemorySafetyTests(unittest.TestCase):
             self.assertIsNone(sync.validate_input(output, sync.probe(output)))
             with sync.db() as cx:
                 self.assertEqual(cx.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
-        self.assertFalse(source.exists())
+        self.assertTrue(source.exists())  # Inconclusive tone keeps the original for review.
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools unavailable")
     def test_real_ffmpeg_creates_short_and_multi_panel_pngs(self):
@@ -327,7 +328,8 @@ class PlaylistWorkflowTests(unittest.TestCase):
                 patch.object(sync, "get_direct_link", return_value="slsk://user/Artist - Song (Extended Mix).mp3"), \
                 patch.object(sync, "find_sockseek", return_value="sockseek"), \
                 patch.object(sync, "probe", return_value=metadata), \
-                patch.object(sync, "handle_audio", side_effect=handle):
+                patch.object(sync, "handle_audio", side_effect=handle), \
+                patch.object(sync.audio_quality, "measure", return_value={"decoded_duration": 300, "cutoff_hz": 20000}):
             status, notes, backup = sync.auto_upgrade(item, candidate, runner=runner)
         self.assertEqual(status, "UPGRADED", notes)
         self.assertEqual(original.read_bytes(), b"extended audio")
@@ -354,7 +356,6 @@ class PlaylistWorkflowTests(unittest.TestCase):
         before = source.read_bytes()
         with patch.object(sync, "DATA", self.root / "data"), \
                 patch.object(sync, "DATABASE", self.root / "data" / "quality.sqlite3"), \
-                patch.object(sync, "spectrum_estimate", return_value=-10), \
                 patch.object(sync, "spectrogram", return_value="spectrum.png"), \
                 contextlib.redirect_stderr(io.StringIO()):
             result, output = sync.handle_audio(source, cfg={"output_dir": str(self.root)})

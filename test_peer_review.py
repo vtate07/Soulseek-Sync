@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import soulseek_dj_sync as sync
+from quality_test_support import stub_media
 
 
 class PeerReviewTests(unittest.TestCase):
@@ -44,9 +45,7 @@ class PeerReviewTests(unittest.TestCase):
         self.mock("need_tools")
         self.mock("pace_search")
         self.probe = self.mock("probe", side_effect=self.metadata)
-        self.cutoff = self.mock("estimate_cutoff", return_value=18000)
-        self.mock("spectrum_estimate", return_value=-10)
-        self.picture = self.mock("check_spectrogram", return_value=True)
+        self.cutoff, self.hf = stub_media(self.stack, cutoff=18000)
         self.external = self.stack.enter_context(patch.object(subprocess, "run",
             side_effect=AssertionError("Real subprocess forbidden")))
         self.stack.enter_context(patch.object(socket.socket, "connect",
@@ -276,18 +275,6 @@ class PeerReviewTests(unittest.TestCase):
         self.assertEqual(transfer.call_count, 3)
         fallback.assert_called_once()
 
-    def test_cutoff_decision_boundaries_and_unknown_review(self):
-        self.assertEqual(sync.MIN_CUTOFF_HZ, 18000)
-        for cutoff, status in ((17900, "SPECTRUM_REJECTED"), (18000, "PASS_BASIC_SCREEN"),
-                               (18500, "PASS_BASIC_SCREEN"), (None, "REVIEW_SPECTRUM"),
-                               (float("nan"), "REVIEW_SPECTRUM"),
-                               (float("inf"), "REVIEW_SPECTRUM"),
-                               (-float("inf"), "REVIEW_SPECTRUM")):
-            with self.subTest(cutoff=cutoff):
-                decision, reason = sync.cutoff_decision(cutoff)
-                self.assertEqual(decision, status)
-                self.assertTrue(reason)
-
     def test_strict_unknown_audio_is_kept_with_review_flag(self):
         for index, cutoff in enumerate((None, float("nan"), float("inf"))):
             with self.subTest(cutoff=cutoff):
@@ -298,24 +285,17 @@ class PeerReviewTests(unittest.TestCase):
                 self.assertTrue(source.exists())
                 self.assertEqual(self.latest(source)["status"], "REVIEW_SPECTRUM")
 
-    def test_strict_17900_rejects_but_18000_and_above_pass(self):
+    def test_low_edge_keeps_source_and_records_review(self):
         for cutoff in (17900, 18000, 18500):
             with self.subTest(cutoff=cutoff):
                 source = self.root / f"boundary-{cutoff}.mp3"
                 source.write_bytes(b"valid codec")
                 self.cutoff.return_value = cutoff
                 status, out = sync.handle_audio(source, strict_cutoff=True)
-                self.assertEqual(status, "failed" if cutoff < 18000 else "success")
-                self.assertEqual(source.exists(), cutoff >= 18000)
-                self.assertEqual(out, source if cutoff >= 18000 else None)
-
-    def test_unknown_cutoff_does_not_excuse_operational_render_failure(self):
-        self.cutoff.return_value = None
-        self.picture.return_value = False
-        source = self.root / "render-failed.mp3"
-        source.write_bytes(b"audio")
-        self.assertEqual(sync.handle_audio(source, strict_cutoff=True), ("failed", None))
-        self.assertFalse(source.exists())
+                self.assertEqual((status, out), ("success", source))
+                self.assertTrue(source.exists())
+                self.assertEqual(self.latest(source)['status'],
+                                 'REVIEW_SPECTRUM' if cutoff < 18000 else 'PASS_BASIC_SCREEN')
 
     def test_helper_publishes_review_flag_for_normal_and_youtube(self):
         cases = (("soulseek", False, [None]), ("soulseek", True, [None]),
@@ -336,6 +316,14 @@ class PeerReviewTests(unittest.TestCase):
                         (stage / self.candidate().filename).rename(stage / self.candidate(extended=True).filename)
                     return result
 
+                if provider == 'soulseek':
+                    with self.assertRaises(sync.QualityReviewPending):
+                        sync.download_playlist_track(self.playlist, self.item, 'slsk://Peer/song.mp3',
+                            destination, candidate=self.candidate(extended=extended),
+                            extended_candidate=extended, runner=runner)
+                    self.assertFalse(destination.exists())
+                    self.assertTrue(any(row['destination'] == str(destination) for row in sync.quality_reviews()))
+                    continue
                 result = sync.download_playlist_track(self.playlist, self.item,
                     self.item["uri"] if provider == "youtube" else "slsk://Peer/song.mp3",
                     destination, candidate=None if provider == "youtube" else self.candidate(extended=extended),
@@ -363,7 +351,7 @@ class PeerReviewTests(unittest.TestCase):
         sync.remember_selection(self.playlist, self.item, destination, "normal", True)
         self.cutoff.return_value = None
         existing = sync.existing_playlist_track(self.playlist, self.item)
-        self.assertFalse(existing["needs_replacement"])
+        self.assertEqual(existing["path"], destination)
         self.assertEqual(existing["quality"], "REVIEW_SPECTRUM")
         self.assertEqual(destination.read_bytes(), b"existing quality audio")
 

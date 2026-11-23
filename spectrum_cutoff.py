@@ -96,8 +96,8 @@ def _edge(bands):
     return None
 
 
-def estimate_cutoff(path, duration):
-    """Return measured spectral extent in Hz, or None when inconclusive.
+def measure_spectrum(path, duration):
+    """Return (spectral extent in Hz, high-to-mid band ratio in dB).
 
     Below 18 kHz this is an apparent sharp low-pass edge. At/above 18 kHz it
     is the upper edge of contiguous occupied bands (at least 1125 Hz wide,
@@ -126,12 +126,12 @@ def estimate_cutoff(path, duration):
     try:
         duration = float(duration)
     except (TypeError, ValueError, OverflowError):
-        return None
+        return None, None
     if not math.isfinite(duration) or duration < FFT_SIZE / SAMPLE_RATE:
-        return None
+        return None, None
     positions = sorted({max(0.0, min(duration - SEGMENT_SECONDS, duration * f))
                         for f in (0.12, 0.48, 0.80)})
-    edges = []
+    edges, energy = [], []
     for position in positions:
         command = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
                    "-threads", "1", "-filter_threads", "1",
@@ -145,16 +145,16 @@ def estimate_cutoff(path, duration):
                                     stderr=subprocess.DEVNULL, timeout=20,
                                     check=False)
         except (OSError, ValueError, subprocess.SubprocessError):
-            return None
+            return None, None
         if result.returncode or len(result.stdout) % 8:
-            return None
+            return None, None
         pcm = array.array("f")
         pcm.frombytes(result.stdout)
         if sys.byteorder != "little":
             pcm.byteswap()
         frames = len(pcm) // 2
         if frames < FFT_SIZE or any(not math.isfinite(v) for v in pcm):
-            return None
+            return None, None
         count = min(FRAMES_PER_CHANNEL, frames // FFT_SIZE)
         offsets = [round(i * (frames - FFT_SIZE) / max(1, count - 1))
                    for i in range(count)]
@@ -166,18 +166,30 @@ def estimate_cutoff(path, duration):
                 power = _power_bands(samples)
                 for i, value in enumerate(power):
                     bands[i] += value / count
+            # Ignore quiet windows, and keep energy independent of edge detection.
+            mid = sum(bands[59:83])
+            high = sum(bands[92:107])
+            if mid > 1e-3:
+                energy.append((mid, high))
             edge = _edge(bands)
             if edge is not None:
                 position_edges.append(edge)
         if position_edges:
             edges.append(max(position_edges))
+    strongest = sorted(energy, reverse=True)[:6]
+    ratio = (round(10 * math.log10(max(sum(high for _, high in strongest), 1e-18)
+                                  / sum(mid for mid, _ in strongest)), 1) if strongest else None)
     # Require agreement across positions, not merely the two stereo channels.
     if len(edges) != len(positions):
-        return None
+        return None, ratio
     if min(edges) >= DEFAULT_CUTOFF_HZ:
-        return float(min(edges))
+        return float(min(edges)), ratio
     if max(edges) >= DEFAULT_CUTOFF_HZ:
-        return None
+        return None, ratio
     if max(edges) - min(edges) > 2 * BAND_HZ:
-        return None
-    return float(statistics.median(edges))
+        return None, ratio
+    return float(statistics.median(edges)), ratio
+
+
+def estimate_cutoff(path, duration):
+    return measure_spectrum(path, duration)[0]

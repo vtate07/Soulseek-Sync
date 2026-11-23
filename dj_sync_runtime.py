@@ -20,6 +20,7 @@ import time
 _cancel_file = None
 _tools = {}
 _scoped_tools = ContextVar("dj_sync_tools", default={})
+_scoped_cancel = ContextVar("dj_sync_cancel", default=None)
 _POLL_SECONDS = 0.1
 _SUPPORTED_TOOLS = {"ffmpeg", "ffprobe", "yt-dlp", "sockseek"}
 
@@ -111,9 +112,19 @@ def use_tools(tools):
         _scoped_tools.reset(token)
 
 
+@contextmanager
+def use_cancellation(check):
+    token = _scoped_cancel.set(check)
+    try:
+        yield
+    finally:
+        _scoped_cancel.reset(token)
+
+
 def check_cancelled():
     """Raise KeyboardInterrupt if the configured cancellation marker exists."""
-    if _cancel_file is not None and _cancel_file.exists():
+    check = _scoped_cancel.get()
+    if (check and check()) or (_cancel_file is not None and _cancel_file.exists()):
         raise KeyboardInterrupt("DJ Sync cancelled")
 
 
@@ -193,7 +204,7 @@ def run_command(args, **kwargs):
             replacement = find_executable(name)
         if replacement is not None:
             args = [os.fspath(replacement), *args[1:]]
-    if _cancel_file is None:
+    if _cancel_file is None and _scoped_cancel.get() is None:
         return subprocess.run(args, **kwargs)
     check_cancelled()
     timeout = kwargs.pop("timeout", None)

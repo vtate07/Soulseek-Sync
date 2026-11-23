@@ -74,11 +74,11 @@ python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" scan "$HOME/Music/Upd
 ## Smart Sync phases and policies
 
 1. **Download:** Sockseek reads YouTube playlist metadata and searches Soulseek. Existing indexes prevent repeat downloads. Sources restricted to FLAC, PCM WAV and MP3; 44.1/48 kHz, at most 24 bit for lossless; low-bitrate MP3s are rejected. 320 kbps MP3 is the output target. Actual source quality cannot be established from the file extension.
-2. **Processing:** A Sockseek on-complete callback verifies codec/rate/duration, builds an FFmpeg full-track spectrogram, computes a heuristic high-frequency activity ratio, then converts FLAC/WAV to LAME MP3 320 kbps or preserves already-320 MP3s. Lossless originals are removed after verified conversion unless the user selected *keep lossless*. Poor encodes are relocated to `DJ Sync Review/`.
+2. **Processing:** The staged source and any generated MP3 use the shared read-only native analyzer. Confirmed failures stay outside the library, questionable Soulseek files wait for approval, and existing-library scans leave audio and tags in place.
 3. **Extended versions:** After playlist downloads complete, the script searches longer tracks labeled extended/12-inch/full-length without applying the original YouTube duration filter. It checks artist, version identity, duration, codec and spectrum; only strong matches may replace the original MP3. Existing originals are backed up. A 14-day check cache minimizes repeat network searches; it lives in the persistent SQLite database.
 4. **Review:** Print and save failed downloads, audio flags, uncertain extended matches and unconfirmed YouTube playlist entries. Latest CSV is `DJ Sync Reports/smart_sync_latest.csv`; PNGs live in `DJ Sync Reports/Spectrograms/`.
 
-**Limitations:** The automated spectrum check is a heuristic, not Spek itself and not proof of an authentic lossless master. A 320 kbps MP3 can be transcoded from poorer material. The playlist coverage report is intentionally conservative; `UNCONFIRMED` is not proof that a file is missing. Artist names extracted from YouTube may be wrong. Extended upgrades may invalidate previously analyzed BPM grids and hot cues in DJ software. Check the music before live DJ sets. Use downloads you are authorized to obtain.
+**Limitations:** Spectral measurements can flag filtering consistent with lossy ancestry, and can miss transcodes with retained broadband energy. Coverage results may need manual confirmation. Automatic extended upgrades are version changes and require care with existing DJ grids and cues. Use downloads you are authorized to obtain.
 
 ## Requirements and tests
 
@@ -122,3 +122,13 @@ Open the desktop window from the main GUI. The README covers automatic daemon st
 - The report directory contains CSV track summaries and JSON with candidate attempts, verification outcomes and remaining work. Keep the SQLite checkpoints, staging and backups together when moving app data.
 
 Run `python3 -m unittest test_overnight_upgrade test_overnight_backend test_overnight_library` for focused checks or `python3 -m unittest discover` for the full regression suite. The real-daemon check uses Sockseek's offline mock-files mode with temporary WAVs and a loopback port. The other tests use simulated clocks, job snapshots and synthetic FFmpeg audio.
+
+## Native audio quality
+
+`analyze_audio` in `soulseek_dj_sync.py` is the shared entry point. `audio_quality.py` performs strict full-stream float PCM decoding, length checks and per-channel peak/clipping measurement. `spectrum_cutoff.py` computes both cutoff evidence and a high-band ratio from the same sampled FFTs. Rendering is an on-demand diagnostic. It is no longer a dependency for admitting an audio file.
+
+The `audio_measurements` table is keyed by device, inode, size, mtime, ctime and analyzer version. Bump the version when raw measurements or their interpretation changes incompatibly. Transfer-specific expectations and the high-band policy are evaluated after cache lookup. Confirmed native-header truncation is distinct from an uncertain estimate or expected-track mismatch. Unreadable tools or interrupted analysis should not be cached as clean results.
+
+`audio_review_queue` tracks staged candidates under the application data directory. Approval checks the prepared MP3 hash and publishes without overwriting existing audio. Dismissed and approved files remain recoverable in the review directory. Overnight keeps its own staged approval and alignment policies while using the shared analyzer. The legacy events table retains its historical labels for compatibility. New scans and their companion CSV use PASS, REVIEW and FAIL.
+
+See the README for the GUI and the companion CSV contract. The Mixxx exporter can consume the report without accessing the quality database or adding quality fields to cue and beatgrid XML. Run `python3 -m unittest test_audio_quality test_spectrum_cutoff` for synthetic fixtures and `python3 -m unittest discover` for the full suite.

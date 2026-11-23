@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import soulseek_dj_sync as sync
+from quality_test_support import stub_media
 
 
 class SoundCloudWorkflowTests(unittest.TestCase):
@@ -64,9 +65,8 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         self.mock("pace_search")
         self.mock("select_download_folder", side_effect=AssertionError("GUI/picker forbidden"))
         self.probe = self.mock("probe", side_effect=self.metadata)
-        self.cutoff = self.mock("estimate_cutoff", return_value=20000)
+        self.cutoff, self.hf = stub_media(self.stack)
         self.png = self.mock("spectrogram", side_effect=self.image_writer)
-        self.mock("spectrum_estimate", return_value=-10)
         self.external = self.stack.enter_context(patch.object(subprocess, "run",
             side_effect=AssertionError("Unexpected subprocess or second encoding")))
         self.mock("run_command", side_effect=AssertionError("Expected explicit fake runner"))
@@ -227,7 +227,7 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         self.assertEqual(destination.read_bytes(), self.audio_bytes)
         self.assertFalse(png)
         self.assertEqual(len(self.commands), 1)
-        self.assertEqual([p.suffix for p, _ in self.images], [".m4a", ".mp3"])
+        self.assertFalse(self.images)
         self.assertEqual([Path(c.args[0]).suffix for c in self.cutoff.call_args_list], [".m4a", ".mp3"])
         self.external.assert_not_called()
         self.assertTrue(any(c.args == ("source",) and c.kwargs.get("source") == "SoundCloud"
@@ -249,8 +249,7 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         self.assertEqual(status, "PASS_BASIC_SCREEN")
         self.assertEqual(destination.read_bytes(), self.audio_bytes)
         self.external.assert_not_called()
-        self.assertTrue(self.images)
-        self.assertTrue(all(path.suffix == ".mp3" for path, _ in self.images))
+        self.assertFalse(self.images)
         self.assert_clean()
 
     def test_soundcloud_retained_source_accepts_common_non_opus_audio_containers(self):
@@ -269,13 +268,13 @@ class SoundCloudWorkflowTests(unittest.TestCase):
                 self.assert_clean()
         self.external.assert_not_called()
 
-    def test_below_18k_input_or_mp3_rejects_and_cleans_staging_and_png(self):
+    def test_below_18k_input_or_mp3_publishes_with_review(self):
         for suffix in (".m4a", ".mp3"):
             with self.subTest(suffix=suffix):
                 self.cutoff.side_effect = lambda p, d: 17999 if Path(p).suffix == suffix else 20000
-                with self.assertRaises(RuntimeError):
-                    self.download()
-                self.assertEqual(list(self.target_b.iterdir()), [])
+                destination, status, _ = self.download()
+                self.assertEqual(status, 'REVIEW_SPECTRUM')
+                destination.unlink()
                 self.assert_clean()
 
     def test_unknown_input_or_output_cutoff_keeps_review_and_18k_boundary_passes(self):
@@ -292,16 +291,13 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         self.cutoff.return_value = 18000
         self.assertEqual(self.download()[1], "PASS_BASIC_SCREEN")
 
-    def test_missing_png_invalid_channels_or_duration_cannot_publish(self):
-        for bad in ("png", "channels", "duration"):
+    def test_invalid_channels_or_duration_cannot_publish(self):
+        for bad in ("channels", "duration"):
             with self.subTest(bad=bad):
                 self.png.side_effect = self.image_writer
                 self.probe.side_effect = self.metadata
-                if bad == "png":
-                    self.png.side_effect = lambda *a, **k: None
-                else:
-                    self.probe.side_effect = lambda p: {**self.metadata(p), bad: 0}
-                with self.assertRaises(RuntimeError):
+                self.probe.side_effect = lambda p: {**self.metadata(p), bad: 0}
+                with self.assertRaises((RuntimeError, sync.QualityReviewPending)):
                     self.download()
                 self.assertEqual(list(self.target_b.iterdir()), [])
                 self.assert_clean()
@@ -332,7 +328,7 @@ class SoundCloudWorkflowTests(unittest.TestCase):
                 if provenance in ("soundcloud_best_q0", "youtube_opus_q0"):
                     self.assertIsNotNone(found)
                     self.assertEqual(found["path"], path)
-                    self.assertFalse(found["needs_replacement"])
+                    self.assertEqual(found["quality"], "PASS_BASIC_SCREEN")
                 else:
                     self.assertIsNone(found)
 

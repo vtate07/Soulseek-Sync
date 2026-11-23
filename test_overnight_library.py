@@ -63,9 +63,10 @@ class OvernightLibraryTests(unittest.TestCase):
         cand = candidate(seconds=6, size=incoming.stat().st_size)
         return audio.verify(self.track, cand, incoming, self.stage, self.stage / 'verified', self.cfg, 3)
 
-    def test_transcode_rejection_does_not_change_original(self):
-        with self.assertRaisesRegex(ValueError, 'cutoff|improvement|inconclusive'):
-            self.verify(self.transcode)
+    def test_transcode_review_does_not_change_original(self):
+        verified = self.verify(self.transcode)
+        self.assertFalse(verified['safe'])
+        self.assertTrue(Path(verified['staged']).is_file())
         self.assertEqual(library.digest(self.path), library.digest(self.original))
 
     def test_verified_upgrade_preserves_tags_and_rollback_recovers(self):

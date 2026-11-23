@@ -9,6 +9,8 @@ import sys
 import tempfile
 import threading
 
+import quality_scan_gui
+
 
 TOOLS = ("sockseek", "ffmpeg", "ffprobe", "yt-dlp")
 PLAYLIST_FOLDER_SETTING = 'last_custom_playlist_folder'
@@ -379,7 +381,8 @@ class Application:
         actions = ttk.Frame(frame)
         actions.grid(row=5, column=0, columnspan=3, sticky="w", pady=8)
         for label, command in (("Start", self.start), ("Tool Paths", self.tools),
-                               ('YouTube Replacement Finder', self.youtube_extended)):
+                               ('YouTube Replacement Finder', self.youtube_extended),
+                               ('Audio Quality', lambda: quality_scan_gui.show(self))):
             button = ttk.Button(actions, text=label, command=command)
             button.pack(side="left", padx=(0, 6))
             self.controls.append(button)

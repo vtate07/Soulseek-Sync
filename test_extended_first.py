@@ -13,6 +13,7 @@ from urllib.parse import unquote_plus
 from unittest.mock import patch
 
 import soulseek_dj_sync as sync
+from quality_test_support import stub_media
 
 
 class ExtendedFirstTests(unittest.TestCase):
@@ -39,7 +40,7 @@ class ExtendedFirstTests(unittest.TestCase):
         self.stack.enter_context(patch.object(sync, "find_sockseek", return_value="offline-sockseek"))
         self.stack.enter_context(patch.object(sync, "pace_search"))
         self.stack.enter_context(patch.object(sync, "probe", return_value=self.metadata))
-        self.stack.enter_context(patch.object(sync, 'estimate_cutoff', return_value=20000))
+        stub_media(self.stack)
         self.stack.enter_context(patch.object(sync.subprocess, "run",
                                              side_effect=AssertionError("Real subprocess forbidden")))
         self.stdout = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))

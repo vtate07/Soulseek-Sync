@@ -113,6 +113,13 @@ class MatchingTests(unittest.TestCase):
 
 
 class TransferTests(unittest.TestCase):
+    def setUp(self):
+        data = tempfile.TemporaryDirectory(prefix='soulseek-transfer-tests-')
+        self.addCleanup(data.cleanup)
+        database = patch.object(sync, 'DATABASE', Path(data.name) / 'quality.sqlite3')
+        database.start()
+        self.addCleanup(database.stop)
+
     def simulate(self, stage, cand, timeline, *, size=7):
         clock = [0.0]
         killed = []
@@ -248,10 +255,14 @@ class TransferTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0)
 
             meta = {'duration': 206, 'codec': 'mp3', 'kbps': 320, 'sample_rate': 44100, 'channels': 2}
-            with patch.object(sync, 'DATA', data), patch.object(sync, 'find_sockseek', return_value='mock-sockseek'), patch.object(
-                    sync, 'probe', return_value=meta), patch.object(sync, 'config_load', return_value=sync.default_config()):
+            decoded = {'metadata': meta, 'decoded_duration': 206, 'status': 'REVIEW',
+                       'codes': ['expected_duration'], 'reason': 'Requested duration differs'}
+            with patch.object(sync, 'DATA', data), patch.object(sync, 'DATABASE', data / 'quality.sqlite3'), patch.object(
+                    sync, 'find_sockseek', return_value='mock-sockseek'), patch.object(
+                    sync, 'analyze_audio', return_value=decoded), patch.object(
+                    sync, 'config_load', return_value=sync.default_config()):
                 with self.assertRaisesRegex(RuntimeError, 'Decoded duration 206.0s: 113.0s shorter'):
                     sync.download_playlist_track({'name': 'Offline'}, item, 'slsk://test', root / 'selected.mp3',
                                                  candidate=candidate, runner=staged, extended_candidate=False)
             self.assertFalse((root / 'selected.mp3').exists())
-            self.assertEqual(list(data.iterdir()), [])
+            self.assertEqual(list(data.glob('playlist-track-*')), [])
