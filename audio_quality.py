@@ -5,14 +5,16 @@ import array
 import json
 import math
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import threading
 
 from dj_sync_runtime import run_command
 from spectrum_cutoff import measure_spectrum
 
-VERSION = 2
+VERSION = 3
 SCAN_EXTENSIONS = frozenset({
     '.mp3', '.flac', '.wav', '.wave', '.aif', '.aiff', '.aifc',
     '.m4a', '.aac', '.ogg', '.opus', '.alac', '.wma', '.mp2', '.wv',
@@ -27,6 +29,13 @@ PRESETS = {
     'Strict': {'clip': (0.15, 0.025, 4, 2), 'edge': 18000, 'band': -28},
 }
 DEFAULT_PRESET = 'Lenient'
+MP3_RECOVERY_MAX_ERRORS = 2
+MP3_LENGTH_TOLERANCE = 0.15  # Allows normal MPEG frame count and gapless padding differences.
+MP3_PACKET_ERROR = re.compile(
+    r'^\[(?:mp3|mp3float) @ [^]]+\]\s+(?:header missing|big_values too big|invalid block type|overread)\b', re.I)
+MP3_ERROR_WRAPPER = re.compile(
+    r'^(?:\[[^]]+\]\s*)*(?:Error submitting packet to decoder|Error while decoding stream #\d+:\d+)'
+    r': Invalid data found when processing input$', re.I)
 
 
 def preset_name(name):
@@ -127,7 +136,26 @@ def quality_indicators(evidence, preset):
 
 
 
-def decode(path, metadata):
+def decoder_diagnostics(stream):
+    """Count packet diagnostics without double-counting FFmpeg wrapper messages."""
+    tail = ''
+    packet_errors = wrapper_errors = other_errors = 0
+    for line in stream:
+        line = line.strip()
+        if not line:
+            continue
+        tail = (tail + '\n' + line)[-800:]
+        if MP3_PACKET_ERROR.match(line):
+            packet_errors += 1
+        elif MP3_ERROR_WRAPPER.match(line):
+            wrapper_errors += 1
+        else:
+            other_errors += 1
+    unexpected = other_errors > 0 or (wrapper_errors > 0 and packet_errors == 0)
+    return tail.strip(), max(packet_errors, wrapper_errors), unexpected
+
+
+def decode(path, metadata, *, strict=True):
     """Stream native-rate float PCM through a pipe with bounded storage."""
     rate, channels = metadata['sample_rate'], metadata['channels']
     peaks = [ChannelPeaks(rate) for _ in range(channels)]
@@ -159,21 +187,27 @@ def decode(path, metadata):
 
     worker = threading.Thread(target=consume, daemon=True)
     worker.start()
-    command = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-err_detect', 'crccheck+explode',
-               '-i', str(path), '-map', '0:a:0', '-vn', '-sn', '-dn', '-ar', str(rate),
-               '-ac', str(channels), '-c:a', 'pcm_f32le', '-f', 'f32le', 'pipe:1']
+    command = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'repeat+error']
+    if strict:
+        command += ['-xerror', '-err_detect', 'crccheck+explode']
+    command += ['-i', str(path), '-map', '0:a:0', '-vn', '-sn', '-dn', '-ar', str(rate),
+                '-ac', str(channels), '-c:a', 'pcm_f32le', '-f', 'f32le', 'pipe:1']
     try:
-        with os.fdopen(write_fd, 'wb') as output:
-            result = run_command(command, stdout=output, stderr=subprocess.PIPE, text=True, timeout=180)
+        with os.fdopen(write_fd, 'wb') as output, tempfile.TemporaryFile(mode='w+t', errors='replace') as log:
+            proc = run_command(command, stdout=output, stderr=log, timeout=180)
+            log.seek(0)
+            errors, packet_errors, unexpected = decoder_diagnostics(log)
     finally:
         worker.join()
     if reader_error:
         raise RuntimeError(f'PCM analysis failed: {reader_error}')
-    errors = (result.stderr or '').strip()
-    if result.returncode or malformed or not frames:
+    completed = proc.returncode == 0 and not malformed and bool(frames)
+    if not completed:
         errors = errors or 'Decoder did not produce a complete audio stream'
     return dict(decoded_samples_per_channel=frames, decoded_duration=frames / rate,
-                decode_error=errors[-800:], channel_peaks=[peak.report(frames) for peak in peaks] if frames else [])
+                decode_error=errors, decode_completed=completed, mp3_packet_errors=packet_errors,
+                unexpected_decode_errors=unexpected,
+                channel_peaks=[peak.report(frames) for peak in peaks] if frames else [])
 
 
 def mp3_declared_duration(path, rate):
@@ -248,22 +282,68 @@ def measure(path, metadata):
     if not (8000 <= rate <= 384000 and 1 <= channels <= 32):
         return {'unsupported': f'Unsupported decoded layout ({rate} Hz, {channels} channels)'}
     measured = decode(path, metadata)
-    if measured['decode_error']:
-        return measured
-    duration = measured['decoded_duration']
     if metadata['codec'] == 'mp3':
         measured['mp3_frame_duration'] = mp3_declared_duration(path, rate)
+        if measured['decode_error']:
+            try:
+                normal = decode(path, metadata, strict=False)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                measured.update(normal_decode_completed=False, normal_decode_error=str(exc))
+                return measured
+            measured.update(strict_decoded_duration=measured['decoded_duration'],
+                            strict_decoded_samples_per_channel=measured['decoded_samples_per_channel'],
+                            decoded_duration=normal['decoded_duration'],
+                            decoded_samples_per_channel=normal['decoded_samples_per_channel'],
+                            channel_peaks=normal['channel_peaks'],
+                            normal_decode_completed=normal['decode_completed'],
+                            normal_decode_error=normal['decode_error'],
+                            normal_mp3_packet_errors=normal['mp3_packet_errors'],
+                            normal_unexpected_decode_errors=normal['unexpected_decode_errors'])
+            if not (normal['decode_completed'] and not normal['unexpected_decode_errors']
+                    and 0 < normal['mp3_packet_errors'] <= MP3_RECOVERY_MAX_ERRORS):
+                return measured
+    elif measured['decode_error']:
+        return measured
     elif metadata['codec'] == 'flac' and metadata.get('container') == 'flac':
         measured['flac_sample_duration'] = flac_declared_duration(path)
     elif metadata['codec'].startswith('pcm_'):
         measured['pcm_declared_duration'] = pcm_declared_duration(path, metadata)
-    cutoff, hf = measure_spectrum(path, duration) if channels <= 2 else (None, None)
+    cutoff, hf = measure_spectrum(path, measured['decoded_duration']) if channels <= 2 else (None, None)
     measured.update(cutoff_hz=cutoff, high_band_db=hf)
     return measured
 
 
 def result(status, codes, reasons, evidence):
     return {**evidence, 'status': status, 'codes': codes, 'reason': '; '.join(reasons)}
+
+
+def mp3_recovery(evidence, expected_duration):
+    if not evidence.get('normal_decode_completed'):
+        detail = evidence.get('normal_decode_error')
+        return False, 'Normal-tolerance decode did not complete' + (f': {detail}' if detail else '')
+    packets = evidence['normal_mp3_packet_errors']
+    if evidence['normal_unexpected_decode_errors'] or not packets:
+        return False, 'Normal-tolerance decode could not isolate the MP3 packet errors'
+    if packets > MP3_RECOVERY_MAX_ERRORS:
+        return False, f'Normal-tolerance decode encountered {packets} MP3 packet errors'
+    declared = evidence.get('mp3_frame_duration')
+    if declared:
+        reference, tolerance, kind = declared, MP3_LENGTH_TOLERANCE, 'Xing/Info frame count'
+    elif expected_duration and math.isfinite(expected_duration) and expected_duration > 0:
+        # Whole-second track metadata may be rounded.
+        tolerance = 0.65 if expected_duration == round(expected_duration) else MP3_LENGTH_TOLERANCE
+        reference, kind = expected_duration, 'expected track length'
+    else:
+        return False, 'No independent duration reference to establish a complete decode'
+    rate = evidence['metadata']['sample_rate']
+    decoded = evidence['decoded_samples_per_channel']
+    expected = round(reference * rate)
+    if abs(decoded - expected) > round(tolerance * rate):
+        return False, (f'Normal-tolerance decode produced {decoded / rate:.2f}s ({decoded:,} samples per channel) '
+                       f'vs {reference:.2f}s from {kind}')
+    count = f'{packets} MP3 packet error' + ('s' if packets != 1 else '')
+    return True, (f'Normal-tolerance decode completed with {count} and no significant length loss '
+                  f'({decoded / rate:.2f}s decoded vs {reference:.2f}s from {kind}). A local glitch is possible')
 
 
 def assess(evidence, *, preset=DEFAULT_PRESET, policy_error=None, expected_duration=None):
@@ -278,10 +358,18 @@ def assess(evidence, *, preset=DEFAULT_PRESET, policy_error=None, expected_durat
         failures['format_policy'] = policy_error
     if evidence.get('unsupported'):
         failures['layout'] = evidence['unsupported']
+    recovered = False
     if evidence.get('decode_error'):
-        failures['decode'] = 'Strict decode failed: ' + evidence['decode_error']
+        if 'normal_decode_completed' in evidence:
+            recovered, detail = mp3_recovery(evidence, expected_duration)
+            if recovered:
+                warnings['decode_recovered'] = detail
+            else:
+                failures['decode'] = detail + '. Strict decode also failed: ' + evidence['decode_error']
+        else:
+            failures['decode'] = 'Strict decode failed: ' + evidence['decode_error']
     decoded = evidence.get('decoded_duration')
-    if decoded is not None and not evidence.get('decode_error'):
+    if decoded is not None and (not evidence.get('decode_error') or recovered):
         evidence.update(duration_reference=None, duration_reference_kind=None)
         declared = meta.get('stream_duration') or meta.get('declared_duration') or meta.get('duration')
         rate = meta['sample_rate']
@@ -292,7 +380,7 @@ def assess(evidence, *, preset=DEFAULT_PRESET, policy_error=None, expected_durat
             kind = 'FLAC sample count'
         elif evidence.get('mp3_frame_duration'):
             reference = evidence['mp3_frame_duration']
-            tolerance = max(0.15, 4 * 1152 / rate)
+            tolerance = max(MP3_LENGTH_TOLERANCE, 4 * 1152 / rate)
             kind = 'MP3 Xing/Info frame count'
         elif evidence.get('pcm_declared_duration'):
             reference = evidence['pcm_declared_duration']
@@ -321,7 +409,7 @@ def assess(evidence, *, preset=DEFAULT_PRESET, policy_error=None, expected_durat
             severe = True
         if evidence.get('upconversion'):
             warnings['upconversion'] = evidence['upconversion']
-        evidence['severity'] = 'substantial' if severe else 'moderate' if warnings else 'none'
+        evidence['severity'] = 'substantial' if severe or recovered else 'moderate' if warnings else 'none'
     if failures or warnings:
         return result('FAIL' if failures else 'REVIEW', [*failures, *warnings],
                       [*failures.values(), *warnings.values()], evidence)
@@ -331,7 +419,7 @@ def assess(evidence, *, preset=DEFAULT_PRESET, policy_error=None, expected_durat
 def quality_gain(original, candidate, preset=None):
     """Require a clear improvement in one measured defect and no new warning in another."""
     preset = preset_name(preset)
-    if (candidate.get('status') == 'FAIL' or candidate.get('upconversion')
+    if (candidate.get('status') == 'FAIL' or candidate.get('decode_error') or candidate.get('upconversion')
             or not original.get('decoded_duration') or not candidate.get('decoded_duration')):
         return None
     before, after = original.get('cutoff_hz'), candidate.get('cutoff_hz')
@@ -343,6 +431,10 @@ def quality_gain(original, candidate, preset=None):
     if (before and after and before <= 17000 and after >= 18000 and after - before >= 1500
             and old_band is not None and new_band is not None and new_band - old_band >= 12):
         return 'Broader audio bandwidth with substantially stronger high-band support'
+    if ('decode_recovered' in original.get('codes', ())
+            and (before is None or after is not None and after >= before - 500)
+            and (old_band is None or new_band is not None and new_band >= old_band - 6)):
+        return 'Strict decoding succeeded with comparable bandwidth'
     severe_before = any(clipping_matches(peak, DEFAULT_PRESET) for peak in original.get('channel_peaks', ()))
     if (old_clip and severe_before and before and after and after >= before - 500
             and old_band is not None and new_band is not None and new_band >= old_band - 6):
@@ -358,9 +450,14 @@ def csv_row(path, result):
                 information='; '.join(result.get('information', ())),
                 codes=','.join(result['codes']), container=meta.get('container'), codec=meta.get('codec'),
                 sample_rate=meta.get('sample_rate'), channels=meta.get('channels'), bitrate_kbps=meta.get('kbps'),
-                declared_duration=meta.get('declared_duration'), duration_reference=result.get('duration_reference'),
+                declared_duration=meta.get('declared_duration'), expected_duration=result.get('expected_duration'),
+                duration_reference=result.get('duration_reference'),
                 duration_reference_kind=result.get('duration_reference_kind'),
                 decoded_duration=result.get('decoded_duration'),
                 decoded_samples_per_channel=result.get('decoded_samples_per_channel'),
                 cutoff_hz=result.get('cutoff_hz'), high_band_db=result.get('high_band_db'),
-                decode_error=result.get('decode_error'), channel_peaks=json.dumps(result.get('channel_peaks', [])))
+                decode_error=result.get('decode_error'), strict_decoded_duration=result.get('strict_decoded_duration'),
+                strict_decoded_samples_per_channel=result.get('strict_decoded_samples_per_channel'),
+                normal_decode_completed=result.get('normal_decode_completed'),
+                normal_mp3_packet_errors=result.get('normal_mp3_packet_errors'),
+                normal_decode_error=result.get('normal_decode_error'), channel_peaks=json.dumps(result.get('channel_peaks', [])))

@@ -127,6 +127,8 @@ Run `python3 -m unittest test_overnight_upgrade test_overnight_backend test_over
 
 `analyze_audio` in `soulseek_dj_sync.py` is the shared entry point. `audio_quality.py` performs strict full-stream float PCM decoding, length checks and per-channel peak/clipping measurement. `spectrum_cutoff.py` computes both cutoff evidence and a high-band ratio from the same sampled FFTs. Rendering is an on-demand diagnostic. It is no longer a dependency for admitting an audio file.
 
+Strict MP3 decode errors get a separate normal-tolerance pass. Raw cache and CSV results preserve the strict diagnostics, the recovered sample count, and the ungrouped error diagnostics summarized as packet events. Only bounded, recognized errors with independent length confirmation yield Review. These candidates rank as last resort and enter the existing upgrade queue. A proposed upgrade must itself decode strictly and pass the existing quality and timing comparison.
+
 The `audio_measurements` table is keyed by device, inode, size, mtime, ctime and analyzer version. Bump the version when raw measurements or their interpretation changes incompatibly. Transfer-specific expectations and the high-band policy are evaluated after cache lookup. Confirmed native-header truncation is distinct from an uncertain estimate or expected-track mismatch. Unreadable tools or interrupted analysis should not be cached as clean results.
 
 The `audio_review_queue` is a legacy recovery path. Matching ready entries are revalidated and can publish on rerun. New REVIEW files publish through bounded candidate ranking. `published_audio_quality` stores the source and prepared measurements and the last-resort flag by path and file identity. Changing presets reclassifies cached measurements.

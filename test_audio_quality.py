@@ -41,6 +41,21 @@ class NativeQualityTests(unittest.TestCase):
             packets = json.loads(result)['packets']
             frame = min(packets, key=lambda p: abs(float(p['pts_time']) - 22))
             cls.file(bad).write_bytes(cls.file(src).read_bytes()[:int(frame['pos'])])
+        for source, name, bad_frames in (
+                ('direct.mp3', 'isolated-header.mp3', (100,)),
+                ('direct.mp3', 'repeated-headers.mp3', (100, 400, 700)),
+                ('estimated.mp3', 'missing-xing-damaged.mp3', (100,)),
+                ('boundary.mp3', 'truncated-with-bad-header.mp3', (100,))):
+            input_file = cls.file(source)
+            output = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
+                                              '-show_packets', '-show_entries', 'packet=pos',
+                                              '-of', 'json', str(input_file)])
+            packets = json.loads(output)['packets']
+            damaged = bytearray(input_file.read_bytes())
+            for index in bad_frames:
+                position = int(packets[index]['pos'])
+                damaged[position:position + 4] = bytes(4)
+            cls.file(name).write_bytes(damaged)
         data = cls.file('valid.wav').read_bytes()
         start = data.index(b'data') + 8
         cls.file('boundary.wav').write_bytes(data[:start + 4096 * 450])
@@ -110,6 +125,65 @@ class NativeQualityTests(unittest.TestCase):
                 code = 'truncation' if name.startswith('boundary') else 'decode'
                 self.assertIn(code, data['codes'])
         self.assertAlmostEqual(self.analyze('boundary.flac')['decoded_duration'], 21.989, places=2)
+
+    def test_normal_tolerance_recovers_only_isolated_mp3_errors(self):
+        for preset in audio_quality.PRESETS:
+            cfg = {**self.cfg, 'quality_preset': preset}
+            recovered = self.analyze('isolated-header.mp3', cfg=cfg, policy='soulseek_candidate')
+            self.assertEqual(recovered['status'], 'REVIEW', recovered)
+            self.assertIn('decode_recovered', recovered['codes'])
+            self.assertEqual(sync.quality_rank(recovered), 2)
+            self.assertTrue(recovered['normal_decode_completed'])
+            self.assertEqual(recovered['normal_mp3_packet_errors'], 1)
+            self.assertRegex(recovered['decode_error'], r'Header missing|Invalid data')
+            self.assertLess(recovered['strict_decoded_duration'], 10)
+            self.assertAlmostEqual(recovered['decoded_duration'], 24, delta=0.06)
+            self.assertEqual(recovered['decoded_samples_per_channel'],
+                             round(recovered['decoded_duration'] * 44100))
+            for name, errors in [('repeated-headers.mp3', 3), ('truncated-with-bad-header.mp3', 1)]:
+                failed = self.analyze(name, cfg=cfg, policy='soulseek_candidate')
+                self.assertEqual(failed['status'], 'FAIL', failed)
+                self.assertTrue(failed['normal_decode_completed'])
+                self.assertEqual(failed['normal_mp3_packet_errors'], errors)
+                self.assertIn('decode', failed['codes'])
+            clean = self.analyze('direct.mp3', cfg=cfg)
+            self.assertEqual(audio_quality.quality_gain(recovered, clean, preset),
+                             'Strict decoding succeeded with comparable bandwidth')
+            self.assertIsNone(audio_quality.quality_gain(clean, recovered, preset))
+
+    def test_recovery_without_xing_requires_independent_track_length(self):
+        name = 'missing-xing-damaged.mp3'
+        measurement = self.analyze(name)
+        self.assertEqual(measurement['status'], 'FAIL')
+        self.assertIn('No independent duration reference', measurement['reason'])
+        self.assertEqual(self.analyze(name, expected_duration=24)['status'], 'REVIEW')
+        self.assertEqual(self.analyze(name, expected_duration=27)['status'], 'FAIL')
+
+    def test_recovered_mp3_can_publish_as_last_resort_and_queues_upgrade(self):
+        target = self.library / 'selected.mp3'
+        source = self.file('missing-xing-damaged.mp3')
+        share = sync.Candidate(24, 'peer/Song.mp3', 'Song.mp3', '.mp3', 'fixture',
+                               size=source.stat().st_size)
+
+        def transfer(cmd, *_args, **_kwargs):
+            stage = Path(cmd[cmd.index('--output-dir') + 1])
+            shutil.copyfile(source, stage / share.filename)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.object(sync, 'find_sockseek', return_value='fixture'), \
+                patch.object(sync, 'run_peer_transfer', transfer):
+            result, _, _ = sync.download_soulseek_candidates(
+                self.playlist, self.item, target, [share], [], extended_candidate=False,
+                existing=None, progress=None, attempted=set())
+        self.assertEqual(result[:2], (target, 'LAST_RESORT'))
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+        self.assertIn('MP3 packet error', sync.published_audio_quality(target)['reason'])
+        rescan = sync.analyze_audio(target)
+        self.assertEqual(rescan['status'], 'REVIEW')
+        self.assertEqual(rescan['expected_duration'], 24)
+        prioritized, = overnight_audio.eligible_tracks(self.cfg)
+        self.assertEqual(prioritized['path'], str(target))
+        self.assertGreater(prioritized['priority'], 0)
 
     def test_valid_formats_and_mp3_padding(self):
         for name in ('master.flac', 'valid.aiff', 'direct.mp3', 'valid.wav', 'estimated.mp3'):

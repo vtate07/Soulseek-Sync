@@ -73,6 +73,8 @@ Samples qualify as near full scale at an absolute amplitude of 0.999 or higher. 
 
 The analyzer checks transfer bytes where available and counts per-channel PCM samples during full FFmpeg decoding. Native FLAC, MP3 Xing/Info, and standard WAV/AIFF declarations provide independent length references. Format-specific tolerances account for frames and encoder padding. A lossy history can be corroborated when the complete normalized PCM of FLAC or WAV/AIFF matches a previously analyzed MP3 of 160 kbps or less. Re-encoded MP3s and lossless copies with changed PCM can evade this check.
 
+Recoverable MP3 packet errors can qualify for Review and last-resort publication. After a strict error, FFmpeg decodes the full MP3 again with normal tolerance. Recovery requires a completed decode, no unrelated decoder errors, and at most two recognizable packet errors. The decoded sample count must agree with the Xing/Info frame count within 0.15 seconds. Where that header is absent, a separately expected track length can corroborate the result, with up to 0.65 seconds allowed for whole-second rounding. More extensive or unconfirmed damage stays out of the library. A recoverable packet error can still cause a local audible glitch. The integrity policy is the same for every preset.
+
 **Mixxx → Rekordbox reporting.** Choose **Export CSV** after a scan, or run:
 
 ```sh

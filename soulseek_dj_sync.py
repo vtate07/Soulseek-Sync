@@ -335,6 +335,14 @@ def analyze_audio(path, *, cfg=None, policy='scan', expected_bytes=None, expecte
         policy_error = validate_input(path, meta, allow_vbr=policy in ('extracted', 'soulseek_candidate'))
     if not policy_error and policy == 'soulseek_candidate' and meta.get('codec') == 'mp3' and meta['kbps'] < 315:
         evidence['native_low_bitrate'] = meta['kbps']
+    if expected_duration is None and evidence.get('normal_decode_completed') and not evidence.get('mp3_frame_duration'):
+        # Reuse the transfer's independent length reference only for an unchanged published file.
+        try:
+            published = published_audio_quality(path)
+        except OSError:
+            published = None
+        if published and published['measurements']:
+            expected_duration = published['measurements'][-1].get('expected_duration')
     if not policy_error and not evidence.get('decode_error') and not evidence.get('unsupported'):
         check_pcm_provenance(path, evidence, policy)
     return audio_quality.assess(evidence, preset=cfg.get('quality_preset'), policy_error=policy_error,
