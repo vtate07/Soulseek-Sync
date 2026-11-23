@@ -98,6 +98,61 @@ Use **Apply Settings** to save the four settings and update a running or paused 
 - DJ Sync shuts down the daemon it launched when the session ends or the app closes. An externally managed daemon stays running. If it uses the same Soulseek account as regular DJ Sync downloads, stop it through its own controls before starting those downloads. External job capacity and peer or server failures can affect transfers independently of the app's timers.
 - Session checkpoints, staging and backups live in `Overnight Quality Upgrade/` under the per-user data directory. **Reports Folder** opens the directory containing the session's CSV and JSON reports. Sockseek 3.0.6 reports a free-slot flag, advertised speed and actual transfer bytes. Queue lengths, queue positions and completion estimates are unavailable through its daemon API. [Sockseek daemon API schema](https://raw.githubusercontent.com/fiso64/sockseek/v3.0.6/docs/openapi.json)
 
+### Mixxx → Rekordbox Sync
+
+Open **Mixxx → Rekordbox Sync** from the main window. The exporter finds the Mixxx 2.5 library on macOS and reads a SQLite backup of schema 39. **Choose…** also accepts a disposable Mixxx database. The app writes its own export history and XML. Mixxx and Rekordbox continue to manage their databases.
+
+1. Choose one or more playlists or crates and an **XML output folder**. Select **Initial Export → Preview** and review the tracks, playlist order and warnings. The preview offers **Complete Mixxx library** after a five-track initial import and a cue-only follow-up have been confirmed.
+2. Use the **Export** column to choose which changes to include. A playlist needs every new track it references and stays out of the XML if any member is missing or requires audio reconciliation. Repeated playlist entries retain their positions in the XML. Crates appear under **Mixxx Crates**, in track ID order.
+3. Click **Generate XML**. The new folder contains `rekordbox.xml` and `import-notes.txt`. **Open XML Folder** opens that location. The default keeps paths to your original files. **Copy audio to export folder** puts new tracks under `Audio/<track ID>/`, preserving names, file bytes and metadata. The exporter verifies the copy before publication. Keep these folders in place if Rekordbox refers to their audio. Subsequent updates point to the exact path in the confirmed export. Use Rekordbox to prepare DJ devices. Audio transcoding is a possible future addition.
+4. In Rekordbox 7, enable **rekordbox xml** under **Preferences → View → Layout → Media Browser**. Set **Preferences → Advanced → Database → rekordbox xml → Imported Library** to the generated XML and refresh the XML browser. Under **All Tracks**, select the tracks listed for Collection import in `import-notes.txt` and choose **Import To Collection**. For existing tracks, accept the metadata update prompt if shown. Import playlists separately and check their order and membership. If a revised playlist does not replace the existing one as intended, update the local playlist manually. [Rekordbox 7 manual](https://cdn.rekordbox.com/files/20260409151936/rekordbox7.214_manual_EN.pdf)
+5. Keep **BPM/Grid** analysis deselected to preserve imported and corrected grids. If waveforms are missing, run waveform analysis with other options and keep **KEY** deselected when preserving the key. Check the actual Collection entries and choose **Mark Import Completed** only after all selected changes are verified. A canceled or partial import stays pending. Use **Recover Export** after an interrupted publication. **Discard Pending** is for XML you have never imported.
+
+**Sync Changes** compares the current Mixxx selection to the last confirmed import. New tracks get the initial export fields. Existing-track XML carries the same location and ID, with hot cue additions and moves and the last confirmed values of other numbered slots. These updates omit `TEMPO` and unverified track tag changes. The pilot confirmed same-path cue additions and moves, including preservation of a manual grid with no `TEMPO`. The first run with this exporter should also check any cues that were created only in Rekordbox.
+
+| Operation | Export behavior |
+| --- | --- |
+| Initial import | Title, artist, album, genre, BPM, key, fixed grid and hot cues are written. Initial BPM, key, hot cues and grid worked in the pilot. Ratings, colors, labels, main cue as a memory cue and saved loops use XML mappings that merit a Collection check. |
+| Existing hot cue addition or move | The position and slot are included. Label and color changes are flagged for manual verification. |
+| Cue deletion, changed memory cue or loop, renamed track, BPM, key and other track tag changes | Shown for review. Apply or verify these separately in Rekordbox. If a cue is deleted in Mixxx, check or remove it in Rekordbox after completing any cue update for the same track. |
+| Changed grid | **Beatgrid Changed — Review Required**. Compare anchors and BPM in **Beatgrid Review**. **Approve Grid…** includes a fixed replacement only for the current export. Rekordbox may overwrite a correction, and replacement behavior still needs validation. |
+| Moved, missing or replaced audio | Reconnect missing audio first. For a changed or moved path, use Rekordbox **Relocate** if needed and verify the single Collection entry, waveform, cues and grid. Then use **Reconcile Audio…** to record the path for future syncs. |
+| Variable grid or unsupported markers | Review the warning. Variable-tempo grids are omitted because the pilot did not establish a faithful Rekordbox import. Mixxx intro, outro and jump markers are reported separately. |
+
+**Beatgrid Review** also reports missing grids, atypical or inconsistent BPM, invalid timing and MP3 alignment uncertainty. Select a track to see its grid details, open its audio folder, or set **Unchecked**, **Needs Review** or **Manually Verified**. A subsequent grid, BPM or file change reopens review.
+
+#### Verify with the five Bassline tracks
+
+1. In Terminal, make a writable copy of the five-track fixture and an output folder. Keep this Terminal window open for step 5.
+
+   ```bash
+   pilot_dir="$(mktemp -d "$HOME/Music/Mixxx-RB-Verification.XXXXXX")"
+   cp "$HOME/Music/Mixxx-RB-Pilot/mixxx-five.sqlite" "$pilot_dir/bassline.sqlite"
+   chmod u+w "$pilot_dir/bassline.sqlite"
+   mkdir "$pilot_dir/Exports"
+   printf '%s\n' "$pilot_dir"
+   ```
+
+2. Open the feature branch's desktop app. In the sync window, choose that `bassline.sqlite` and its `Exports` folder. Select only **Bassline Pilot - Five Tracks**. Turn on **Copy audio to export folder** to keep this test separate from Collection entries that already refer to the original files. Choose **Initial Export → Preview**. Expect five new tracks and one new playlist. Generate the XML.
+3. Back up the Rekordbox library. Disable Auto Analysis, BPM/Grid and automatic CUE Analysis. Follow the XML import steps above for only the five copied tracks and their playlist. Check the copied paths, order, BPM, keys and cue positions in **Collection**. On **Watch The Skank**, record Hot Cue A at about **13.930 s** and B at **96.216 s**. Generate any missing waveforms with BPM/Grid and KEY deselected. When satisfied, click **Mark Import Completed**.
+4. On the copied **Watch The Skank** entry in Rekordbox, adjust the grid by a visible amount and record the new anchor and BPM. Keep Hot Cue B as a control.
+5. Move A to **7 s** and add C at **10 s** on the disposable Mixxx copy in Terminal. The existing B stays at its original position.
+
+   ```bash
+   : "${pilot_dir:?Use the same Terminal window from step 1}"
+   sqlite3 -bail "$pilot_dir/bassline.sqlite" <<'SQL'
+   BEGIN;
+   UPDATE cues SET position = 7 * 88200 WHERE track_id = 949 AND type = 1 AND hotcue = 0;
+   INSERT INTO cues (track_id, type, position, length, hotcue, label, color)
+   SELECT 949, 1, 10 * 88200, 0, 2, '', 16744448
+   WHERE NOT EXISTS (SELECT 1 FROM cues WHERE track_id = 949 AND hotcue = 2);
+   COMMIT;
+   SQL
+   ```
+
+6. With the same playlist selected, choose **Sync Changes → Preview**. Expect **Watch The Skank** to show A moved and C added. Leave grid replacement unapproved and generate XML. Open it to verify that it contains one track with the same copied file URI, A at 7 s, B unchanged, C at 10 s and no `TEMPO`.
+7. Load that XML, refresh the XML browser and reimport only **Watch The Skank** from **All Tracks**. Confirm the update if prompted. In Collection, check that the copied path still has one entry, A and C have the expected times, B is unchanged, and the manual grid and BPM are intact. Check any memory cues you want to retain. Mark the import complete only if these checks pass. If a check fails, keep the export pending and record the result. Stop here for the pilot.
+
 ### SoundCloud Workflow
 
 Paste a public SoundCloud set URL into **YouTube Replacement Finder** and click **Scan**. Leave the track count blank to scan the entire set. The scan preserves playlist order, repeated occurrences, and unavailable entries. Public SoundCloud and YouTube discovery use yt-dlp. To include Spotify, enter your existing **Spotify Client ID** and sign in when prompted. A scan can run before Spotify is configured. Add the ID and choose **Resume Scan** to fill in Spotify results later.
