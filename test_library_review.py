@@ -41,6 +41,21 @@ class LibraryReviewTests(unittest.TestCase):
                 self.assertEqual(set(failures), {files[1]})
                 self.assertEqual({call.args[0] for call in trash.call_args_list}, {files[0], files[2]})
 
+    def test_remove_all_override_applies_only_to_fully_selected_groups(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            first, second, third, fourth = [root / f'Track {i}.flac' for i in range(4)]
+            for path in (first, second, third, fourth):
+                path.write_bytes(b'fixture')
+            groups = [[('Artist', 'First', first), ('Artist', 'First', second)],
+                      [('Artist', 'Second', third), ('Artist', 'Second', fourth)]]
+            details = {path: {'identity': sync.quality_identity(path)} for path in (first, second, third, fourth)}
+            fourth.write_bytes(b'edited fixture')
+            with patch.object(sync.runtime, 'move_to_trash') as trash:
+                failures = sync.trash_duplicate_files(groups, details, {first, second, third}, allow_all=True)
+                self.assertEqual({call.args[0] for call in trash.call_args_list}, {first, second})
+            self.assertEqual(set(failures), {third})
+
 
 class DownloadHistoryTests(unittest.TestCase):
     def test_ytdlp_progress_reports_transfer_separately_from_extraction(self):

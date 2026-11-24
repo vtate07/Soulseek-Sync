@@ -1715,11 +1715,12 @@ def trash_duplicate_files(groups, details, selected, *, allow_all=False):
         chosen = paths & selected
         if not chosen:
             continue
+        remove_group = allow_all and chosen == paths
         for path in sorted(chosen):
             runtime.check_cancelled()
             if not unchanged(path):
                 failures[path] = 'The file changed or moved since the scan.'
-            elif not allow_all and not any(unchanged(other) for other in paths - chosen):
+            elif not remove_group and not any(unchanged(other) for other in paths - chosen):
                 failures[path] = 'Keep at least one unchanged file in this group or confirm the override.'
             else:
                 try:
