@@ -107,19 +107,21 @@ class CreditSearchTests(unittest.TestCase):
         self.assertEqual(sync.artist_searches(item, extended=True), expected)
 
     def test_extended_bravo_query_finds_bravo_only_file_after_bad_alpha_result(self):
-        runner, commands = self.search_runner([["Alpha - Unrelated Song (Extended Mix).mp3"],
+        runner, commands = self.search_runner([["Alpha - Unrelated Song (Extended Mix).mp3"], [], [],
                                                ["Bravo - Northern Lights (Extended Mix).mp3"]])
         candidates, _ = sync.search_extended_candidates(self.item, runner=runner)
         self.assertEqual([c.filename for c in candidates], ["Bravo - Northern Lights (Extended Mix).mp3"])
-        self.assertEqual([c[1] for c in commands], ["alpha northern lights extended",
+        self.assertEqual([c[1] for c in commands], ["alpha northern lights extended", "alpha northern lights extended flac",
+                                                  "northern lights",
                                                   "bravo northern lights extended"])
 
     def test_normal_short_queries_find_bravo_without_backend_duration_filter(self):
-        runner, commands = self.search_runner([["Alpha - Unrelated Song.mp3"],
+        runner, commands = self.search_runner([["Alpha - Unrelated Song.mp3"], [], [],
                                                ["Bravo - Northern Lights.mp3"]])
         candidates = sync.search_normal_candidates(self.item, runner=runner)
         self.assertEqual([c.filename for c in candidates], ["Bravo - Northern Lights.mp3"])
-        self.assertEqual([c[1] for c in commands], ["alpha northern lights", "bravo northern lights"])
+        self.assertEqual([c[1] for c in commands], ["alpha northern lights", "alpha northern lights flac",
+                                                  "northern lights", "bravo northern lights"])
         self.assertTrue(all("--length-tol=-1" in cmd for cmd in commands))
 
     def test_search_exhaustion_obeys_normal_and_extended_budgets(self):
@@ -134,9 +136,9 @@ class CreditSearchTests(unittest.TestCase):
                     self.assertEqual(sync.search_normal_candidates(item, runner=runner), [])
                 self.assertEqual(len(commands), budget)
                 self.assertEqual(len({cmd[1] for cmd in commands}), budget)
-                self.assertEqual(commands[-1][1], "northern lights")
+                self.assertEqual(commands[2][1], "northern lights")
 
-    def test_strong_lossless_with_unknown_queue_avoids_redundant_searches(self):
+    def test_strong_lossless_with_unknown_queue_is_compared_and_ranked_first(self):
         for extended in (False, True):
             with self.subTest(extended=extended):
                 suffix = " (Extended Mix)" if extended else ""
@@ -145,8 +147,8 @@ class CreditSearchTests(unittest.TestCase):
                     ["Bravo - Northern Lights" + suffix + ".mp3"]])
                 result = (sync.search_extended_candidates(self.item, runner=runner)[0] if extended
                           else sync.search_normal_candidates(self.item, runner=runner))
-                self.assertEqual([c.extension for c in result], [".flac"])
-                self.assertEqual(len(commands), 1)
+                self.assertEqual([c.extension for c in result], [".flac", ".mp3"])
+                self.assertEqual(len(commands), 3)
 
     def test_reordered_primary_and_missing_feature_are_safe(self):
         for prefix in ("Bravo", "Bravo & Alpha", "Bravo, Alpha", "Alpha feat. Guest"):

@@ -32,9 +32,12 @@ _MIX = re.compile(r"\b(?:remix|mix|remixed|rework|edit|version|dub|vip)\b", re.I
 _JOINER = re.compile(r"\s*(?:[,;&×]|\band\b|\bx\b|\bwith\b|\bvs\b\.?|\bversus\b|(?<=\s)\+(?=\s))\s*", re.I)
 _DISPLAY_JOINER = re.compile(r"\s*[,;&×]\s*|\s+(?:and|x|\+|with|vs\.?|versus)\s+", re.I)
 _CLEAR_JOINER = re.compile(r"\s*[,;&×]\s*|\s+(?:x|\+)\s+", re.I)
-_ARTIST_SEPARATOR = re.compile(r"\s+[-−|:]\s+|\s*[–—]\s*")
-_TRACK = re.compile(r"^\s*\d{1,3}(?:\s*[-._]\s*|\s+)")
+_ARTIST_SEPARATOR = re.compile(r"[\s_]+[-−:][\s_]+|\s*[–—|]\s*")
+_TRACK = re.compile(r"^\s*\d{1,3}(?:\s+of\s+\d{1,3}\s*[-._–—]\s*|\s*[-._–—]\s*|\s+)", re.I)
 _EXTENSION = re.compile(r"\.(?:mp3|flac|wav|wave|aiff?|m4a|aac|ogg|opus|wma|alac)$", re.I)
+_GENERIC_FOLDERS = {'download', 'downloads', 'music', 'audio', 'singles', 'album', 'albums', 'tracks', 'house',
+                    'bass', 'dance', 'electronic', 'edm', 'compilation', 'compilations',
+                    'various', 'various artists', 'unknown artist', 'flac', 'mp3'}
 
 
 def normalize(text):
@@ -218,7 +221,15 @@ def artist_variants(item, limit=4):
     return list(_unique(info.primary[:3] + (full,)))[:min(limit, 4)]
 
 
-def candidate_identity(info, filename, share_path):
+def strip_track_prefix(text, reference=''):
+    """Remove an index prefix while preserving a numeric reference title."""
+    words = normalize(reference).split()[:2]
+    if words and words[0].isdigit() and normalize(text).split()[:len(words)] == words:
+        return text
+    return _TRACK.sub('', text).strip()
+
+
+def candidate_identity(info, filename, share_path, tagged_artist=''):
     """Return conservative filename/folder artist evidence and a clean title.
 
     Missing feature credits are allowed. Explicit conflicting credits fail
@@ -233,11 +244,8 @@ def candidate_identity(info, filename, share_path):
 
     raw_parts = _ARTIST_SEPARATOR.split(title, maxsplit=1)
     raw_prefix, _ = _strip_features(raw_parts[0], preserve_mixes=False)
-    source_words, title_words = normalize(info.title).split(), normalize(title).split()
-    numeric_title = (bool(source_words) and source_words[0].isdigit() and
-                     title_words[:min(2, len(source_words))] == source_words[:2])
-    if not (len(raw_parts) == 2 and matches_artist(raw_prefix)) and not numeric_title:
-        title = _TRACK.sub('', title).strip()
+    if not (len(raw_parts) == 2 and matches_artist(raw_prefix)):
+        title = strip_track_prefix(title, info.title)
 
     clean_title, title_features = _strip_features(title)
     separators = list(_ARTIST_SEPARATOR.finditer(title))
@@ -247,7 +255,7 @@ def candidate_identity(info, filename, share_path):
                                    (title[last.end():], title[:last.start()])):
             display, features = _strip_features(display, preserve_mixes=False)
             if matches_artist(display):
-                clean_title, song_features = _strip_features(remainder)
+                clean_title, song_features = _strip_features(strip_track_prefix(remainder, info.title))
                 candidate_features = _unique(features + song_features)
                 if candidate_features and info.featured and any(
                         not _group_names(name, info.featured) for name in candidate_features):
@@ -266,6 +274,10 @@ def candidate_identity(info, filename, share_path):
     # component when it is a filename, rather than treating it as a folder.
     if components and (components[-1] == basename or _EXTENSION.search(components[-1])):
         components.pop()
-    if any(matches_artist(component) for component in components if component):
+    if any(normalize(component) not in _GENERIC_FOLDERS and matches_artist(component)
+           for component in components if component):
         return CandidateIdentity(clean_title, True, "folder", "exact primary artist folder")
+    tag_credit, _ = _strip_features(_text(tagged_artist), preserve_mixes=False)
+    if tag_credit and matches_artist(tag_credit):
+        return CandidateIdentity(clean_title, True, "tags", "reported primary artist tag")
     return CandidateIdentity(clean_title, False, "", "no primary artist evidence")

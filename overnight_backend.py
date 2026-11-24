@@ -119,7 +119,7 @@ class SockseekDaemon:
                                  sample_rate=int(row.get('sampleRate') or 0) or None,
                                  bit_depth=attributes.get('BitDepth'), free_slot=peer.get('hasFreeUploadSlot'),
                                  upload_speed=int(peer.get('uploadSpeed') or 0) / 1048576 or None,
-                                 size=int(row.get('size') or 0) or None)
+                                 size=int(row.get('size') or 0) or None, tagged_artist=row.get('artist') or '')
 
     def download(self, source_job, candidate, folder):
         jobs = self.request(f'jobs/{source_job}/downloads/files', {

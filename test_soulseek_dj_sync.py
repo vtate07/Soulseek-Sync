@@ -214,16 +214,16 @@ class PlaylistWorkflowTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         sync.select_playlist(playlists)
 
-    def test_basic_download_and_extended_search_prefer_mp3(self):
+    def test_legacy_download_and_shared_search_use_separate_format_filters(self):
         with patch.object(sync, "need_tools"), patch.object(sync, "find_sockseek", return_value="sockseek"), \
                 patch.object(sync, "config_load", return_value=self.cfg), \
                 patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
                 contextlib.redirect_stdout(io.StringIO()):
             sync.sockseek_run("Artist - Title", single=True, defer_reports=True)
             search = sync.search_args({}, source="Artist - Title Extended")
-        for cmd in (run.call_args.args[0], search):
-            self.assertEqual(cmd[cmd.index("--pref-format") + 1], "mp3")
         cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--pref-format") + 1], "mp3")
+        self.assertEqual(search[search.index("--pref-format") + 1], sync.SOULSEEK_FORMATS)
         self.assertEqual(cmd[cmd.index("--format") + 1], "mp3,flac,wav")
         self.assertEqual(cmd[cmd.index("--min-bitrate") + 1], "320")
         self.assertIn("aiff", search[search.index("--format") + 1].split(","))

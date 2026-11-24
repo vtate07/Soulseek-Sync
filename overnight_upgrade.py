@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import csv
 from dataclasses import asdict, dataclass
+from datetime import datetime
 import json
 import math
 import os
@@ -462,6 +463,7 @@ class Scheduler:
             elapsed = now - op['last_progress']
             op['speed'] = (received - op['bytes']) / elapsed if 'began' in op and elapsed > 0 else 0
             op.setdefault('began', now)
+            op.setdefault('first_sample_bytes', received)
             op.update(bytes=received, last_progress=now)
 
         if summary['lifecycleState'] == 'Terminal':
@@ -471,7 +473,16 @@ class Scheduler:
                 share = str(payload.get('resolvedFilename') or '').replace('\\', '/')
                 if (payload.get('downloadSource') == 'Soulseek' and payload.get('resolvedUsername') == op['peer']
                         and share == sync.candidate_share(candidate) and payload.get('downloadPath')):
-                    op.update(result='downloaded', ended=now)
+                    measured = {'download_started_at': datetime.fromtimestamp(op['submitted']).astimezone().isoformat(),
+                                'download_completed_at': datetime.fromtimestamp(now).astimezone().isoformat(),
+                                'download_elapsed_seconds': now - op['submitted']}
+                    if 'began' in op:
+                        measured['queue_seconds'] = op['began'] - op['submitted']
+                    later_bytes = op['bytes'] - op.get('first_sample_bytes', op['bytes'])
+                    if 'began' in op and now > op['began'] and later_bytes > 0:
+                        spread = now - op['began']
+                        measured.update(transfer_seconds=spread, avg_transfer_bytes_per_second=later_bytes / spread)
+                    op.update(result='downloaded', ended=now, timing=measured)
                     track.update(status='verifying', reason='Verifying audio integrity and quality',
                                  incoming=payload['downloadPath'])
                     return
@@ -553,6 +564,8 @@ class Scheduler:
             self._transfer_failed(track, f'Verification rejected: {exc}', now, result='rejected')
             return
         op = track.pop('transfer')
+        if op.get('timing'):
+            verified['timing'] = op['timing']
         incoming = Path(track.pop('incoming'))
         op.update(result='rejected' if verified.get('improved') is False else 'verified',
                   reason=verified.get('alignment', verified['quality']))
@@ -686,21 +699,26 @@ class Scheduler:
                        if key not in tried and entry['backend'] == self.backend_identity]
             available = [choice for choice in choices if choice[0] not in shares and
                          peers[sync.candidate_username(choice[2]).casefold()] < PEER_LIMIT]
-            if available:
-                key, entry, candidate = min(available, key=lambda row: sync.candidate_rank(row[2], quality_upgrade=True))
+            queries = sync.lossless_searches(track['item'])
+            compare_formats = (track['queries_done'] < min(3, len(queries)) and
+                               self.state['ends'] - self.clock() > 12)
+            if compare_formats and not searching and (not available or not tried):
+                self._start_search(track, queries)
+                searching = True
+            elif available and (not compare_formats or tried):
+                key, entry, candidate = min(available, key=lambda row: sync.candidate_rank(row[2]))
                 self._submit(track, key, entry, candidate, self.clock())
                 if track.get('transfer'):
                     peers[sync.candidate_username(candidate).casefold()] += 1
                     shares.add(key)
             elif not choices and not searching:
-                self._start_search(track)
+                self._start_search(track, queries)
                 searching = True
             if track.get('search') or track.get('transfer'):
                 active += 1
                 admitted.add(song_key(track))
 
-    def _start_search(self, track):
-        queries = sync.artist_searches(track['item'])
+    def _start_search(self, track, queries):
         if not queries:
             track.update(status='failed', reason='No usable artist and song title')
             return
@@ -762,12 +780,16 @@ class Scheduler:
         with tmp.open('w', newline='', encoding='utf-8-sig') as stream:
             writer = csv.writer(stream)
             writer.writerow(('Artist', 'Title', 'Playlists', 'State', 'Reason', 'Original quality',
-                             'Replacement quality', 'Attempts', 'Local file'))
+                             'Replacement quality', 'Attempts', 'Local file', 'Source', *sync.DOWNLOAD_TIMING,
+                             'Playlist elapsed seconds'))
             for track in tracks:
-                verified = track.get('verified', {})
+                verified = track.get('verified') or track.get('compared') or {}
+                timing = verified.get('timing', {})
                 writer.writerow((track['item']['artist'], track['item']['title'], ', '.join(track['playlists']),
                                  track['status'], track['reason'], verified.get('original', track.get('original', '')),
-                                 verified.get('replacement', ''), len(track['attempts']), track['path']))
+                                 verified.get('replacement', ''), len(track['attempts']), track['path'],
+                                 'Soulseek' if timing else '', *(timing.get(key) for key in sync.DOWNLOAD_TIMING),
+                                 report['duration_seconds']))
         tmp.replace(csv_path)
         self.state['report'] = str(path)
         self.save()

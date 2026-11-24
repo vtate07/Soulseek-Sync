@@ -139,8 +139,10 @@ class OvernightTests(unittest.TestCase):
         self.assertIn('longer', audio.assess(item, candidate(seconds=340), 3))
 
     def transfer(self, scheduler):
-        self.tick(scheduler)
-        track = self.tick(scheduler)
+        for _ in range(4):
+            track = self.tick(scheduler)
+            if 'transfer' in track:
+                break
         return track, track['transfer']['job']
 
     def progress(self, job, received):
@@ -152,9 +154,29 @@ class OvernightTests(unittest.TestCase):
                              resolvedFilename=operation['candidate']['share_path'], downloadPath=filename)
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_compares_artist_and_title_searches_before_transfer(self, _):
+        fixtures = {
+            'artist title': [candidate(peer='mp3', share='Artist - Title.mp3', free_slot=True)],
+            'artist title flac': [candidate(peer='queued', free_slot=False)],
+            'title': [candidate(peer='lossless', share='Music/Artist/Album/08 of 12 - Title.flac', free_slot=True)],
+        }
+        calls = []
+
+        def results(query):
+            calls.append(query)
+            return fixtures[query]
+
+        self.daemon.result = results
+        scheduler = self.start()
+        track, _ = self.transfer(scheduler)
+        self.assertEqual(calls, ['artist title', 'artist title flac', 'title'])
+        self.assertEqual(track['transfer']['peer'], 'lossless')
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_reconcile_lost_submission_and_preserve_waiting_job(self, _):
         scheduler = self.start()
-        self.tick(scheduler)
+        for _ in range(3):
+            self.tick(scheduler)
         self.daemon.lose_reply = True
         track = self.tick(scheduler)
         self.assertNotIn('job', track['transfer'])
@@ -164,7 +186,7 @@ class OvernightTests(unittest.TestCase):
         self.tick(scheduler, 1700)
         self.assertEqual(track['status'], 'waiting')
         self.assertEqual(track['transfer']['job'], job)
-        self.assertEqual(self.daemon.submissions, 2)
+        self.assertEqual(self.daemon.submissions, 4)
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_wait_measures_first_bytes_and_fallback_waits_for_cancellation(self, _):
@@ -256,8 +278,8 @@ class OvernightTests(unittest.TestCase):
                   candidate(peer='mp3', share='Artist - Title.mp3', score=1, free_slot=True),
                   candidate(peer='slow', score=1, free_slot=True, upload_speed=1),
                   candidate(peer='fast', score=1, free_slot=True, upload_speed=2)]
-        ordered = sorted(shares, key=lambda share: sync.candidate_rank(share, quality_upgrade=True))
-        self.assertEqual([share.username for share in ordered], ['fast', 'slow', 'waiting', 'mp3', 'weak'])
+        ordered = sorted(shares, key=sync.candidate_rank)
+        self.assertEqual([share.username for share in ordered], ['fast', 'slow', 'mp3', 'waiting', 'weak'])
 
     def distinct_songs(self, *peers):
         tracks, candidates = [], {}
@@ -275,7 +297,7 @@ class OvernightTests(unittest.TestCase):
     def test_peer_cap_does_not_block_independent_songs(self, _):
         scheduler = self.start(tracks=self.distinct_songs('same', 'Same', 'SAME', 'other'), concurrent_songs=4)
         tracks = scheduler.state['tracks']
-        for _ in range(10):
+        for _ in range(13):
             self.tick(scheduler)
         self.assertEqual([t.get('transfer', {}).get('peer') for t in tracks], ['same', 'Same', None, 'other'])
         job = tracks[0]['transfer']['job']
@@ -294,7 +316,7 @@ class OvernightTests(unittest.TestCase):
         scheduler = self.start(tracks=tracks)
         for _ in range(6):
             self.tick(scheduler)
-        self.assertEqual(self.daemon.submissions, 2)
+        self.assertEqual(self.daemon.submissions, 4)
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_live_concurrency_changes_only_gate_admission(self, _):
@@ -305,7 +327,7 @@ class OvernightTests(unittest.TestCase):
             self.tick(scheduler)
         self.assertEqual([t['status'] for t in tracks], ['waiting', 'pending', 'pending', 'pending'])
         scheduler.configure(overnight.Settings(concurrent_songs=3))
-        for _ in range(4):
+        for _ in range(7):
             self.tick(scheduler)
         jobs = [t['transfer']['job'] for t in tracks[:3]]
         scheduler.configure(overnight.Settings(concurrent_songs=1))
@@ -350,7 +372,8 @@ class OvernightTests(unittest.TestCase):
         scheduler = self.start(tracks=self.distinct_songs('one', 'two'), hours=1)
         tracks = scheduler.state['tracks']
         self.transfer(scheduler)
-        self.tick(scheduler)
+        for _ in range(3):
+            self.tick(scheduler)
         jobs = [t['transfer']['job'] for t in tracks]
         self.progress(jobs[0], 1)
         self.tick(scheduler)
@@ -500,8 +523,8 @@ class OvernightTests(unittest.TestCase):
         scheduler = self.start(tracks=self.distinct_songs('one', 'two'))
         track, _ = self.transfer(scheduler)
         scheduler.command('cancel', track['id'])
-        self.tick(scheduler)
-        self.tick(scheduler)
+        for _ in range(3):
+            self.tick(scheduler)
         self.assertEqual(track['status'], 'canceled')
         self.assertEqual(scheduler.state['tracks'][1]['status'], 'waiting')
         self.assertEqual(len(self.daemon.cancellations), 1)

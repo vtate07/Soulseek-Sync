@@ -150,9 +150,11 @@ class EngineProtocolTests(unittest.TestCase):
         progress = [event for event in events if event["event"] == "progress"][-1]
         self.assertEqual(progress, {"event": "progress", "completed": 4, "active": 1,
                                    "pending": 0, "failed": 1, "stopped": 1, "total": 7})
-        self.assertEqual(events[-1], {"event": "summary", "accepted": 3, "review": 1,
-                                     "failed": 1, "stopped": 1,
-                                     "report_path": str(engine.REPORT_DIR / "report.csv")})
+        summary = events[-1].copy()
+        self.assertGreaterEqual(summary.pop("playlist_elapsed_seconds"), 0)
+        self.assertEqual(summary, {"event": "summary", "accepted": 3, "review": 1,
+                                   "failed": 1, "stopped": 1,
+                                   "report_path": str(engine.REPORT_DIR / "report.csv")})
 
     def test_download_helper_emits_actual_provider_and_current_index(self):
         self.capture_events()

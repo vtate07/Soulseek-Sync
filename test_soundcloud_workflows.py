@@ -106,8 +106,10 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         self.commands.append(cmd)
         self.assertEqual(cmd[0], "yt-dlp")
         self.assertEqual(cmd[-1], self.original_url)
-        self.assertEqual(kwargs, {"timeout": 900})
-        for flag in ("--ignore-config", "--no-playlist", "-x", "--keep-video"):
+        self.assertEqual(kwargs["timeout"], 900)
+        self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
+        kwargs["stdout"].write(b"DJ_SYNC_TRANSFER\tfinished\t2.5\t1000000\n")
+        for flag in ("--ignore-config", "--no-playlist", "-x", "--keep-video", "--progress-template"):
             self.assertIn(flag, cmd)
         self.assertEqual(cmd[cmd.index("--audio-format") + 1], "mp3")
         self.assertEqual(cmd[cmd.index("--audio-quality") + 1], "0")

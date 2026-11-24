@@ -123,8 +123,8 @@ class OvernightLibraryTests(unittest.TestCase):
                                          'http://127.0.0.1:5030', 1000, automatic=True)
         scheduler = overnight.Scheduler(store, state, self.cfg, backend=daemon, clock=lambda: 1005)
         self.addCleanup(scheduler.close)
-        scheduler.tick()
-        scheduler.tick()
+        for _ in range(4):
+            scheduler.tick()
         track = state['tracks'][0]
         operation = track['transfer']
         incoming = Path(operation['stage']) / self.good.name

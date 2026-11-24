@@ -25,6 +25,31 @@ class MatchingTests(unittest.TestCase):
         cand, = sync.parse_results(json.dumps([row(name, duration)]), 'fixture')
         return sync.assess(song, cand, require_extended=False, **kwargs)
 
+    def test_active_flac_search_compares_available_mp3_and_lossless(self):
+        calls = []
+
+        def search(cmd, **kwargs):
+            query = cmd[1]
+            calls.append(query)
+            shares = {
+                'riordan wgtf': [row('Riordan - WGTF.mp3', 319, user='mp3')],
+                'riordan wgtf flac': [row('Riordan - WGTF.flac', 319, user='slow',
+                                         slot=False, queue=80, speed=0.01)],
+                'wgtf': [row(r'Music\Riordan\Album\08 of 12 - WGTF.flac', 319, user='lossless')],
+            }
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(shares.get(query, [])), '')
+
+        with patch.object(sync, 'find_sockseek', return_value='mock-sockseek'), \
+                patch.object(sync, 'pace_search'):
+            candidates = sync.search_normal_candidates(RIORDAN, runner=search)
+        self.assertEqual(calls, ['riordan wgtf', 'riordan wgtf flac', 'wgtf'])
+        self.assertEqual([candidate.username for candidate in candidates], ['lossless', 'mp3', 'slow'])
+
+    def test_compilation_folders_are_weak_and_numbered_underscores_are_normalized(self):
+        self.assertFalse(self.assess(RIORDAN, '08 of 12 - Riordan_-_WGTF.flac', 319)[0])
+        generic_artist = {**RIORDAN, 'artist': 'Compilation'}
+        self.assertTrue(self.assess(generic_artist, 'Music/Compilation/WGTF.flac', 319)[0])
+
     def test_riordan_requested_version(self):
         self.assertEqual(sync.artist_searches(RIORDAN), ['riordan wgtf', 'wgtf'])
         for name in ('Riordan - WGTF? (Original Mix) [Hot Creations].aiff', 'riordan - wgtf.mp3',
@@ -85,7 +110,7 @@ class MatchingTests(unittest.TestCase):
 
         def search(cmd, **kwargs):
             commands.append(cmd[1])
-            if len(commands) == 1:
+            if cmd[1] != 'wgtf':
                 return subprocess.CompletedProcess(cmd, 1, '[]', '')
             rows = [row(r'Music\Riordan\Album\WGTF.flac', 318)]
             return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), '')
@@ -93,7 +118,7 @@ class MatchingTests(unittest.TestCase):
         with patch.object(sync, 'find_sockseek', return_value='mock-sockseek'), patch.object(
                 sync, 'pace_search'), patch.object(sync, 'config_load', return_value=sync.default_config()):
             candidate, = sync.search_normal_candidates(RIORDAN, runner=search, diagnostics=diagnostics)
-        self.assertEqual(commands, ['riordan wgtf', 'wgtf'])
+        self.assertEqual(commands, ['riordan wgtf', 'riordan wgtf flac', 'wgtf'])
         self.assertEqual(candidate.artist_evidence, 'exact primary artist folder')
 
     def test_empty_query_falls_back_and_reports_distinct_outcomes(self):
@@ -109,7 +134,7 @@ class MatchingTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, int(not rows), json.dumps(rows), '')
 
                 self.assertEqual(sync.search_normal_candidates(RIORDAN, runner=search, diagnostics=diagnostics), [])
-                self.assertEqual(commands, ['riordan wgtf', 'wgtf'])
+                self.assertEqual(commands, ['riordan wgtf', 'riordan wgtf flac', 'wgtf'])
                 self.assertEqual(diagnostics[-1], expected)
 
 

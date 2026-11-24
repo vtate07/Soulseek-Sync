@@ -56,8 +56,18 @@ DEFAULT_PLAYLIST = {"name": "MN mix", "url": "https://www.youtube.com/playlist?l
 AUDIO_EXTS = {".mp3", ".flac", ".wav", ".wave", ".aif", ".aiff"}
 SOULSEEK_FORMATS = "mp3,flac,wav,wave,aif,aiff"
 BAD_NAMES = {".incomplete", ".part"}
+TAGGED_BPM = re.compile(r'\s*[\[(]?\d{2,3}(?:\.\d+)?\s*bpm[\])]?\s*$', re.I)
 MIN_CUTOFF_HZ = int(DEFAULT_CUTOFF_HZ)
 MAX_SOURCE_ATTEMPTS = 3
+DOWNLOAD_TIMING = {
+    'download_started_at': 'TEXT',
+    'download_completed_at': 'TEXT',
+    'download_elapsed_seconds': 'REAL',
+    'queue_seconds': 'REAL',
+    'transfer_seconds': 'REAL',
+    'avg_transfer_bytes_per_second': 'REAL',
+    'track_elapsed_seconds': 'REAL',
+}
 OPUS_EXTS = {'.opus', '.ogg', '.webm'}
 SOUNDCLOUD_SOURCE_EXTS = OPUS_EXTS | {'.aac', '.m4a', '.mp4', '.flac', '.wav', '.wave', '.aif', '.aiff', '.alac', '.wma', '.mp2'}
 EXTRACTED_MP3_SOURCES = {'youtube_opus_q0', 'soundcloud_best_q0'}
@@ -148,8 +158,10 @@ def db():
                 cx.execute("UPDATE extended_smart_checks SET checked_at='' WHERE status!='UPGRADED'")
         if 'media_id' not in {r[1] for r in cx.execute('PRAGMA table_info(events)')}:
             cx.execute('ALTER TABLE events ADD COLUMN media_id TEXT')
-        for column, kind in (('source_playlist_url', 'TEXT'), ('custom_playlist_destination', 'INTEGER')):
-            if column not in {r[1] for r in cx.execute('PRAGMA table_info(events)')}:
+        columns = {r[1] for r in cx.execute('PRAGMA table_info(events)')}
+        for column, kind in (('source_playlist_url', 'TEXT'), ('custom_playlist_destination', 'INTEGER'),
+                             *DOWNLOAD_TIMING.items()):
+            if column not in columns:
                 cx.execute(f'ALTER TABLE events ADD COLUMN {column} {kind}')
         cx.execute("""CREATE TABLE IF NOT EXISTS audio_measurements (
             identity TEXT NOT NULL, version INTEGER NOT NULL, payload TEXT NOT NULL,
@@ -182,7 +194,8 @@ def record(*, connection=None, **kwargs):
     fields = ("created_at", "source_ref", "item_name", "source_artist", "source_title",
               "source_file", "output_file", "input_codec", "input_bitrate", "sample_rate",
               "input_bitdepth", "spectrum_db", "spectrum_png", "status", "reason", "cutoff_hz", "audio_source",
-              "credits_json", "media_id", "source_playlist_url", "custom_playlist_destination")
+              "credits_json", "media_id", "source_playlist_url", "custom_playlist_destination",
+              *DOWNLOAD_TIMING)
     vals = {k: kwargs.get(k) for k in fields}
     vals["created_at"] = timestamp()
     vals["reason"] = vals["reason"] or ""
@@ -522,6 +535,18 @@ def spectrogram(path, label, *, output_dir=None, duration=None):
     return str(png) if png.is_file() else None
 
 
+def encode_mp3(source, destination, *, sample_rate=None):
+    command = ['ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror',
+               '-y', '-i', str(source), '-map', '0:a:0', '-map_metadata', '0',
+               '-map', '0:v:disp:attached_pic?', '-c:v', 'copy', '-c:a', 'libmp3lame', '-b:a', '320k',
+               '-id3v2_version', '3']
+    if sample_rate is not None:
+        command += ['-ar', str(sample_rate)]
+    result = run_command(command + [str(destination)], capture_output=True, text=True, timeout=180)
+    if result.returncode:
+        raise RuntimeError('FFmpeg encoding failed: ' + result.stderr.strip()[-350:])
+
+
 def handle_audio(path, *, cfg=None, item_name='', artist='', title='', uri='', hook=False,
                  strict_cutoff=False, allow_opus=False, youtube_mp3=False, credits_json=None,
                  fallback_source=None, media_id=None, analysis=None, measurements=None):
@@ -556,12 +581,7 @@ def handle_audio(path, *, cfg=None, item_name='', artist='', title='', uri='', h
             with tempfile.NamedTemporaryFile(suffix='.mp3', prefix='.dj-temp-', dir=src.parent, delete=False) as f:
                 temp = Path(f.name)
             try:
-                cp = run_command(['ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror',
-                                  '-y', '-i', str(src), '-map', '0:a:0', '-map_metadata', '0',
-                                  '-vn', '-c:a', 'libmp3lame', '-b:a', '320k', '-id3v2_version', '3', str(temp)],
-                                 capture_output=True, text=True, timeout=180)
-                if cp.returncode:
-                    raise RuntimeError('FFmpeg encoding failed: ' + cp.stderr[-350:])
+                encode_mp3(src, temp)
                 encoded = analyze_audio(temp, cfg=cfg, policy='soulseek', expected_duration=source['decoded_duration'])
                 if measurements is not None:
                     measurements.append(encoded)
@@ -1164,7 +1184,7 @@ def export_report():
     cols = ("created_at", "status", "item_name", "source_artist", "source_title", "source_ref",
             "input_codec", "input_bitrate", "sample_rate", "input_bitdepth", "spectrum_db",
             "source_file", "output_file", "spectrum_png", "cutoff_hz", "audio_source", "credits_json", "media_id", "reason",
-            "source_playlist_url", "custom_playlist_destination")
+            "source_playlist_url", "custom_playlist_destination", *DOWNLOAD_TIMING)
     with db() as cx, path.open("w", newline="", encoding="utf-8-sig") as h:
         writer = csv.writer(h)
         writer.writerow(cols)
@@ -1474,10 +1494,24 @@ def artist_searches(item, *, extended=False):
     return (queries[:5] if extended else queries[:3]) + [title]
 
 
-def tags(path: Path) -> dict:
+def lossless_searches(item, *, extended=False):
+    queries = artist_searches(item, extended=extended)
+    if not queries:
+        return []
+    # Keep the plain search and folder-friendly title probe in the original budget.
+    lead, *alternates, title = queries
+    tagged = lead
+    if not extended:
+        _, versions = _title_parts(source_title(credit_info(item)), item.get('remixers') or ())
+        if versions and alternates:
+            tagged = alternates.pop(0)
+    return list(dict.fromkeys((lead, f'{tagged} flac', title, *alternates[:3 if extended else 1])))
+
+
+def tags(path: Path, *, timeout=None) -> dict:
     p = run_command(["ffprobe", "-v", "error", "-show_entries",
                         "format_tags=title,artist:stream_tags=title,artist", "-of", "json", str(path)],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, timeout=timeout)
     if p.returncode:
         return {}
     try:
@@ -1580,6 +1614,7 @@ class Candidate:
     artist_evidence: str = ""
     matched_title: str = ""
     decoded_seconds: float | None = None
+    tagged_artist: str = ""
 
 
 class SockseekError(RuntimeError):
@@ -1622,7 +1657,8 @@ def watch_sockseek_transfer(cmd, candidate, stage, start_timeout, inactivity_tim
         with subprocess.Popen(cmd, stdout=output, stderr=errors, **options) as process:
             if os.name == 'posix':
                 process._dj_sync_process_group = process.pid
-            last_progress = last_update = time.monotonic()
+            started = last_progress = last_update = time.monotonic()
+            first_progress = completed_at = None
             transferred, pending, completed = 0, b'', None
             try:
                 while True:
@@ -1644,6 +1680,8 @@ def watch_sockseek_transfer(cmd, candidate, stage, start_timeout, inactivity_tim
                         elif event_type == 'download_progress' and (data.get('bytesTransferred') or 0) > transferred:
                             transferred = data['bytesTransferred']
                             last_progress = time.monotonic()
+                            if first_progress is None:
+                                first_progress = last_progress, transferred
                             if progress and last_progress - last_update >= 5:
                                 progress('DOWNLOADING', f'{candidate.filename} · {transferred / 1048576:.1f} MiB received')
                                 last_update = last_progress
@@ -1651,6 +1689,7 @@ def watch_sockseek_transfer(cmd, candidate, stage, start_timeout, inactivity_tim
                             outcome = data.get('terminalOutcome')
                             if outcome == 'Succeeded':
                                 completed = data
+                                completed_at = time.monotonic()
                             elif outcome in ('Failed', 'Skipped', 'Cancelled') or event_type == 'extraction_failed':
                                 detail = data.get('failureReason') or data.get('skipReason') or data.get('reason') or outcome
                                 raise TransferError(f'Sockseek transfer failed: {detail} ({transferred} bytes transferred)')
@@ -1684,6 +1723,14 @@ def watch_sockseek_transfer(cmd, candidate, stage, start_timeout, inactivity_tim
         raise TransferError(f'Downloaded file size differs from the advertised {size} bytes')
     result = subprocess.CompletedProcess(cmd, 0)
     result.download_path = path
+    if first_progress:
+        first_at, first_count = first_progress
+        result.transfer_timing = {'queue_seconds': first_at - started}
+        elapsed = completed_at - first_at
+        later_bytes = path.stat().st_size - first_count
+        if elapsed > 0 and later_bytes > 0:
+            result.transfer_timing.update(transfer_seconds=elapsed,
+                                          avg_transfer_bytes_per_second=later_bytes / elapsed)
     return result
 
 
@@ -1764,7 +1811,7 @@ def parse_results(output: str, query: str) -> list[Candidate]:
                                         bitrate=file.get('Bitrate'), sample_rate=file.get('SampleRate'),
                                         bit_depth=file.get('BitDepth'), free_slot=user.get('HasFreeUploadSlot'),
                                         queue_length=user.get('QueueLength'), upload_speed=user.get('UploadSpeed'),
-                                        size=file.get('Size')))
+                                        size=file.get('Size'), tagged_artist=file.get('Artist') or ''))
         return candidates
     candidates = []
     for match in RESULT.finditer(output):
@@ -1839,7 +1886,7 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
     original = source_title(credits)
     if not credits.primary:
         return 'Primary artist unknown; manual verification required', 0
-    identity = candidate_identity(credits, cand.filename, candidate_share(cand))
+    identity = candidate_identity(credits, cand.filename, candidate_share(cand), cand.tagged_artist)
     cand.artist_evidence = identity.reason
     cand.matched_title = identity.title
     if not identity.artist_ok:
@@ -1850,7 +1897,7 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
     proposed = identity.title
     # Tagged BPM values are metadata. A bare terminal number is optional
     # metadata only when removing it recovers the reference's full title.
-    proposed = re.sub(r'\s*[\[(]?\d{2,3}(?:\.\d+)?\s*bpm[\])]?\s*$', '', proposed, flags=re.I)
+    proposed = TAGGED_BPM.sub('', proposed)
     cand_core, versions = _title_parts(proposed, known)
     if cand_core != orig_core:
         without_bpm = re.sub(r'\s+[\[(]?(?:[6-9]\d|1\d{2}|2[0-4]\d)[\])]?\s*$', '', proposed)
@@ -1858,7 +1905,7 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
         if alt_core == orig_core:
             proposed, cand_core, versions = without_bpm, alt_core, alt_versions
     cand.matched_title = proposed
-    if identity.source == 'folder' and ' - ' in proposed:
+    if identity.source in ('folder', 'tags') and ' - ' in proposed:
         tail = proposed.split(' - ', 1)[1]
         if _title_parts(tail, known)[0] and not REMIX_LABEL.search(tail):
             return 'Ambiguous explicit artist prefix; folder evidence is insufficient', 0
@@ -1876,14 +1923,14 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
         return 'Candidate is labeled as a radio or short edit', 0
     issue, score = duration_match(item.get('seconds') or 0, cand.seconds, original, proposed,
                                   require_extended=require_extended, tolerance=tolerance)
-    return issue, score - (0.02 if score and identity.source == 'folder' else 0)
+    return issue, score - (0.02 if score and identity.source in ('folder', 'tags') else 0)
 
 
 def search_args(item: dict, *, source: str):
     # Retrieve all reported audio candidates before applying our match and quality policy.
     return [sync.find_sockseek(), source, '--song', '--input-type', 'string',
             '--format', SOULSEEK_FORMATS + ',ogg,m4a,opus,aac,alac,wma',
-            '--pref-format', 'mp3', '--min-bitrate', '0', '--max-bitrate', '2147483647',
+            '--pref-format', SOULSEEK_FORMATS, '--min-bitrate', '0', '--max-bitrate', '2147483647',
             '--min-samplerate', '0', '--max-samplerate', '2147483647',
             '--min-bitdepth', '0', '--max-bitdepth', '2147483647', '--strict', 'false',
             '--length-tol=-1', '--strict-title', 'false', '--strict-artist', 'false', '--strict-album', 'false',
@@ -1892,16 +1939,16 @@ def search_args(item: dict, *, source: str):
             '--no-progress', '--progress-json', 'false', '--remote', ''] + SOCKSEEK_LIMITS
 
 
-def candidate_rank(candidate, *, quality_upgrade=False):
+def candidate_rank(candidate):
     availability = {True: 0, None: 1, False: 2}[candidate.free_slot]
-    if quality_upgrade:
-        lossless = candidate.extension != '.mp3'
-        return (-candidate.score, not lossless, availability, -(candidate.upload_speed or 0),
-                candidate.remote_path)
     queue = candidate.queue_length if candidate.queue_length is not None else math.inf
     lower_mp3 = candidate.extension == '.mp3' and 0 < (candidate.bitrate or 0) < 315
-    return (lower_mp3, candidate.score < 0.95, availability, queue, -candidate.score,
-            candidate.extension != '.mp3', -(candidate.upload_speed or 0), candidate.remote_path)
+    format_rank = 0 if candidate.extension == '.flac' else 2 if candidate.extension == '.mp3' else 1
+    # Known long queues or very slow transfers give ready shares precedence.
+    slow = (candidate.free_slot is False and (candidate.queue_length is None or queue > 2) or
+            candidate.upload_speed is not None and candidate.upload_speed < 0.05)
+    return (lower_mp3, candidate.score < 0.95, slow, format_rank, availability, queue, -candidate.score,
+            -(candidate.upload_speed or 0), candidate.remote_path)
 
 
 def duration_detail(seconds):
@@ -1917,19 +1964,39 @@ def candidate_detail(candidate):
             f'bitrate kbps={candidate.bitrate or "unknown"}')
 
 
+def candidate_attempt_order(candidates):
+    candidates = list(candidates)
+    if any(candidate.extension == '.mp3' for candidate in candidates[:MAX_SOURCE_ATTEMPTS]):
+        return candidates
+    for index, candidate in enumerate(candidates[MAX_SOURCE_ATTEMPTS:], MAX_SOURCE_ATTEMPTS):
+        if (candidate.extension == '.mp3' and candidate.score >= 0.95
+                and candidate.free_slot is not False and not advertised_quality(candidate)):
+            candidates.insert(MAX_SOURCE_ATTEMPTS - 1, candidates.pop(index))
+            break
+    return candidates
+
+
+def confirm_advertised_artist(item, candidate, path):
+    if candidate is not None and candidate.artist_evidence == 'reported primary artist tag':
+        artist = tags(path, timeout=15).get('artist', '')
+        identity = candidate_identity(credit_info(item), candidate.filename, candidate_share(candidate), artist)
+        if not identity.artist_ok:
+            raise ValueError('Downloaded artist tag did not corroborate the advertised artist.')
+
+
 def search_candidates(item, runner, *, require_extended, diagnostics=None):
     runner = runner or run_command
     if diagnostics is None:
         diagnostics = []
     tolerance = soulseek_setting(config_load(), 'soulseek_shorter_tolerance', allow_zero=True)
     accepted = {}
-    queries = artist_searches(item, extended=require_extended)
+    queries = lossless_searches(item, extended=require_extended)
     if not queries:
         reason = 'No usable artist and core title for Soulseek search'
         diagnostics.append(reason)
         return [], reason
     total = matches = quality_matches = 0
-    for query in queries:
+    for index, query in enumerate(queries):
         cmd = search_args(item, source=query) + ['--print', 'json-all']
         pace_search()
         diagnostics.append(f'Query {query!r}, expected duration={duration_detail(item.get("seconds"))}')
@@ -1967,8 +2034,8 @@ def search_candidates(item, runner, *, require_extended, diagnostics=None):
                     accepted[key] = candidate
         if accepted:
             print(f'Soulseek collected {len(candidates)} results for {query!r}, {len(accepted)} eligible', flush=True)
-            # Broaden for no matches or when every usable peer explicitly reports a queue.
-            if any(c.free_slot is not False and c.seconds and c.score >= 0.95 and not advertised_quality(c)
+            # Always compare the plain, FLAC and title searches before stopping early.
+            if index >= 2 and any(c.free_slot is not False and c.seconds and c.score >= 0.95 and not advertised_quality(c)
                    for c in accepted.values()):
                 break
     ranked = sorted(accepted.values(), key=candidate_rank)
@@ -2075,7 +2142,9 @@ def auto_upgrade(item: dict, candidate: Candidate, runner=None):
                 "--format", SOULSEEK_FORMATS, "--pref-format", "mp3",
                 "--length-tol=-1", "--name-format", "{slsk-filename}",
                 "--no-skip-existing", "--no-write-index"] + SOCKSEEK_LIMITS
+        started_at, started = timestamp(), time.monotonic()
         resp = run_peer_transfer(cmd, candidate, stage / 'sockseek.log', runner=runner)
+        timing = download_timing(resp, started_at, started)
         if resp.returncode:
             return "DOWNLOAD_FAILED", (resp.stderr or resp.stdout or f"Sockseek exit code {resp.returncode}").strip()[-220:], ""
         files = [p for p in stage.rglob("*") if p.is_file() and p.suffix.lower() in sync.AUDIO_EXTS
@@ -2087,6 +2156,7 @@ def auto_upgrade(item: dict, candidate: Candidate, runner=None):
         if len(files) != 1:
             return "SKIPPED", "Downloaded filename doesn't match vetted candidate", ""
         source = files[0]
+        confirm_advertised_artist(item, candidate, source)
         analysis = sync.analyze_audio(source, policy='soulseek_candidate', expected_bytes=candidate.size,
                                       expected_duration=candidate.seconds)
         if analysis['status'] == 'FAIL':
@@ -2101,7 +2171,7 @@ def auto_upgrade(item: dict, candidate: Candidate, runner=None):
                 MIN_EXTRA_SECONDS <= diff <= MAX_EXTRA_SECONDS):
             return "DURATION_MISMATCH", "Decoded length didn't confirm a longer extended mix", ""
         measurements = [analysis]
-        outcome, converted = sync.handle_audio(source, cfg={**sync.config_load(), "keep_lossless_sources": False},
+        outcome, converted = sync.handle_audio(source, cfg={**sync.config_load(), "keep_lossless_sources": True},
                                                 item_name="extended mix candidate", artist=item["artist"],
                                                 title=candidate.filename, uri=link, strict_cutoff=True,
                                                 credits_json=credits_payload(item), analysis=analysis,
@@ -2119,11 +2189,11 @@ def auto_upgrade(item: dict, candidate: Candidate, runner=None):
         if evt['status'] == 'REVIEW_SPECTRUM':
             sync.ensure_tables()
             title = candidate.matched_title or Path(candidate.filename).stem
-            destination = sync.new_download_path(original.parent, candidate.filename.rsplit('.', 1)[0], link)
+            destination = sync.new_download_path(original.parent, f"{item['artist']} - {title}", link)
             audit = dict(source_ref=link, item_name='Extended versions', source_artist=item['artist'],
                          source_title=title, output_file=str(destination), audio_source='soulseek_native',
                          status='REVIEW_SPECTRUM', reason=evt['reason'], spectrum_png=None,
-                         cutoff_hz=evt['cutoff_hz'], credits_json=credits_payload(item))
+                         cutoff_hz=evt['cutoff_hz'], credits_json=credits_payload(item), **timing)
             rank = max(1, max(sync.quality_rank(value) for value in measurements))
             quality = dict(rank=rank, last_resort=rank >= 2, reason=evt['reason'], measurements=measurements)
             path, _, _ = sync.publish_prepared_download(converted, destination, audit, quality, extracted=rank == 3)
@@ -2149,7 +2219,7 @@ def auto_upgrade(item: dict, candidate: Candidate, runner=None):
             temp.unlink(missing_ok=True)
         sync.record(source_ref=link, item_name="extended auto-upgrade", source_artist=item["artist"],
                     source_title=item["title"], source_file=str(converted), output_file=str(original),
-                    credits_json=credits_payload(item),
+                    credits_json=credits_payload(item), audio_source='soulseek_native', **timing,
                     status="EXTENDED_UPGRADED", reason=(f"{item['seconds']:.0f}s -> {meta['duration']:.0f}s; "
                     f"backup: {backup}; Soulseek: {candidate.remote_path}"))
         return "UPGRADED", f"{item['seconds']:.0f}s -> {meta['duration']:.0f}s", str(backup)
@@ -2181,7 +2251,7 @@ def extended_run(path: str | Path | None = None, *, auto=False, limit=0, runner=
             cfg = config_load()
             start = soulseek_setting(cfg, 'soulseek_start_timeout')
             inactive = soulseek_setting(cfg, 'soulseek_inactivity_timeout')
-            for share in candidates:
+            for share in candidate_attempt_order(candidates):
                 if user_unavailable(share):
                     continue
                 if attempts >= MAX_SOURCE_ATTEMPTS:
@@ -2222,7 +2292,8 @@ PASS = {'PASS_BASIC_SCREEN', 'SKIPPED_SOCKSEEK_INDEX', 'EXTENDED_UPGRADED',
         'EXTENDED_DOWNLOADED', 'EXTENDED_EXISTING', 'NORMAL_FALLBACK', 'SOURCE_DOWNLOADED', 'SOURCE_EXISTING'}
 FAILURE = {'DOWNLOAD_FAILED', 'BAD_QUALITY', 'PROCESSING_FAILED', 'MISSING', 'CONFLICT', 'SPECTRUM_REJECTED', 'FAKE_QUALITY_SKIPPED'}
 CHECK_COOLDOWN_DAYS = 14
-COLUMNS = ['playlist', 'type', 'track', 'status', 'details', 'local_file', 'spectrum_png', 'source_playlist_url']
+COLUMNS = ['playlist', 'type', 'track', 'status', 'details', 'local_file', 'spectrum_png', 'source_playlist_url',
+           'audio_source', *DOWNLOAD_TIMING, 'playlist_elapsed_seconds']
 
 
 def ensure_tables():
@@ -2415,6 +2486,25 @@ def approve_quality_review(destination):
     return destination
 
 
+def download_timing(result, started_at, started):
+    return dict(download_started_at=started_at, download_completed_at=timestamp(),
+                download_elapsed_seconds=time.monotonic() - started, **getattr(result, 'transfer_timing', {}))
+
+
+def source_transfer_timing(log):
+    for line in reversed(log.splitlines()):
+        fields = line.split('\t')
+        if len(fields) != 4 or fields[:2] != ['DJ_SYNC_TRANSFER', 'finished']:
+            continue
+        try:
+            seconds, size = float(fields[2]), int(fields[3])
+        except ValueError:
+            continue
+        if math.isfinite(seconds) and seconds > 0 and size > 0:
+            return {'transfer_seconds': seconds, 'avg_transfer_bytes_per_second': size / seconds}
+    return {}
+
+
 def download_playlist_track(playlist, item, source, destination, *, candidate=None, existing=None, runner=None, progress=None,
                             extended_candidate=True, provider='soulseek', review_replacement=False, consider=None):
     """Validate in staging, then publish atomically; never overwrite an untracked file."""
@@ -2456,8 +2546,20 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
                      'YouTube Opus fallback' if provider == 'youtube' else
                      'Extended version' if candidate and extended_candidate else 'Requested normal version')
         emit_event('source', source={'youtube': 'YouTube', 'soundcloud': 'SoundCloud'}.get(provider, 'Soulseek'))
-        res = (run_peer_transfer(cmd, candidate, stage / 'sockseek.log', runner=runner, cfg=cfg, progress=progress)
-               if provider == 'soulseek' else (runner or run_command)(cmd, timeout=900))
+        started_at, started = timestamp(), time.monotonic()
+        if provider == 'soulseek':
+            res = run_peer_transfer(cmd, candidate, stage / 'sockseek.log', runner=runner, cfg=cfg, progress=progress)
+        else:
+            template = 'download:DJ_SYNC_TRANSFER\t%(progress.status)s\t%(progress.elapsed)s\t%(progress.downloaded_bytes)s'
+            cmd[1:1] = ['--newline', '--progress', '--progress-template', template]
+            with tempfile.TemporaryFile(mode='w+b') as log:
+                res = (runner or run_command)(cmd, timeout=900, stdout=log, stderr=subprocess.STDOUT)
+                log.seek(max(0, log.tell() - 65536))
+                tail = log.read().decode('utf-8', errors='replace')
+            res.transfer_timing = source_transfer_timing(tail)
+            if res.returncode and tail.strip():
+                print(tail.strip()[-1000:], file=sys.stderr, flush=True)
+        timing = download_timing(res, started_at, started)
         if res.returncode:
             if extracted:
                 raise RuntimeError(f'{provider.title()} fallback exited with code {res.returncode}')
@@ -2487,6 +2589,7 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
         if len(files) != 1:
             raise RuntimeError('Download did not produce exactly one matching audio file')
         src = files[0]
+        confirm_advertised_artist(item, candidate, src)
         if progress and not extracted:
             progress('VALIDATING', 'Transfer finished; checking audio and duration')
         analysis = analyze_audio(src, cfg=cfg, policy=('extracted' if extracted else
@@ -2522,7 +2625,7 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
             progress('ANALYZING', 'Screening yt-dlp MP3 (no additional re-encoding)' if extracted else
                      'Spectrum screening; converting only if lossless')
         measurements = ([original_analysis] if extracted and originals else []) + [analysis]
-        result, converted = handle_audio(src, cfg={**cfg, 'keep_lossless_sources': False},
+        result, converted = handle_audio(src, cfg={**cfg, 'keep_lossless_sources': True},
                                          item_name=playlist['name'], artist=item['artist'],
                                          title=item['title'], uri=item['uri'], strict_cutoff=True,
                                          youtube_mp3=provider == 'youtube', credits_json=credits_payload(item),
@@ -2550,7 +2653,7 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
                                    .get(provider, 'soulseek_native')),
                      credits_json=credits_payload(item), media_id=source_media_id(item),
                      source_playlist_url=playlist_reference(playlist.get('url')),
-                     custom_playlist_destination=1 if custom else None)
+                     custom_playlist_destination=1 if custom else None, **timing)
         rank = max(quality_rank(result) for result in measurements)
         rank = max(rank, int(quality_status == 'REVIEW_SPECTRUM'))
         quality = dict(rank=rank, last_resort=rank >= 2, reason=quality_reason, measurements=measurements)
@@ -2611,6 +2714,10 @@ def publish_prepared_download(converted, destination, audit, quality, *, extract
         cx.execute('INSERT OR REPLACE INTO published_audio_quality VALUES (?, ?, ?)',
                    (str(destination), quality_identity(destination), json.dumps(quality)))
         cx.execute('DELETE FROM audio_review_queue WHERE destination=?', (str(destination),))
+    if audit.get('download_started_at'):
+        provider = {'youtube_opus_q0': 'YouTube', 'soundcloud_best_q0': 'SoundCloud'}.get(audit['audio_source'], 'Soulseek')
+        emit_event('source', final_filename=destination.name, source=provider,
+                   **{key: audit[key] for key in DOWNLOAD_TIMING if key in audit})
     return destination, 'LAST_RESORT' if quality['last_resort'] else audit['status'], audit['spectrum_png'] or ''
 
 
@@ -2691,8 +2798,12 @@ def replace_review_with_youtube(track):
         {'name': track['playlist']}, {**item, 'seconds': video['seconds']}, video['uri'], destination,
         provider='youtube', existing={'path': destination, 'fingerprint': expected},
         progress=progress, review_replacement=True)
-    emit_event('replacement_finished', path=str(path), fingerprint=expected,
-               state='REVIEW' if quality == 'REVIEW_SPECTRUM' else 'COMPLETED')
+    with db() as cx:
+        audit = cx.execute('SELECT * FROM events WHERE output_file=? ORDER BY id DESC LIMIT 1',
+                           (str(path),)).fetchone()
+    timing = {key: audit[key] for key in DOWNLOAD_TIMING if audit and audit[key] is not None}
+    emit_event('replacement_finished', path=str(path), fingerprint=expected, final_filename=path.name,
+               state='REVIEW' if quality == 'REVIEW_SPECTRUM' else 'COMPLETED', **timing)
     export_report()
 
 
@@ -2792,7 +2903,7 @@ def download_soulseek_candidates(playlist, item, destination, candidates, diagno
                     diagnostics.append(audit['reason'])
                     return result, candidate, ''
                 consider(*recovered)
-        for candidate in candidates:
+        for candidate in candidate_attempt_order(candidates):
             key = (candidate_username(candidate).casefold(), candidate_share(candidate))
             if key in attempted:
                 diagnostics.append('Skipped previously attempted share: ' + candidate_detail(candidate))
@@ -2925,6 +3036,7 @@ class PlaylistTracker:
 
     def __init__(self, entries):
         global EVENT_TRACKER
+        self.started = time.monotonic()
         self.labels = [str(e.get('title') or e.get('track') or e.get('id') or f'Track {i + 1}')
                        for i, e in enumerate(entries)]
         self.states = ['PENDING'] * len(entries)
@@ -2982,6 +3094,7 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
     rows, failures, checks = [], 0, 0
     soundcloud_choices = None
     for number, entry in enumerate(entries, 1):
+        track_started = time.monotonic()
         if playlist.get('_custom_destination'):
             folder = Path(playlist['output_dir'])
             if folder.resolve() != folder or not folder.is_dir():
@@ -3102,6 +3215,7 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
             audit_reason = quality_audit['reason'] if quality_audit else ''
             report_reason = (audit_reason + '; ' + reason if audit_reason and not audit_reason.endswith(reason)
                              else audit_reason or reason)
+            track_elapsed = time.monotonic() - track_started
             record(source_ref=item['uri'], item_name=playlist['name'], source_artist=item['artist'],
                    source_title=item['title'], output_file=str(path),
                    status=quality if quality in ('REVIEW_SPECTRUM', 'BAD_QUALITY') else status,
@@ -3110,11 +3224,13 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                    audio_source=quality_audit['audio_source'] if quality_audit else None,
                    credits_json=credits_payload(item),
                    media_id=source_media_id(item),
+                   track_elapsed_seconds=track_elapsed,
                    source_playlist_url=playlist_reference(playlist.get('url')),
                    spectrum_png=png)
             rows.append({'playlist': playlist['name'], 'type': 'selection', 'track': identity,
                          'status': quality if quality in ('REVIEW_SPECTRUM', 'LAST_RESORT') else status,
-                         'details': report_reason, 'local_file': str(path), 'spectrum_png': png})
+                         'details': report_reason, 'local_file': str(path), 'spectrum_png': png,
+                         'track_elapsed_seconds': track_elapsed})
             replacement = None
             if EVENT_FILE is not None and quality in ('REVIEW_SPECTRUM', 'LAST_RESORT') and quality_audit and quality_audit['audio_source'] != 'youtube_opus_q0':
                 replacement = {'path': str(path), 'fingerprint': fingerprint(path), 'playlist': playlist['name'],
@@ -3123,6 +3239,7 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
             tracker.update(number - 1, 'LAST_RESORT' if quality == 'LAST_RESORT' else 'REVIEW' if quality in ('REVIEW_SPECTRUM', 'BAD_QUALITY') else
                            'EXISTING' if cached else 'FALLBACK' if normal and not from_soundcloud else 'COMPLETED',
                            (report_reason or path.name) if quality in ('REVIEW_SPECTRUM', 'LAST_RESORT') else path.name,
+                           track_elapsed_seconds=track_elapsed,
                            **({'replacement': replacement} if replacement else {}))
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             failures += 1
@@ -3190,6 +3307,7 @@ def single_run(source, *, output_dir=None):
     folder = Path(folder).expanduser().resolve()
     if folder.exists() and not folder.is_dir():
         raise ValueError('Destination is not a folder: ' + str(folder))
+    job_started = time.monotonic()
     print('Single-song destination:', folder, flush=True)
     need_tools('ffmpeg', 'ffprobe', 'yt-dlp')
     ensure_tables()
@@ -3214,6 +3332,9 @@ def single_run(source, *, output_dir=None):
     events = [event for event in events_since(mark) if not event['output_file'] or
               not Path(event['output_file']).resolve().is_relative_to(DATA.resolve())]
     rows.extend(event_report(playlist, events))
+    job_elapsed = time.monotonic() - job_started
+    for row in rows:
+        row['playlist_elapsed_seconds'] = job_elapsed
     export_report()
     print_summary(rows, [code], REPORT_DIR / 'latest_quality_report.csv')
     return 1 if code else 0
@@ -3374,7 +3495,8 @@ def event_report(playlist, events):
              'track': ' - '.join(x for x in (e['source_artist'], e['source_title']) if x)
                       or e['item_name'] or Path(e['output_file'] or e['source_file'] or '').stem,
              'status': e['status'], 'details': e['reason'],
-             'local_file': e['output_file'] or '', 'spectrum_png': e['spectrum_png'] or ''}
+             'local_file': e['output_file'] or '', 'spectrum_png': e['spectrum_png'] or '',
+             **{key: e[key] for key in ('audio_source', *DOWNLOAD_TIMING) if key in e.keys()}}
             for e in events if e['status'] not in ('EXTENDED_UPGRADED', 'EXTENDED_DOWNLOADED',
                                                   'EXTENDED_EXISTING', 'NORMAL_FALLBACK', 'SOURCE_DOWNLOADED', 'SOURCE_EXISTING')]
 
@@ -3414,7 +3536,9 @@ def print_summary(rows, exit_codes, report_path):
     emit_event('summary', accepted=sum(s in ('COMPLETED', 'EXISTING', 'FALLBACK') for s in states) if states else len(successes),
                review=(states.count('REVIEW') + states.count('LAST_RESORT')) if states else len(flagged_audio),
                failed=states.count('FAILED') if states else len(failures),
-               stopped=states.count('STOPPED'), report_path=str(report_path))
+               stopped=states.count('STOPPED'), report_path=str(report_path),
+               playlist_elapsed_seconds=max((r.get('playlist_elapsed_seconds') or 0 for r in rows), default=0)
+               or (time.monotonic() - EVENT_TRACKER.started if EVENT_TRACKER is not None else None))
     print('\n' + '=' * 72)
     print('SMART SYNC COMPLETE — WHAT NEEDS YOUR ATTENTION')
     print('=' * 72)
@@ -3483,6 +3607,7 @@ def smart_run(*, playlists=None, limit=None, auto_upgrade=True, max_extended=0,
     if playlists[0].get('output_dir'):
         print('Destination:', playlists[0]['output_dir'])
     for n, playlist in enumerate(playlists, 1):
+        playlist_started = time.monotonic()
         first_row = len(issues)
         print(f'\n[{n}/{len(playlists)}] {playlist["name"]}', flush=True)
         mark = snapshot_event_id()
@@ -3516,8 +3641,10 @@ def smart_run(*, playlists=None, limit=None, auto_upgrade=True, max_extended=0,
                 issues.append({'playlist': playlist['name'], 'type': 'playlist',
                                'track': 'Playlist coverage', 'status': 'COVERAGE_UNAVAILABLE',
                                'details': str(e), 'local_file': '', 'spectrum_png': ''})
+        playlist_elapsed = time.monotonic() - playlist_started
         for row in issues[first_row:]:
             row['source_playlist_url'] = playlist_reference(playlist['url'])
+            row['playlist_elapsed_seconds'] = playlist_elapsed
         if fatal:
             print('Sockseek aborted or was killed. Stopping sync to avoid repeated crashes.')
             break

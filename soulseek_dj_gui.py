@@ -1,5 +1,6 @@
 """Small Tk frontend for the existing CLI; importing this module needs no display."""
 import json
+from datetime import datetime
 import os
 from pathlib import Path
 import queue
@@ -99,6 +100,9 @@ class JobModel:
                 state = event['state']
                 track.update(state=state, source='YouTube', replacement=None,
                              detail='Replaced with YouTube audio · ' + Path(event['path']).name)
+                for key in ('final_filename', 'download_started_at', 'download_completed_at',
+                            'download_elapsed_seconds', 'avg_transfer_bytes_per_second', 'track_elapsed_seconds'):
+                    track[key] = event.get(key)
                 if state == 'COMPLETED':
                     if 'accepted' in self.summary:
                         self.summary['accepted'] += 1
@@ -395,16 +399,20 @@ class Application:
         ttk.Label(frame, textvariable=self.status, wraplength=850).grid(row=6, column=0, columnspan=3, sticky="w")
         table = ttk.Frame(frame)
         table.grid(row=7, column=0, columnspan=3, sticky="nsew", pady=8)
-        self.tree = ttk.Treeview(table, columns=("song", "state", "source", "details"),
+        self.tree = ttk.Treeview(table, columns=("song", "state", "source", "details", "timing"),
                                  show="headings", selectmode="browse")
         self.tree.bind('<<TreeviewSelect>>', self._update_replace_button)
-        for name, width in (("song", 260), ("state", 245), ("source", 90), ("details", 330)):
+        for name, width in (("song", 210), ("state", 210), ("source", 80), ("details", 205), ("timing", 260)):
             self.tree.heading(name, text=name.title())
             self.tree.column(name, width=width, minwidth=60)
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
+        horizontal = ttk.Scrollbar(table, orient='horizontal', command=self.tree.xview)
+        self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
+        self.tree.grid(row=0, column=0, sticky='nsew')
+        scroll.grid(row=0, column=1, sticky='ns')
+        horizontal.grid(row=1, column=0, sticky='ew')
+        table.rowconfigure(0, weight=1)
+        table.columnconfigure(0, weight=1)
         table_actions = ttk.Frame(frame)
         table_actions.grid(row=8, column=0, columnspan=3, sticky="w")
         self.replace_button = ttk.Button(table_actions, text="Replace with YouTube", command=self.replace_review)
@@ -865,8 +873,25 @@ class Application:
         if events:
             for index, track in self.model.tracks.items():
                 state = track.get('state', 'PENDING')
+                detail = str(track.get('detail', ''))
+                if track.get('final_filename') and track['final_filename'] not in detail:
+                    detail = ' · '.join(filter(None, (track['final_filename'], detail)))
+                timing = []
+                if track.get('download_elapsed_seconds') is not None:
+                    timing.append(f"{track['download_elapsed_seconds']:.0f}s download")
+                if track.get('avg_transfer_bytes_per_second'):
+                    timing.append(f"{track['avg_transfer_bytes_per_second'] / 1048576:.1f} MiB/s")
+                if track.get('download_completed_at'):
+                    try:
+                        start = datetime.fromisoformat(track['download_started_at']).astimezone().strftime('%H:%M:%S')
+                        end = datetime.fromisoformat(track['download_completed_at']).astimezone().strftime('%H:%M:%S')
+                        timing.append(f'{start}–{end}')
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                if track.get('track_elapsed_seconds') is not None:
+                    timing.append(f"{track['track_elapsed_seconds']:.0f}s total")
                 values = (track.get("title", ""), STATE_LABELS.get(state, state),
-                          track.get("source", ""), str(track.get("detail", "")))
+                          track.get("source", ""), detail, ' · '.join(timing))
                 if self.tree.exists(str(index)):
                     self.tree.item(str(index), values=values)
                 else:
@@ -879,6 +904,9 @@ class Application:
             self._states()
             suffix = "" if replacing else self.model.summary.get("report_path", "")
             outcome = 'Finished' if code == 0 else 'Cancelled' if code == 130 else 'Finished with errors; see Details'
+            elapsed = self.model.summary.get('playlist_elapsed_seconds')
+            if elapsed is not None:
+                outcome += f' in {elapsed:.0f}s'
             self.status.set(outcome + ' | ' + self.status.get() + (f" | Report: {suffix}" if suffix else ""))
             if self.closing:
                 self.root.destroy()

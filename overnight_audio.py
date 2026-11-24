@@ -162,6 +162,7 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
             or (candidate.size and incoming.stat().st_size != candidate.size)):
         raise ValueError('Incomplete or unexpected audio file in transfer staging')
     original = check_original(track)
+    sync.confirm_advertised_artist(track['item'], candidate, incoming)
     original_path = Path(track['path'])
     original_hash = digest(original_path)
     quality = sync.analyze_audio(incoming, cfg=cfg, policy='soulseek',

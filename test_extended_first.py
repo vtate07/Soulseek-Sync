@@ -123,7 +123,7 @@ class ExtendedFirstTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sync.playlist_track({"id": "invalid"}, runner=forbidden)
 
-    def test_search_checks_bad_first_good_later_and_ranks_mp3_before_lossless(self):
+    def test_search_checks_bad_first_good_later_and_ranks_credible_lossless_first(self):
         names = ["Artist - Different Tune (Extended Mix).mp3", "Artist - Song (Extended Mix).flac",
                  "Artist - Song (Extended Mix).mp3"]
         text = "\n".join(f"[300s/mp3/320k/44.1kHz] user/Artist/{name} (nec:True, prf:True)" for name in names)
@@ -134,12 +134,12 @@ class ExtendedFirstTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, text, "")
 
         candidates, _ = sync.search_extended_candidates(self.item, runner=runner)
-        self.assertEqual([c.extension for c in candidates], [".mp3", ".flac"])
+        self.assertEqual([c.extension for c in candidates], [".flac", ".mp3"])
         self.assertTrue(all(c.confidence == "STRONG" for c in candidates))
-        self.assertEqual(len(commands), 1)
+        self.assertEqual(len(commands), 3)
         for flag in ("--concurrent-jobs", "--concurrent-searches", "--concurrent-extractors"):
             self.assertEqual(commands[0][commands[0].index(flag) + 1], "1")
-        self.assertEqual(commands[0][commands[0].index("--pref-format") + 1], "mp3")
+        self.assertIn("flac", commands[0][commands[0].index("--pref-format") + 1].split(','))
         self.assertIn("--length-tol=-1", commands[0])
         self.assertNotIn("-1", commands[0])
 
@@ -148,14 +148,16 @@ class ExtendedFirstTests(unittest.TestCase):
         commands = []
 
         def runner(cmd, **kwargs):
-            name = outputs[len(commands)]
             commands.append(cmd)
+            if len(commands) > len(outputs):
+                return subprocess.CompletedProcess(cmd, 0, '[]', '')
+            name = outputs[len(commands) - 1]
             rows = [{"User": {"Username": f"peer{len(commands)}", "HasFreeUploadSlot": len(commands) > 1},
                      "File": {"Filename": f"Artist/{name}", "Length": 300}}]
             return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
 
         candidates, _ = sync.search_extended_candidates(self.item, runner=runner)
-        self.assertEqual(len(commands), 2)
+        self.assertEqual(len(commands), 3)
         self.assertEqual(candidates[0].extension, ".mp3")
 
     def test_structured_results_expose_quality_and_pin_encoded_exact_share(self):

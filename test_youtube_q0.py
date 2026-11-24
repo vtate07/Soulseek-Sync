@@ -85,7 +85,9 @@ class YouTubeQ0Tests(unittest.TestCase):
         stage = Path(cmd[cmd.index("-o") + 1]).parent
         self.assertEqual(stage.parent, sync.DATA)
         self.assertTrue(stage.name.startswith("playlist-track-"))
-        self.assertEqual(cmd, ["yt-dlp", "--ignore-config", "--no-playlist", "--no-warnings",
+        self.assertEqual(cmd[1:4], ["--newline", "--progress", "--progress-template"])
+        self.assertTrue(cmd[4].startswith("download:DJ_SYNC_TRANSFER"))
+        self.assertEqual([cmd[0], *cmd[5:]], ["yt-dlp", "--ignore-config", "--no-playlist", "--no-warnings",
             "-f", "bestaudio[acodec=opus]", "-x", "--audio-format", "mp3",
             "--audio-quality", "0", "--keep-video", "-o",
             str(stage / "%(title)s.%(ext)s"), self.item["uri"]])
@@ -94,7 +96,9 @@ class YouTubeQ0Tests(unittest.TestCase):
     def runner(self, cmd, **kwargs):
         self.commands.append(cmd)
         stage = self.assert_command(cmd)
-        self.assertEqual(kwargs, {"timeout": 900})
+        self.assertEqual(kwargs["timeout"], 900)
+        self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
+        kwargs["stdout"].write(b"DJ_SYNC_TRANSFER\tfinished\t2.0\t1000000\n")
         (stage / "Offline.opus").write_bytes(b"retained Opus")
         (stage / "Offline.mp3").write_bytes(self.staged_bytes)
         return subprocess.CompletedProcess(cmd, 0)
@@ -138,6 +142,7 @@ class YouTubeQ0Tests(unittest.TestCase):
                                (str(destination),)).fetchone()
         self.assertEqual(event["audio_source"], "youtube_opus_q0")
         self.assertEqual(event["cutoff_hz"], 20000)
+        self.assertEqual(event["avg_transfer_bytes_per_second"], 500000)
         self.assert_clean()
 
     def reviewed_download(self):

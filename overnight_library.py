@@ -230,6 +230,7 @@ def _record(track, action, *, replacing):
                         media_id=item.get('media_id'), credits_json=sync.credits_payload(item),
                         status='PASS_BASIC_SCREEN', reason=reason, input_codec=meta['codec'],
                         input_bitrate=round(meta['kbps']), cutoff_hz=meta['cutoff_hz'],
-                        audio_source=UPGRADE if replacing else YOUTUBE)
+                        audio_source=UPGRADE if replacing else YOUTUBE,
+                        **(verified.get('timing', {}) if replacing else {}))
             db.execute('UPDATE playlist_selections SET fingerprint=? WHERE output_file=? AND fingerprint=?',
                        (current, str(original), action['previous']))
