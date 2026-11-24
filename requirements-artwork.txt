@@ -1,0 +1,5 @@
+# APIC serialization and read-only FLAC artwork inspection.
+mutagen==1.48.1; python_version >= "3.10"
+mutagen==1.47.0; python_version < "3.10"
+# Native Tk file drop support, including macOS arm64 with Tcl 9.
+tkinterdnd2==0.7.0

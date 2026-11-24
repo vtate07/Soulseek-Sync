@@ -13,6 +13,7 @@ import time
 from urllib.error import HTTPError
 
 import artwork_discovery as discovery
+import licensed_release_art
 from youtube_api import AuthorizationError, QuotaError, UpdaterCancelled, YouTubeAPIError
 
 
@@ -211,6 +212,8 @@ class ArtworkSearch:
         return result
 
     def preview(self, cover, cancelled, trace):
+        if cover.scope == 'publisher':
+            return discovery.release_image(cover.reference)[1]
         if cover.source != discovery.CATALOG:
             return discovery.local_image(cover.reference)[1]
         key = cover.reference, cover.artwork_id
@@ -237,7 +240,7 @@ class ArtworkSearch:
         trace('Cover Art Archive', discovery.artwork_url(cover, thumbnail=True), 'Cached preview')
         return cached
 
-    def lookup(self, track, hint, cancelled, *, progress=lambda source: None, extra_local=()):
+    def lookup(self, track, hint, cancelled, *, progress=lambda source: None, extra_local=(), selected=False):
         result = Lookup()
 
         def trace(source, query, status):
@@ -261,7 +264,7 @@ class ArtworkSearch:
             except (OSError, ValueError) as exc:
                 issue(SourceError(cover.source, f'Image download or decoding error: {exc}', retryable=True))
 
-        local = discovery.local_cover(track)
+        local = None if selected else discovery.local_cover(track)
         for cover in [local, *extra_local]:
             if cover:
                 add(cover)
@@ -271,6 +274,11 @@ class ArtworkSearch:
         except SourceError as exc:
             issue(exc)
         result.editions = editions
+        if selected and hint:
+            editions = [edition for edition in editions
+                        if discovery.normalize(edition.title) == discovery.normalize(hint)]
+        if selected and discovery.RELEASE_ID.fullmatch(track.release_id):
+            editions = [edition for edition in editions if edition.id == track.release_id]
         checked_groups = set()
         for edition in editions[:4]:
             if cancelled.is_set():
@@ -292,7 +300,16 @@ class ArtworkSearch:
                     issue(exc)
             if len(result.candidates) >= 3:
                 break
-        result.candidates.sort(key=lambda proposal: proposal[0].confidence != 'High')
+        if selected and not result.candidates and editions:
+            try:
+                for cover in licensed_release_art.candidates(editions[0], read, cancelled):
+                    add(cover)
+            except SourceError as exc:
+                issue(exc)
+        if selected:
+            result.candidates.sort(key=lambda proposal: proposal[0].source != discovery.CATALOG)
+        else:
+            result.candidates.sort(key=lambda proposal: proposal[0].confidence != 'High')
         if result.candidates:
             result.status = 'Matching artwork found'
         elif editions:
@@ -300,6 +317,29 @@ class ArtworkSearch:
         if not result.candidates and result.issues:
             result.status = ('Temporary lookup failure' if result.retryable else 'Source error')
         return result
+
+    def lookup_video(self, selection, library, cancelled):
+        track = selection.track
+        hint = selection.album
+        # When the video only identifies a recording, use the single or the
+        # independently tagged release, rather than a compilation fallback.
+        if (not hint and not discovery.RELEASE_ID.fullmatch(track.release_id)
+                and not discovery.valid_barcode(track.barcode)):
+            hint = discovery.version_identity(track.title)[0]
+        donor_album = hint or track.album
+        donors = (*discovery.associated_flacs(track), *library)
+        matching = []
+        for cover in discovery.related_local_covers(track, donors):
+            donor = next(item for item in donors if str(item.path) == cover.reference)
+            if track.release_id and donor.release_id and donor.release_id != track.release_id:
+                continue
+            if track.barcode and donor.barcode and donor.barcode != track.barcode:
+                continue
+            same_id = bool((track.release_id and track.release_id == donor.release_id)
+                           or (track.barcode and track.barcode == donor.barcode))
+            if same_id or (donor_album and discovery.normalize(donor.album) == discovery.normalize(donor_album)):
+                matching.append(cover)
+        return self.lookup(track, hint, cancelled, extra_local=matching[:3], selected=True)
 
     def batch(self, tracks, *, key, cancelled, youtube_session, deliver, progress=lambda index, source: None,
               youtube_enabled=False, local_art=()):

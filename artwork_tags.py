@@ -1,6 +1,7 @@
 """Read and replace front-cover frames without rewriting audio or other tags."""
 
 from dataclasses import dataclass
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from dj_sync_runtime import run_command
 MAX_TAG = 32 * 1024 * 1024
 MAX_IMAGE = 10 * 1024 * 1024
 ENCODINGS = ('latin1', 'utf-16', 'utf-16-be', 'utf-8')
+TIFF_HEADERS = (b'II*\0', b'MM\0*', b'II+\0', b'MM\0+')
 TEXT_FIELDS = {
     b'TP1': 'artist', b'TPE1': 'artist', b'TT2': 'title', b'TIT2': 'title',
     b'TAL': 'album', b'TALB': 'album', b'TPB': 'label', b'TPUB': 'label',
@@ -36,6 +38,8 @@ class Track:
     has_cover: bool
     release_id: str = ''
     source_url: str = ''
+    source_file: str = ''
+    barcode: str = ''
 
 
 def _size(data, syncsafe):
@@ -130,6 +134,8 @@ def inspect_track(path):
             desc, _, value = data[1:].decode(ENCODINGS[data[0]], errors='replace').partition('\0')
             if desc.strip().casefold() in ('musicbrainz album id', 'musicbrainz release id'):
                 fields['release_id'] = value.strip('\0 ').lower()
+            elif desc.strip().casefold() in ('barcode', 'ean', 'upc'):
+                fields['barcode'] = value.strip('\0 ')
         if name and data and data[0] < len(ENCODINGS) and (len(header) == 6 or not header[-1]):
             value = data[1:].decode(ENCODINGS[data[0]], errors='replace').split('\0')[0].strip()
             if value:
@@ -139,7 +145,8 @@ def inspect_track(path):
         raise ValueError('MP3 changed during the scan')
     return Track(path, identity, fields.get('artist') or artist, fields.get('title') or title,
                  fields.get('album', ''), fields.get('label', ''), fields.get('isrc', ''),
-                 any(pic and pic[1] for pic in pictures), fields.get('release_id', ''))
+                 any(pic and pic[1] for pic in pictures), fields.get('release_id', ''),
+                 barcode=fields.get('barcode', ''))
 
 
 def enrich_tracks(tracks, database):
@@ -147,25 +154,34 @@ def enrich_tracks(tracks, database):
     if not database or not Path(database).is_file():
         return
     by_path = {str(track.path): track for track in tracks}
+    seen = set()
     try:
         with closing(sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
+            columns = {column[1] for column in db.execute('PRAGMA table_info(events)')}
+            source_column = 'source_file' if 'source_file' in columns else 'NULL AS source_file'
             for row in db.execute(
-                'SELECT output_file,source_artist,source_title,source_ref FROM events '
+                f'SELECT output_file,source_artist,source_title,source_ref,{source_column} FROM events '
                 "WHERE output_file IS NOT NULL AND status IN ('PASS_BASIC_SCREEN','REVIEW_SPECTRUM',"
                 "'EXTENDED_UPGRADED','EXTENDED_DOWNLOADED','NORMAL_FALLBACK','EXTENDED_EXISTING') ORDER BY id DESC"
             ):
-                path, artist, title, url = row
-                track = by_path.pop(path, None)
+                path, artist, title, url, source_file = row
+                track = by_path.get(path)
                 if not track:
                     continue
-                stem_artist, stem_title = filename_credits(track.path)
-                if artist and (not track.artist or track.artist == stem_artist):
-                    track.artist = artist
-                # The filename may carry a version the download's source title
-                # omitted. Keep that version evidence.
-                if title and (not track.title or track.title == stem_title and not stem_artist):
-                    track.title = title
-                track.source_url = url or ''
+                if path not in seen:
+                    seen.add(path)
+                    stem_artist, stem_title = filename_credits(track.path)
+                    if artist and (not track.artist or track.artist == stem_artist):
+                        track.artist = artist
+                    # Keep the filename's mix/version evidence.
+                    if title and (not track.title or track.title == stem_title and not stem_artist):
+                        track.title = title
+                    track.source_url = url or ''
+                if source_file:
+                    source = Path(source_file).expanduser()
+                    if source.suffix.lower() == '.flac' and source.is_file() and not source.is_symlink():
+                        track.source_file = str(source)
+                        by_path.pop(path)
                 if not by_path:
                     break
     except sqlite3.Error:
@@ -194,12 +210,21 @@ def image_preview(data, *, fit=True):
         return b''
     if len(data) > MAX_IMAGE:
         raise ValueError('Image exceeds the 10 MiB limit')
-    args = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-max_pixels', '25000000',
-            '-f', 'image2pipe', '-i', 'pipe:0', '-frames:v', '1']
+    output = ['-frames:v', '1']
     if fit:
-        args += ['-vf', "scale='min(225,iw)':'min(225,ih)':force_original_aspect_ratio=decrease"]
-    result = run_command(args + ['-c:v', 'png', '-f', 'image2pipe', 'pipe:1'],
-                         input=data, capture_output=True, timeout=15)
+        output += ['-vf', "scale='min(225,iw)':'min(225,ih)':force_original_aspect_ratio=decrease"]
+    output += ['-c:v', 'png', '-f', 'image2pipe', 'pipe:1']
+    ffmpeg = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-max_pixels', '25000000']
+    if data[:4] in TIFF_HEADERS:
+        # TIFF can reference offsets throughout the stream and needs a seekable input.
+        with tempfile.TemporaryDirectory(prefix='dj-tiff-') as folder:
+            source = Path(folder) / 'cover.tiff'
+            source.write_bytes(data)
+            result = run_command(ffmpeg + ['-f', 'tiff_pipe', '-i', str(source)] + output,
+                                 capture_output=True, timeout=15)
+    else:
+        result = run_command(ffmpeg + ['-f', 'image2pipe', '-i', 'pipe:0'] + output,
+                             input=data, capture_output=True, timeout=15)
     if result.returncode or not result.stdout.startswith(b'\x89PNG\r\n\x1a\n'):
         raise ValueError('Could not read the image')
     return result.stdout
@@ -217,12 +242,65 @@ def proposed_image(data):
     return data, image_preview(data)
 
 
+def clipboard_image(data):
+    """Decode native clipboard TIFF and verify the JPEG or PNG to be embedded."""
+    if data[:4] in TIFF_HEADERS:
+        data = image_preview(data, fit=False)
+    return proposed_image(data)
+
+
+def read_flac(path):
+    from mutagen.flac import FLAC, error
+
+    try:
+        return FLAC(path)
+    except error as exc:
+        raise ValueError(f'Unable to read FLAC metadata: {exc}') from exc
+
+
+def flac_picture(flac):
+    return next((picture.data for picture in flac.pictures if picture.type == 3 and
+                 len(picture.data) <= MAX_IMAGE and _image_format(picture.data)), b'')
+
+
+def inspect_flac(path):
+    flac = read_flac(path)
+
+    def text(field):
+        return next(iter(flac.get(field, ())), '')
+
+    return Track(path, quality_identity(path), ' & '.join(flac.get('artist', ())), text('title'),
+                 text('album'), text('label') or text('publisher'), text('isrc'), bool(flac_picture(flac)),
+                 text('musicbrainz_albumid'), barcode=text('barcode'))
+
+
+def mutagen_cover_frame(image, version):
+    from mutagen.id3 import APIC, ID3, error
+
+    # Let Mutagen serialize the new frame in isolation. Resaving the whole tag
+    # could translate text frames or drop metadata that it does not recognize.
+    fmt, mime = _image_format(image)
+    tag = ID3()
+    tag.add(APIC(encoding=0, mime=mime.decode('ascii'), type=3, desc='DJ Sync cover', data=image))
+    buffer = BytesIO()
+    try:
+        tag.save(buffer, v1=0, v2_version=max(3, version), padding=lambda _: 0)
+    except error as exc:
+        raise ValueError(f'Mutagen could not encode the front cover: {exc}') from exc
+    buffer.seek(0)
+    _, _, [(_, header, payload)] = _read_tag(buffer)
+    if version == 2:
+        # Mutagen writes APIC in v2.3/v2.4. Preserve v2.2's equivalent PIC.
+        payload = payload[:1] + fmt + payload[2 + len(mime):]
+        header = b'PIC' + _size_bytes(len(payload), False, 3)
+    return header, payload
+
+
 def replace_cover(track, image, *, backup_dir=None):
     """Atomically publish the approved image with all other file bytes intact."""
-    kind = _image_format(image)
-    if not kind or len(image) > MAX_IMAGE:
+    if not _image_format(image) or len(image) > MAX_IMAGE:
         raise ValueError('Replacement must be a JPEG or PNG within 10 MiB')
-    image_preview(image)
+    thumbnail = image_preview(image)
     path = track.path
 
     def check_identity():
@@ -247,11 +325,7 @@ def replace_cover(track, image, *, backup_dir=None):
                 if picture and picture[0] == front_type:
                     continue
                 kept.extend(frame[1:])
-            fmt, mime = kind
-            frame_id = b'PIC' if version == 2 else b'APIC'
-            payload = b'\0' + (fmt if version == 2 else mime + b'\0') + b'\x03\0' + image
-            size = _size_bytes(len(payload), version == 4, 3 if version == 2 else 4)
-            kept.extend((frame_id + size + (b'' if version == 2 else b'\0\0'), payload))
+            kept.extend(mutagen_cover_frame(image, version))
             size = sum(map(len, kept))
             padding = max(0, end - 10 - size)
             if size + padding > MAX_TAG:
@@ -284,5 +358,6 @@ def replace_cover(track, image, *, backup_dir=None):
                 stage.rename(stage.with_name('tags-' + stage.name.removeprefix('.tags-')))
         check_identity()
         pending.replace(path)
+        return thumbnail
     finally:
         pending.unlink(missing_ok=True)

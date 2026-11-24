@@ -26,6 +26,15 @@ else
     "$PYTHON" -m pip install -r "$PROJECT_DIR/requirements-youtube.txt" || exit $?
   fi
 fi
+if ! "$PYTHON" -c 'import mutagen, tkinterdnd2' >/dev/null 2>&1; then
+    echo "Installing artwork and image-drop support…"
+    if [ "$PYTHON" != "$PROJECT_DIR/.venv/bin/python" ]; then
+        "$PYTHON" -m venv "$PROJECT_DIR/.venv" || exit $?
+        PYTHON="$PROJECT_DIR/.venv/bin/python"
+        "$PYTHON" -m pip install -r "$PROJECT_DIR/requirements-youtube.txt" || exit $?
+    fi
+    "$PYTHON" -m pip install -r "$PROJECT_DIR/requirements-artwork.txt" || exit $?
+fi
 "$PYTHON" "$SCRIPT"
 exit_code=$?
 if [[ "$exit_code" -ne 0 ]]; then

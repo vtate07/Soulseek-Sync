@@ -11,6 +11,7 @@ import subprocess
 import threading
 import webbrowser
 
+import artwork_clipboard as clipboard
 import artwork_discovery as discovery
 from artwork_search import ArtworkSearch, Lookup
 import artwork_tags as tags
@@ -31,6 +32,7 @@ class Review:
     scan_proposals: list = field(default_factory=list)
     videos: list = field(default_factory=list)
     manual_videos: dict = field(default_factory=dict)
+    video_proposals: dict = field(default_factory=dict)
     reference: discovery.Video | None = None
     terms: str = ''
     revision: int = 0
@@ -104,6 +106,7 @@ class ArtworkReview:
         self.thumbnails = {}
         self.row_images = {}
         self.gallery_images = {}
+        self.copy_menu = tk.Menu(self.window, tearoff=False)
         self.results = queue.Queue()
         self.scanning = False
         self.busy_write = False
@@ -155,6 +158,10 @@ class ArtworkReview:
         self.track_list.configure(yscrollcommand=scroll.set)
         self.track_list.bind('<<TreeviewSelect>>', self.select_track)
         self.track_list.bind('<Button-1>', self.toggle_row_check, add='+')
+        self.track_list.bind('<Button-2>', self.copy_row_menu)
+        self.track_list.bind('<Button-3>', self.copy_row_menu)
+        self.track_list.bind('<Control-Button-1>', self.copy_row_menu)
+
         controls = ttk.Frame(left)
         controls.pack(fill='x', pady=(6, 0))
         self.update_button = self.button(controls, 'Update Selected Covers (0)', self.update_covers)
@@ -194,17 +201,39 @@ class ArtworkReview:
         self.window.bind('<Button-4>', self.gallery_wheel, add='+')
         self.window.bind('<Button-5>', self.gallery_wheel, add='+')
 
-        cover_bar = ttk.Frame(right)
-        cover_bar.pack(fill='x', pady=(6, 0))
+        cover_panel = ttk.Frame(right)
+        cover_panel.pack(fill='x', pady=(6, 0))
+        self.proposed_preview = ttk.Label(cover_panel, text='Proposed cover', anchor='center')
+        self.proposed_preview.pack(side='left', fill='y', padx=(0, 10))
+        self.proposed_photo = None
+        self.proposed_preview.bind('<Button-2>', self.copy_proposal_menu)
+        self.proposed_preview.bind('<Button-3>', self.copy_proposal_menu)
+        self.proposed_preview.bind('<Control-Button-1>', self.copy_proposal_menu)
+        cover_bar = ttk.Frame(cover_panel)
+        cover_bar.pack(side='left', fill='x', expand=True)
         self.use_button = ttk.Button(cover_bar, text='Use Selected Cover', command=self.use_selected_cover)
         self.use_button.grid(row=0, column=0, sticky='w', padx=(0, 5))
+        self.copy_button = ttk.Button(cover_bar, text='Copy Image', command=self.copy_image)
+        self.copy_button.grid(row=1, column=2, sticky='w', padx=(0, 5))
         for label, command, cell in (
-                ('Try Another Candidate', self.next_candidate, (0, 1)),
+                ('Paste Image', self.paste_image, (0, 1)),
+                ('Try Another Candidate', self.next_candidate, (0, 2)),
                 ('Choose Local Image…', self.choose_image, (1, 0)),
                 ('Use Image URL…', self.choose_image_url, (1, 1))):
             ttk.Button(cover_bar, text=label, command=command).grid(row=cell[0], column=cell[1],
                                                                    sticky='w', padx=(0, 5), pady=2)
+        drop_label = ttk.Label(cover_bar, text='Drop a JPEG or PNG here')
+        try:
+            clipboard.enable_drop(cover_panel, self.drop_image)
+            clipboard.enable_drop(self.proposed_preview, self.drop_image)
+            clipboard.enable_drop(drop_label, self.drop_image)
+            drop_label.grid(row=2, column=0, columnspan=3, sticky='w')
+        except (ImportError, RuntimeError, tk.TclError):
+            pass
+        if self.window.tk.call('tk', 'windowingsystem') == 'aqua':
+            self.window.bind('<Command-v>', self.paste_shortcut, add='+')
         ttk.Label(right, textvariable=self.cover_status, wraplength=620).pack(anchor='w', pady=(4, 0))
+        ttk.Label(right, text='Use images you have permission to embed.').pack(anchor='w')
         self.controls()
         self.window.after(40, self.poll)
 
@@ -244,8 +273,7 @@ class ArtworkReview:
             pending_videos = len(self.video_queue) + bool(self.video_running)
             tail = f' · {pending_videos} YouTube lookups pending' if pending_videos else ''
             self.video_status.set(self.current.video_state + tail)
-        self.use_button.configure(text='Replace Cover' if self.current and self.current.track.has_cover
-                                  else 'Use Selected Cover')
+        state(self.copy_button, self.current and self.current.proposal and not self.busy_write)
 
     def choose_folder(self, *, initial=None):
         if self.busy_write:
@@ -422,7 +450,7 @@ class ArtworkReview:
         self.canvas.yview_moveto(0)
         self.heading.set(f'{row.track.artist} — {row.track.title}' if row else 'Select a track')
         self.video_status.set(row.video_state if row else '')
-        self.cover_status.set(self.cover_line(row))
+        self.refresh_proposal(row)
         self.controls()
         if not row:
             return
@@ -625,7 +653,7 @@ class ArtworkReview:
             return row.cover_state or 'Finding release artwork…'
         if row.proposal:
             cover = row.proposal[0]
-            return f'{cover.release} · {cover.source}' if cover else 'Manually selected image'
+            return ' · '.join(filter(None, (cover.release, cover.source)))
         return row.cover_state or 'Select a video or choose a cover image.'
 
     def choose_reference(self, video, *, row=None):
@@ -638,18 +666,13 @@ class ArtworkReview:
         row.proposal = None
         row.outcome = ''
         row.included = True
-        exact, _ = discovery.match_hint(row.track, video)
-        # A verified title/artist or a plausible title the user selected can
-        # start discovery. Only the local track's validated release is embeddable.
-        hint = discovery.release_hint(row.track, video, use_local_album=False) if exact else ''
-        if exact and hint and row.scan_proposals:
-            choices = [p for p in row.scan_proposals if discovery.normalize(p[0].release) == discovery.normalize(hint)]
-            if choices:
-                self.set_proposal(row, choices[0])
-                if row is self.current:
-                    self.show_current()
-                return
-        if not exact:
+        selection = discovery.selected_release(row.track, video)
+        if video.id in row.video_proposals:
+            self.set_proposal(row, row.video_proposals[video.id])
+            if row is self.current:
+                self.show_current()
+            return
+        if not selection:
             row.cover_pending = False
             row.cover_state = 'This video does not verify the same recording or mix. Choose a permitted image or another result.'
             self.update_row(row)
@@ -662,8 +685,10 @@ class ArtworkReview:
         if row is self.current:
             self.show_current()
         token = self.cancel_folder
+        if self.video_cancel.is_set():
+            self.video_cancel = threading.Event()
         consent = self.video_cancel
-        track = row.track
+        library = tuple(item.track for item in self.rows if item.track.has_cover)
 
         def finish(result):
             if token.is_set() or consent.is_set() or row.cover_revision != revision:
@@ -671,35 +696,101 @@ class ArtworkReview:
             row.cover_pending = False
             if isinstance(result, Lookup):
                 row.lookup = result
-                candidates = result.candidates
-                if hint:
-                    candidates = [p for p in candidates if discovery.normalize(p[0].release) == discovery.normalize(hint)]
-                else:
-                    release = discovery.normalize(discovery.video_title(track, video)[0])
-                    candidates = [p for p in candidates if discovery.normalize(p[0].release) == release]
-                if candidates:
-                    row.scan_proposals = candidates
-                    self.set_proposal(row, candidates[0])
+                if result.candidates:
+                    row.video_proposals[video.id] = result.candidates[0]
+                    self.set_proposal(row, result.candidates[0])
                     return
                 detail = next((message for _, message, _ in result.issues), '')
+                status = 'Release artwork lookup failed.' if detail else 'No matching release cover found.'
             else:
                 detail = str(result)
-            row.cover_state = 'No verified release image available. The YouTube thumbnail is a reference. Choose a local image or permitted image URL.'
+                status = 'Release artwork lookup failed.'
+            row.cover_state = (status + ' Paste, drop, or choose an image you have permission to use.')
             if detail:
                 row.cover_state += ' ' + detail
             self.update_row(row)
             if row is self.current:
-                self.cover_status.set(self.cover_line(row))
+                self.refresh_proposal(row)
             self.controls()
-        self.work(lambda: self.search.lookup(track, hint, consent), finish, finish)
+
+        self.work(lambda: self.search.lookup_video(selection, library, consent), finish, finish)
 
     def set_proposal(self, row, proposal):
         row.proposal = proposal
         row.cover_pending = False
         self.update_row(row)
         if row is self.current:
-            self.cover_status.set(self.cover_line(row))
+            self.refresh_proposal(row)
         self.controls()
+
+    def refresh_proposal(self, row):
+        self.cover_status.set(self.cover_line(row))
+        self.proposed_photo = self.photo(row.proposal[1], size=82) if row and row.proposal else None
+        self.proposed_preview.configure(image=self.proposed_photo or '',
+                                        text='' if self.proposed_photo else 'Proposed cover')
+
+    @staticmethod
+    def read_proposal(proposal):
+        cover, shown, *manual = proposal
+        return manual[0] if manual else discovery.proposal_image(cover, shown=shown)
+
+    def copy_image(self, row=None, *, existing=False):
+        row = row or self.current
+        if not row or (not row.track.has_cover if existing else not row.proposal):
+            return
+        track, proposal = row.track, row.proposal
+
+        def copy():
+            data = tags.existing_image(track) if existing else self.read_proposal(proposal)
+            clipboard.copy_image(data)
+
+        self.work(copy, lambda _: self.cover_status.set('Image copied to the clipboard.'), self.cover_status.set)
+
+    def copy_row_menu(self, event):
+        row = self.by_path.get(self.track_list.identify_row(event.y))
+        if row and (row.track.has_cover or row.proposal):
+            items = []
+            if row.track.has_cover:
+                items.append(('Copy Current Cover', lambda: self.copy_image(row, existing=True)))
+            if row.proposal:
+                items.append(('Copy Proposed Cover', lambda: self.copy_image(row)))
+            return self.show_copy_menu(event, items)
+        return None
+
+    def copy_proposal_menu(self, event):
+        if self.current and self.current.proposal:
+            return self.show_copy_menu(event, [('Copy Image', self.copy_image)])
+        return None
+
+    def show_copy_menu(self, event, items):
+        menu = self.copy_menu
+        menu.delete(0, 'end')
+        for label, command in items:
+            menu.add_command(label=label, command=command)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return 'break'
+
+    def paste_shortcut(self, event):
+        if event.widget.winfo_class() in ('Entry', 'TEntry', 'TCombobox', 'Text', 'Spinbox', 'TSpinbox'):
+            return None
+        self.paste_image()
+        return 'break'
+
+    def paste_image(self):
+        if self.current and not self.busy_write:
+            self.manual_image(clipboard.paste_image, 'Clipboard image')
+
+    def drop_image(self, paths):
+        if not self.current or self.busy_write:
+            return False
+        if len(paths) != 1 or Path(paths[0]).suffix.lower() not in ('.jpg', '.jpeg', '.png'):
+            self.cover_status.set('Drop one JPEG or PNG file for the selected track.')
+            return False
+        self.manual_image(lambda: tags.local_image(paths[0]), 'Dropped image')
+        return True
 
     def next_candidate(self):
         row = self.current
@@ -723,7 +814,7 @@ class ArtworkReview:
             path = self.app.filedialog.askopenfilename(parent=self.window,
                         filetypes=[('Cover images', '*.jpg *.jpeg *.png')])
             if path:
-                self.manual_image(lambda: tags.local_image(path))
+                self.manual_image(lambda: tags.local_image(path), 'Local image')
 
     def choose_image_url(self):
         from tkinter import simpledialog
@@ -731,9 +822,9 @@ class ArtworkReview:
             url = simpledialog.askstring('Permitted Release Image',
                 'Enter a direct HTTPS image URL you have permission to embed.', parent=self.window)
             if url and url.strip():
-                self.manual_image(lambda: discovery.release_image(url.strip()))
+                self.manual_image(lambda: discovery.release_image(url.strip()), 'Authorized image URL')
 
-    def manual_image(self, read):
+    def manual_image(self, read, source):
         row = self.current
         row.cover_revision += 1
         revision = row.cover_revision
@@ -749,7 +840,8 @@ class ArtworkReview:
             if isinstance(result, tuple):
                 row.included = True
                 row.outcome = ''
-                self.set_proposal(row, (None, result[1], result[0]))
+                cover = discovery.Cover('', source, '', '', '')
+                self.set_proposal(row, (cover, result[1], result[0]))
             else:
                 row.cover_state = result
                 if row is self.current:
@@ -761,9 +853,8 @@ class ArtworkReview:
         row = self.current
         if not row or self.busy_write:
             return
-        if row.proposal:
-            self.include(True, [row])
-            self.cover_status.set('Queued. Apply with Update Selected Covers.')
+        if row.proposal and not row.cover_pending:
+            self.save_covers([row])
 
     def schedule_videos(self, rows):
         if self.video_cancel.is_set():
@@ -851,10 +942,13 @@ class ArtworkReview:
                            getattr(self.app, 'filename_window', None))))
 
     def update_covers(self):
+        self.save_covers([row for row in self.rows if row.queued and not row.cover_pending])
+
+    def save_covers(self, rows):
         if not self.writable():
             self.status.set('Wait for the active library job before updating covers.')
             return
-        choices = [(row, row.track, row.proposal) for row in self.rows if row.queued]
+        choices = [(row, row.track, row.proposal) for row in rows]
         if not choices:
             return
         self.busy_write = True
@@ -864,18 +958,12 @@ class ArtworkReview:
         def save():
             updated, errors = [], []
             for row, track, proposal in choices:
-                cover, shown, *manual = proposal
                 try:
-                    if manual:
-                        image = manual[0]
-                    elif cover.source == discovery.CATALOG:
-                        image = discovery.catalog_artwork(cover, preview=False)
-                    else:
-                        image, preview = discovery.local_image(cover.reference)
-                        if preview != shown:
-                            raise ValueError('The selected image changed. Review it again.')
-                    tags.replace_cover(track, image, backup_dir=self.art_dir / 'Backups')
-                    updated.append((row, tags.inspect_track(track.path), shown))
+                    image = self.read_proposal(proposal)
+                    thumbnail = tags.replace_cover(track, image, backup_dir=self.art_dir / 'Backups')
+                    verified = tags.inspect_track(track.path)
+                    verified.source_file, verified.source_url = track.source_file, track.source_url
+                    updated.append((row, verified, thumbnail))
                 except (OSError, ValueError, RuntimeError) as exc:
                     errors.append(f'{track.path.name} · {exc}')
             return updated, errors
@@ -888,7 +976,7 @@ class ArtworkReview:
                 row.proposal = None
                 row.outcome = 'Approved'
             self.refresh_list()
-            self.cover_status.set(self.cover_line(self.current))
+            self.refresh_proposal(self.current)
             self.status.set(f'{len(updated)} cover(s) updated · {len(errors)} failed')
             if errors:
                 self.app.messagebox.showerror('Artwork update', '\n'.join(errors[:15]), parent=self.window)

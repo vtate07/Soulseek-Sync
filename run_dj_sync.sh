@@ -16,4 +16,13 @@ if ! "$PYTHON" -c 'import google_auth_oauthlib.flow' >/dev/null 2>&1; then
         "$PYTHON" -m pip install -r "$SCRIPT_DIR/requirements-youtube.txt" || exit $?
     fi
 fi
+if ! "$PYTHON" -c 'import mutagen, tkinterdnd2' >/dev/null 2>&1; then
+    echo "Installing artwork and image-drop support…"
+    if [ "$PYTHON" != "$SCRIPT_DIR/.venv/bin/python" ]; then
+        "$PYTHON" -m venv "$SCRIPT_DIR/.venv" || exit $?
+        PYTHON="$SCRIPT_DIR/.venv/bin/python"
+        "$PYTHON" -m pip install -r "$SCRIPT_DIR/requirements-youtube.txt" || exit $?
+    fi
+    "$PYTHON" -m pip install -r "$SCRIPT_DIR/requirements-artwork.txt" || exit $?
+fi
 exec "$PYTHON" "$SCRIPT_DIR/soulseek_dj_gui.py" "$@"
