@@ -297,6 +297,7 @@ class Application:
         self.closing = False
         self.youtube_window = None
         self.overnight_window = None
+        self.artwork_window = None
         self.closing_updater = False
         self.replacing = False
         self.notice = ""
@@ -423,6 +424,9 @@ class Application:
         duplicates = ttk.Button(table_actions, text='Check Library Duplicates', command=self.check_library_duplicates)
         duplicates.pack(side='left', padx=(10, 0))
         self.controls.append(duplicates)
+        artwork = ttk.Button(table_actions, text='Artwork Review', command=self.artwork_review)
+        artwork.pack(side='left', padx=(10, 0))
+        self.controls.append(artwork)
         convert = ttk.Button(table_actions, text='Convert All FLAC to MP3', command=self.convert_all_flac)
         convert.pack(side='left', padx=(10, 0))
         self.controls.append(convert)
@@ -623,6 +627,17 @@ class Application:
 
     def manage(self):
         self._settings_dialog(False)
+
+    def artwork_review(self):
+        self._guard(self._open_artwork_review)
+
+    def _open_artwork_review(self):
+        if self.artwork_window is None:
+            from artwork_review_gui import ArtworkReview
+            self.artwork_window = ArtworkReview(self)
+            self.artwork_window.choose_folder(initial=self.library_root)
+        self.artwork_window.window.deiconify()
+        self.artwork_window.window.lift()
 
     def check_library_duplicates(self):
         folder = self.filedialog.askdirectory(parent=self.root, initialdir=self.library_root, mustexist=True)

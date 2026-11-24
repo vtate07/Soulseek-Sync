@@ -52,6 +52,18 @@ Spotify downloads use the same Client ID and browser sign-in as the Finder. The 
 
 The track table shows waiting/searching/downloading/validation/completed/review/failure states and the current source. **Details** exposes a bounded troubleshooting log; **Open Folder** opens the selected destination. Review is a retained file, not a failed download. The GUI shows structured track-stage progress; native Sockseek transfer bars remain available in the CLI.
 
+## Artwork Review
+
+Open **Artwork Review**, choose a folder, and select **Find Artwork for All**. The starting view is **Missing artwork**. Select **All tracks** to search the whole folder. **Automatically find artwork after scanning** runs the same search in the background. **Retry Failed / Resume** picks up unfinished and temporarily blocked lookups. **Source Diagnostics** shows which service was contacted and distinguishes missing releases, missing covers, rejected matches, and request failures.
+
+The search uses track tags, filenames, verified release identifiers, and applicable download history. It automatically checks MusicBrainz and the Cover Art Archive, including relevant release-group artwork. It also checks for matching artwork already in your library or beside the MP3. MusicBrainz requests are paced through one shared queue. Successful metadata and artwork references are cached. Temporary failures stay eligible for retry.
+
+Select a track to compare images, see the source and edition, or choose **Try Another Candidate**. **Find Release Artwork** offers the proposed edition, the original artist or label release when available, and browser search. You can choose a local image or paste a direct HTTPS image URL from a permitted source. Check the edition and image permissions before **Approve and Save**. For batch approval, mark individual high-confidence covers as reviewed, then select **Approve Reviewed High-Confidence Covers**.
+
+**YouTube Settings** contains optional preview consent and API-key configuration. With preview consent and an API key, the queue automatically searches for matching Art Tracks or artist and label uploads. **Open Search** works without a key. After opting in, public videos that support oEmbed can be previewed from a pasted URL without a key. Video thumbnails are used for identification only.
+
+Discovery reads your files and sends query metadata such as artist, title, release name, or ISRC to the relevant catalog. It leaves files untouched. Approved changes replace the front cover at the same path and preserve audio bytes, other ID3 frames, and trailing tags. [MusicBrainz rate limiting](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting) · [Cover Art Archive API](https://musicbrainz.org/doc/Cover_Art_Archive/API) · [YouTube public API authentication](https://developers.google.com/youtube/data/guides/authentication)
+
 ## Audio Quality
 
 Click **Audio Quality** and choose a downloaded playlist, **Custom folder**, or **Earlier staged downloads**. Click **Open**. Saved playlists use their recorded local members, with the configured playlist folder as a fallback for older downloads. Custom folder scans recurse through supported audio files. Select a row to see its evidence and use **Open spectrogram** for a visual check or **Open audio** to listen. **Stop** cancels the active scan. Start the same scan again to reuse completed measurements. Scans read audio and write only app data, reports, or spectrograms you request.
