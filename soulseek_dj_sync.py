@@ -15,6 +15,7 @@ Download policy:
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import csv
 import datetime as dt
 import errno
@@ -1525,6 +1526,279 @@ def tags(path: Path, *, timeout=None) -> dict:
         return {}
 
 
+def filename_credits(path):
+    stem = re.sub(r'^\s*(?:\d{1,3}\s+(?i:of)\s+\d{1,3}\s*[-._–—]\s*|\d{1,3}\s*[-._]\s*|0\d{1,2}\s+)',
+                  '', path.stem)
+    artist, separator, title = stem.partition(' - ')
+    return (artist, title) if separator else ('', stem)
+
+
+def _duplicate_title_groups(entries, canceled):
+    """Connect title aliases and close spellings without comparing every pair of files."""
+    parents = {}
+
+    def find(key):
+        while parents[key] != key:
+            parents[key] = parents[parents[key]]
+            key = parents[key]
+        return key
+
+    def join(left, right):
+        parents[find(right)] = find(left)
+
+    grams_to_titles = defaultdict(set)
+    compact_titles = {}
+    filename_phrases = defaultdict(set)
+    for keys, _ in entries:
+        for key in keys:
+            if canceled():
+                return []
+            if key in parents:
+                continue
+            parents[key] = key
+            words = key.split()
+            # A filename can include an unseparated artist or a short suffix.
+            for longer in filename_phrases.get(key, ()):
+                join(key, longer)
+            for extra in range(1, min(2, len(words) - 2) + 1):
+                for phrase in (' '.join(words[extra:]), ' '.join(words[:-extra])):
+                    if len(phrase.replace(' ', '')) >= 8:
+                        if phrase in parents:
+                            join(key, phrase)
+                        filename_phrases[phrase].add(key)
+
+            compact = key.replace(' ', '')
+            if compact in compact_titles:
+                join(key, compact_titles[compact])
+                continue
+            compact_titles[compact] = key
+            if len(compact) < 6:
+                continue
+            grams = {compact[i:i + 2] for i in range(len(compact) - 1)}
+            related = set().union(*(grams_to_titles[gram] for gram in grams))
+            for other in related:
+                if canceled():
+                    return []
+                if abs(len(compact) - len(other)) <= 0.25 * max(len(compact), len(other)):
+                    match = SequenceMatcher(None, min(compact, other), max(compact, other), autojunk=False)
+                    if match.quick_ratio() >= 0.84 and match.ratio() >= 0.84:
+                        join(key, compact_titles[other])
+            for gram in grams:
+                grams_to_titles[gram].add(compact)
+        for key in keys[1:]:
+            join(keys[0], key)
+    groups = defaultdict(list)
+    for keys, entry in entries:
+        if canceled():
+            return []
+        groups[find(keys[0])].append(entry)
+    return [group for group in groups.values() if len(group) > 1]
+
+
+def library_duplicates(root, *, canceled=lambda: False):
+    """Find potential duplicates from both tagged titles and filenames."""
+    root = Path(root).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f'Library folder does not exist: {root}')
+    entries = []
+    scanned = unidentified = 0
+    unreadable = []
+    audio_extensions = (AUDIO_EXTS | SOUNDCLOUD_SOURCE_EXTS) - {'.mp4', '.webm'}
+    for folder, _, filenames in os.walk(root, onerror=unreadable.append):
+        if canceled():
+            break
+        for filename in filenames:
+            if canceled():
+                break
+            path = Path(folder, filename)
+            if path.suffix.lower() not in audio_extensions or path.is_symlink() or not path.is_file():
+                continue
+            scanned += 1
+            try:
+                metadata = tags(path, timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                unreadable.append(path)
+                metadata = {}
+            stem = re.sub(r'^\s*(?:\d{1,3}\s*[-._–—]\s*|0\d{1,2}\s+)', '', path.stem)
+            parts = re.split(r'\s+[-−|]\s+|\s*[–—]\s*', stem, maxsplit=1)
+            stem_artist, stem_title = ('', parts[0]) if len(parts) == 1 else parts
+            artist = metadata.get('artist', '').strip() or stem_artist
+            title = metadata.get('title', '').strip() or stem_title
+            keys = []
+            for name, credit in ((title, artist), (stem_title, stem_artist)):
+                credits = credit_info({'artist': credit, 'title': name})
+                key, _ = _title_parts(TAGGED_BPM.sub('', source_title(credits)))
+                if key and key not in keys:
+                    keys.append(key)
+            if not keys:
+                unidentified += 1
+                continue
+            entries.append((keys, (artist, title, path)))
+    duplicates = [sorted(group, key=lambda entry: str(entry[2]).casefold())
+                  for group in _duplicate_title_groups(entries, canceled)]
+    duplicates.sort(key=lambda group: tuple(value.casefold() for value in group[0][:2]))
+    return duplicates, scanned, unidentified, unreadable
+
+
+def duplicate_review_details(groups):
+    """Inspect candidate groups, reading only metadata, history and equal-sized files."""
+    quality = {}
+    if DATABASE.is_file():
+        try:
+            with closing(sqlite3.connect(DATABASE.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+                for row in db.execute('SELECT output_file, status FROM events WHERE output_file IS NOT NULL '
+                                      "AND status IN ('PASS_BASIC_SCREEN', 'REVIEW_SPECTRUM', 'BAD_QUALITY') ORDER BY id"):
+                    quality[row[0]] = row[1]
+        except sqlite3.Error:
+            pass
+    details = {}
+    for group in groups:
+        sizes, digests = defaultdict(list), defaultdict(list)
+        for artist, title, path in group:
+            runtime.check_cancelled()
+            core, versions = _title_parts(title)
+            row = {'identity': '', 'size': None, 'quality': quality.get(str(path), ''), 'metadata': {},
+                   'core': core, 'artist': normalize(artist), 'version': (
+                       versions, bool(EXTENDED_LABEL.search(title)), bool(RADIO_LABEL.search(title)))}
+            details[path] = row
+            try:
+                if path.is_symlink():
+                    continue
+                row['identity'] = quality_identity(path)
+                row['size'] = path.stat().st_size
+                sizes[row['size']].append(path)
+                row['metadata'] = probe(path)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                pass
+        for paths in sizes.values():
+            if len(paths) > 1:
+                for path in paths:
+                    runtime.check_cancelled()
+                    try:
+                        digests[audio_digest(path)].append(path)
+                    except OSError:
+                        continue
+        identical = {path for paths in digests.values() if len(paths) > 1 for path in paths}
+        for _, _, path in group:
+            row = details[path]
+            duration = row['metadata'].get('duration', 0)
+            reason = 'Similar filename or title'
+            if path in identical:
+                reason = 'Identical file contents'
+            else:
+                others = (details[other] for _, _, other in group if other != path)
+                for other in others:
+                    other_duration = other['metadata'].get('duration', 0)
+                    if row['version'] != other['version'] or (
+                            duration and other_duration and abs(duration - other_duration) > 3):
+                        reason = 'Possible different version or edit'
+                        break
+                    if row['core'] and row['core'] == other['core'] and duration and other_duration and (
+                            not row['artist'] or not other['artist'] or row['artist'] == other['artist']):
+                        reason = 'Probable duplicate recording'
+            row['reason'] = reason
+    return details
+
+
+def trash_duplicate_files(groups, details, selected, *, allow_all=False):
+    """Move unchanged, explicitly selected files to Trash and report each failure."""
+    failures = {}
+
+    def unchanged(path):
+        try:
+            return not path.is_symlink() and quality_identity(path) == details[path]['identity']
+        except OSError:
+            return False
+
+    for group in groups:
+        paths = {path for _, _, path in group}
+        chosen = paths & selected
+        if not chosen:
+            continue
+        for path in sorted(chosen):
+            runtime.check_cancelled()
+            if not unchanged(path):
+                failures[path] = 'The file changed or moved since the scan.'
+            elif not allow_all and not any(unchanged(other) for other in paths - chosen):
+                failures[path] = 'Keep at least one unchanged file in this group or confirm the override.'
+            else:
+                try:
+                    runtime.move_to_trash(path)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    failures[path] = str(exc)
+    return failures
+
+
+def convert_library_flac(root, *, delete_sources=False):
+    """Convert FLACs without overwriting MP3s and optionally remove verified sources."""
+    root = Path(root).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f'Library folder does not exist: {root}')
+    need_tools('ffmpeg', 'ffprobe')
+    folder_errors = []
+    for folder, _, filenames in os.walk(root, onerror=folder_errors.append):
+        runtime.check_cancelled()
+        occupied = {name.casefold() for name in filenames}
+        for filename in sorted(filenames, key=str.casefold):
+            source = Path(folder, filename)
+            if source.suffix.lower() != '.flac':
+                continue
+            runtime.check_cancelled()
+            destination = source.with_suffix('.mp3')
+            if destination.name.casefold() in occupied:
+                yield source, 'Skipped', 'An MP3 already exists beside this FLAC.'
+                continue
+            try:
+                if source.is_symlink() or not source.is_file():
+                    yield source, 'Skipped', 'This entry is not a regular audio file.'
+                    continue
+                source_identity = quality_identity(source) if delete_sources else None
+                metadata = probe(source)
+                if metadata['codec'] != 'flac':
+                    raise ValueError('This file does not contain FLAC audio.')
+                rate = 48000 if metadata['sample_rate'] % 48000 == 0 else 44100
+                with tempfile.NamedTemporaryFile(suffix='.mp3', prefix='.dj-convert-',
+                                                 dir=source.parent, delete=False) as temp:
+                    pending = Path(temp.name)
+                try:
+                    encode_mp3(source, pending, sample_rate=rate)
+                    output = probe(pending)
+                    if output['codec'] != 'mp3' or not 315 <= output['kbps'] <= 325 or not output['duration']:
+                        raise ValueError('The converted file is not a valid 320 kbps MP3.')
+                    if metadata['duration'] and abs(output['duration'] - metadata['duration']) > 0.15:
+                        raise ValueError('The MP3 duration differs from the FLAC duration.')
+                    if delete_sources:
+                        decoded = audio_quality.decode(pending, output)
+                        if not decoded['decode_completed'] or decoded['decode_error']:
+                            raise ValueError('The converted MP3 failed a complete audio decode.')
+                        if metadata['duration'] and abs(decoded['decoded_duration'] - metadata['duration']) > 0.15:
+                            raise ValueError('The decoded MP3 duration differs from the FLAC duration.')
+                        encoded_stat = pending.stat()
+                    runtime.check_cancelled()
+                    publish_new_download(pending, destination)
+                finally:
+                    pending.unlink(missing_ok=True)
+                occupied.add(destination.name.casefold())
+                detail = str(destination)
+                if delete_sources:
+                    try:
+                        if source.is_symlink() or quality_identity(source) != source_identity:
+                            raise ValueError('The source changed during conversion.')
+                        if destination.is_symlink() or not os.path.samestat(encoded_stat, destination.stat()):
+                            raise ValueError('The saved MP3 changed during conversion.')
+                        source.unlink()
+                        detail = f'FLAC deleted · {destination}'
+                    except (OSError, ValueError) as exc:
+                        detail = f'FLAC deletion skipped · {exc}'
+                yield source, 'Converted', detail
+            except FileExistsError:
+                yield source, 'Skipped', 'An MP3 already exists beside this FLAC.'
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                yield source, 'Failed', str(exc)
+    for error in folder_errors:
+        yield Path(error.filename or root), 'Failed', str(error)
+
+
 def library_entries(path: Path | None = None, limit: int = 0):
     root = Path(path or sync.config_load()["output_dir"]).expanduser().resolve()
     if root.is_file():
@@ -1555,10 +1829,7 @@ def library_entries(path: Path | None = None, limit: int = 0):
             continue  # invalid files aren't candidates for replacing existing quality
         t = tags(p)
         history = by_path.get(str(p))
-        base = re.sub(r"^\d{1,3}\s*[-._]\s*", "", p.stem)
-        stem_artist, stem_title = "", base
-        if " - " in base:
-            stem_artist, stem_title = base.split(" - ", 1)
+        stem_artist, stem_title = filename_credits(p)
         artist = t.get("artist") or (history["source_artist"] if history else "") or stem_artist
         title = t.get("title") or (history["source_title"] if history else "") or stem_title
         stored_credits = {}
@@ -1576,7 +1847,7 @@ def library_entries(path: Path | None = None, limit: int = 0):
         # When tags are unhelpful generic video labels, favor track identity from history.
         if not title or len(title) < 3:
             title = stem_title
-        if not artist and " - " in base:
+        if not artist:
             artist = stem_artist
         title = title.strip()
         # Avoid re-upgrading a file whose tags or name already explicitly say 'Extended'.

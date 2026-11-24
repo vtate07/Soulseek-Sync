@@ -420,6 +420,12 @@ class Application:
         self.show_details = tk.BooleanVar(value=False)
         ttk.Checkbutton(table_actions, text="Details (last 2000 lines)", variable=self.show_details,
                         command=self.toggle_details).pack(side="left")
+        duplicates = ttk.Button(table_actions, text='Check Library Duplicates', command=self.check_library_duplicates)
+        duplicates.pack(side='left', padx=(10, 0))
+        self.controls.append(duplicates)
+        convert = ttk.Button(table_actions, text='Convert All FLAC to MP3', command=self.convert_all_flac)
+        convert.pack(side='left', padx=(10, 0))
+        self.controls.append(convert)
         self.log = tk.Text(frame, height=9, state="disabled", wrap="word")
         self._refresh_playlists()
         self._states()
@@ -617,6 +623,273 @@ class Application:
 
     def manage(self):
         self._settings_dialog(False)
+
+    def check_library_duplicates(self):
+        folder = self.filedialog.askdirectory(parent=self.root, initialdir=self.library_root, mustexist=True)
+        if not folder:
+            return
+        tk, ttk = self.tk, self.ttk
+        window = tk.Toplevel(self.root)
+        window.title('Library Duplicates')
+        window.geometry('950x560')
+        frame = ttk.Frame(window, padding=12)
+        frame.pack(fill='both', expand=True)
+        ttk.Label(frame, text=folder, wraplength=890).pack(anchor='w')
+        status = tk.StringVar(value='Scanning audio files…')
+        ttk.Label(frame, textvariable=status, wraplength=890).pack(anchor='w', pady=(4, 8))
+        table = ttk.Frame(frame)
+        table.pack(fill='both', expand=True)
+        columns = (('artist', 'Artist', 120), ('title', 'File title', 175), ('format', 'Format', 65),
+                   ('bitrate', 'kbps', 65), ('duration', 'Seconds', 70), ('size', 'Bytes', 90),
+                   ('quality', 'Quality', 150), ('reason', 'Match evidence', 210), ('path', 'Full path', 450))
+        tree = ttk.Treeview(table, columns=tuple(key for key, _, _ in columns), selectmode='extended')
+        tree.heading('#0', text='Track / file name')
+        tree.column('#0', width=260, stretch=False)
+        for key, label, width in columns:
+            tree.heading(key, text=label)
+            tree.column(key, width=width, stretch=False)
+        vertical = ttk.Scrollbar(table, command=tree.yview)
+        horizontal = ttk.Scrollbar(table, orient='horizontal', command=tree.xview)
+        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        tree.grid(row=0, column=0, sticky='nsew')
+        vertical.grid(row=0, column=1, sticky='ns')
+        horizontal.grid(row=1, column=0, sticky='ew')
+        table.rowconfigure(0, weight=1)
+        table.columnconfigure(0, weight=1)
+
+        canceled, result = threading.Event(), queue.Queue()
+        groups, details, paths_by_row = [], {}, {}
+        failures = {}
+        moved = 0
+        busy = True
+        window.bind('<Destroy>', lambda event: canceled.set() if event.widget is window else None)
+
+        def selected_paths():
+            return {paths_by_row[item] for item in tree.selection() if item in paths_by_row}
+
+        def update_buttons(_event=None):
+            selection = selected_paths()
+            open_button.configure(state='normal' if len(selection) == 1 and not busy else 'disabled')
+            trash_button.configure(state='normal' if selection and not busy and sys.platform == 'darwin' else 'disabled')
+
+        def open_selected():
+            selection = selected_paths()
+            if len(selection) == 1:
+                self.runtime.open_folder(next(iter(selection)).parent)
+
+        def confirm_trash():
+            nonlocal busy
+            chosen = selected_paths()
+            if busy or not chosen:
+                return
+            allow_all = any({path for _, _, path in group} <= chosen for group in groups)
+            alternate = any(details[path]['reason'] == 'Possible different version or edit' for path in chosen)
+            title = 'Move Selected Files to Trash'
+            message = 'Mixxx or Rekordbox may reference these paths.'
+            if alternate:
+                message += '\n\nYour selection includes a possible alternate mix or edit.'
+            if allow_all:
+                message += '\n\nThis selection removes every file in at least one group. Keeping one copy is recommended.'
+            dialog = tk.Toplevel(window)
+            dialog.title(title)
+            dialog.transient(window)
+            dialog.grab_set()
+            panel = ttk.Frame(dialog, padding=12)
+            panel.pack(fill='both', expand=True)
+            ttk.Label(panel, text=message, wraplength=650).pack(anchor='w')
+            listing = tk.Text(panel, width=90, height=min(14, len(chosen) + 2), wrap='word')
+            listing.pack(fill='both', expand=True, pady=8)
+            listing.insert('1.0', '\n'.join(map(str, sorted(chosen))))
+            listing.configure(state='disabled')
+            override = tk.BooleanVar(value=False)
+            buttons = ttk.Frame(panel)
+            buttons.pack(fill='x')
+
+            def move():
+                nonlocal busy
+                if allow_all and not override.get():
+                    return
+                dialog.destroy()
+                busy = True
+                update_buttons()
+                status.set('Moving selected files to Trash…')
+
+                def work():
+                    try:
+                        with self.runtime.use_cancellation(canceled.is_set):
+                            errors = self.engine.trash_duplicate_files(groups, details, chosen, allow_all=allow_all)
+                        result.put(('trash', (len(chosen) - len(errors), errors)))
+                    except KeyboardInterrupt:
+                        return
+                    except Exception as exc:
+                        result.put(('error', str(exc)))
+
+                threading.Thread(target=work, daemon=True).start()
+                window.after(150, poll)
+
+            approve = ttk.Button(buttons, text='Move to Trash', command=move,
+                                 state='disabled' if allow_all else 'normal')
+            approve.pack(side='right')
+            ttk.Button(buttons, text='Cancel', command=dialog.destroy).pack(side='right', padx=8)
+            if allow_all:
+                ttk.Checkbutton(buttons, text='Allow removing every copy', variable=override,
+                                command=lambda: approve.configure(state='normal' if override.get() else 'disabled')
+                                ).pack(side='left')
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill='x', pady=(8, 0))
+        open_button = ttk.Button(actions, text='Open Selected Folder', state='disabled',
+                                 command=lambda: self._guard(open_selected, window))
+        open_button.pack(side='left')
+        trash_button = ttk.Button(actions, text='Move Selected to Trash', state='disabled', command=confirm_trash)
+        trash_button.pack(side='left', padx=8)
+        tree.bind('<<TreeviewSelect>>', update_buttons)
+
+        def scan():
+            try:
+                self.engine.need_tools('ffprobe')
+                with self.runtime.use_tools(self.engine.config_load().get('tools', {})), \
+                        self.runtime.use_cancellation(canceled.is_set):
+                    data = self.engine.library_duplicates(folder, canceled=canceled.is_set)
+                    result.put(('scan', (data, self.engine.duplicate_review_details(data[0]))))
+            except KeyboardInterrupt:
+                return
+            except Exception as exc:
+                result.put(('error', str(exc)))
+
+        def poll():
+            nonlocal groups, details, busy, failures, moved
+            try:
+                job, payload = result.get_nowait()
+            except queue.Empty:
+                window.after(150, poll)
+                return
+            if job == 'error':
+                status.set(payload)
+                busy = False
+                update_buttons()
+                return
+            if job == 'trash':
+                moved, failures = payload
+                status.set(f'Moved {moved} to Trash. Refreshing results…')
+                if failures:
+                    self.messagebox.showerror('Files kept', '\n'.join(f'{path}\n{error}' for path, error in failures.items()),
+                                              parent=window)
+                threading.Thread(target=scan, daemon=True).start()
+                window.after(150, poll)
+                return
+            data, details = payload
+            groups, total, unidentified, unreadable = data
+            summary = f'{len(groups)} possible duplicate groups across {total} audio files'
+            if unidentified:
+                summary += f' · {unidentified} without a usable title'
+            if unreadable:
+                summary += f' · {len(unreadable)} folders or files could not be read'
+            if moved or failures:
+                summary += f' · {moved} moved to Trash · {len(failures)} failed'
+            tree.delete(*tree.get_children())
+            paths_by_row.clear()
+            for group in groups:
+                title = group[0][1]
+                parent = tree.insert('', 'end', text=f'{title} ({len(group)} files)', open=True)
+                for artist, file_title, path in group:
+                    detail = details[path]
+                    meta = detail['metadata']
+                    row = tree.insert(parent, 'end', text=path.name, values=(
+                        artist, file_title, path.suffix[1:].upper(), round(meta['kbps']) if meta else '',
+                        f"{meta['duration']:.2f}" if meta else '', detail['size'] if detail['size'] is not None else '',
+                        detail['quality'], detail['reason'], str(path)))
+                    paths_by_row[row] = path
+                    if path in failures:
+                        tree.selection_add(row)
+            status.set(summary)
+            busy = False
+            update_buttons()
+
+        threading.Thread(target=scan, daemon=True).start()
+        window.after(150, poll)
+
+    def convert_all_flac(self):
+        existing = getattr(self, 'flac_window', None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            return
+        folder = self.filedialog.askdirectory(parent=self.root, initialdir=self.library_root, mustexist=True)
+        if not folder:
+            return
+        tk, ttk = self.tk, self.ttk
+        window = self.flac_window = tk.Toplevel(self.root)
+        window.title('Convert All FLAC to MP3')
+        window.geometry('900x480')
+        frame = ttk.Frame(window, padding=12)
+        frame.pack(fill='both', expand=True)
+        ttk.Label(frame, text=folder, wraplength=850).pack(anchor='w')
+        ttk.Label(frame, text='Saves 320 kbps MP3s beside the FLACs in this folder and its subfolders.',
+                  wraplength=850).pack(anchor='w', pady=4)
+        delete_sources = tk.BooleanVar(value=False)
+        delete_option = ttk.Checkbutton(frame, text='Permanently delete each FLAC after successful conversion',
+                                        variable=delete_sources)
+        delete_option.pack(anchor='w', pady=(0, 4))
+        status = tk.StringVar(value='Ready to convert.')
+        ttk.Label(frame, textvariable=status, wraplength=850).pack(anchor='w', pady=(0, 8))
+        table = ttk.Frame(frame)
+        table.pack(fill='both', expand=True)
+        tree = ttk.Treeview(table, columns=('file', 'status', 'detail'), show='headings')
+        for key, heading, width in (('file', 'FLAC file', 340), ('status', 'Status', 80),
+                                    ('detail', 'Details', 440)):
+            tree.heading(key, text=heading)
+            tree.column(key, width=width, stretch=key == 'detail')
+        scroll = ttk.Scrollbar(table, command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side='left', fill='both', expand=True)
+        scroll.pack(side='right', fill='y')
+        canceled, results = threading.Event(), queue.Queue()
+        counts = dict.fromkeys(('Converted', 'Skipped', 'Failed'), 0)
+        stop = ttk.Button(frame, text='Convert', command=lambda: start())
+        stop.pack(anchor='w', pady=(8, 0))
+        window.bind('<Destroy>', lambda event: canceled.set() if event.widget is window else None)
+
+        def convert(remove_originals):
+            try:
+                with self.runtime.use_tools(self.engine.config_load().get('tools', {})), \
+                        self.runtime.use_cancellation(canceled.is_set):
+                    for row in self.engine.convert_library_flac(folder, delete_sources=remove_originals):
+                        results.put(('row', row))
+                results.put(('done', 'Stopped' if canceled.is_set() else 'Finished'))
+            except KeyboardInterrupt:
+                results.put(('done', 'Stopped'))
+            except Exception as exc:
+                results.put(('done', str(exc)))
+
+        def poll():
+            for _ in range(200):
+                try:
+                    kind, value = results.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == 'done':
+                    summary = ' · '.join(f'{count} {state.lower()}' for state, count in counts.items())
+                    if sum(counts.values()):
+                        status.set(f'{value} · {summary}')
+                    else:
+                        status.set('No FLAC files found.' if value == 'Finished' else value)
+                    stop.configure(text='Close', command=window.destroy)
+                    return
+                path, state, detail = value
+                counts[state] += 1
+                tree.insert('', 'end', values=(str(path), state, detail))
+            if sum(counts.values()):
+                status.set(f'Processed {sum(counts.values())} FLAC entries…')
+            window.after(100, poll)
+
+        def start():
+            remove_originals = delete_sources.get()
+            delete_option.configure(state='disabled')
+            stop.configure(text='Stop', command=canceled.set)
+            status.set('Finding FLAC files…')
+            # Allow cancellation to clean up the partial MP3 even if the app closes.
+            threading.Thread(target=convert, args=(remove_originals,), daemon=False).start()
+            window.after(100, poll)
 
     def tools(self):
         self._settings_dialog(True)

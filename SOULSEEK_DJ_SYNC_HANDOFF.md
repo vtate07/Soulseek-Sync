@@ -6,7 +6,7 @@
 
 ## Goal
 
-Use YouTube playlists as a song list, find authorized audio files through Sockseek/Soulseek, prefer FLAC or PCM WAV and convert to MP3 320 kbps for Mixxx/Serato/Rekordbox. Accept already-320 MP3s, reject substantially lower-quality MP3s, create FFmpeg spectrogram PNGs, flag uncertain spectra and failed matches, check for longer extended/12-inch mixes, and end Smart Sync with a practical manual-review report. Avoid silently substituting the wrong remix. The user deliberately abandoned the SoundCloud/Go+ workflow.
+Use playlist metadata or a single-song request to find the correct recording through Sockseek/Soulseek. Prefer credible lossless sources for 320 kbps MP3 output, preserve compatible DJ library paths, and report quality warnings, failed matches and alternate versions. YouTube and SoundCloud remain supported audio fallbacks.
 
 ## Paths and required files
 
@@ -73,9 +73,9 @@ python3 "$HOME/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py" scan "$HOME/Music/Upd
 
 ## Smart Sync phases and policies
 
-1. **Download:** Sockseek reads YouTube playlist metadata and searches Soulseek. Existing indexes prevent repeat downloads. Sources restricted to FLAC, PCM WAV and MP3; 44.1/48 kHz, at most 24 bit for lossless; low-bitrate MP3s are rejected. 320 kbps MP3 is the output target. Actual source quality cannot be established from the file extension.
+1. **Download:** `lossless_searches` and `candidate_rank` are shared by the CLI download pipeline and Overnight scheduler. The plain artist/title query, its FLAC-keyword counterpart and the title-only query run within the existing search budget. The exact-share downloader uses verified paths and the existing timeouts; a ready native MP3 can outrank a heavily queued or very slow FLAC. Native lower-bitrate MP3 can qualify as a playable last resort under the existing quality policy.
 2. **Processing:** The staged source and any generated MP3 use the shared read-only native analyzer. Confirmed failures stay outside the library, playable flagged Soulseek files publish with their warnings, and existing-library scans leave audio and tags in place.
-3. **Extended versions:** After playlist downloads complete, the script searches longer tracks labeled extended/12-inch/full-length without applying the original YouTube duration filter. It checks artist, version identity, duration, codec and spectrum; only strong matches may replace the original MP3. Existing originals are backed up. A 14-day check cache minimizes repeat network searches; it lives in the persistent SQLite database.
+3. **Extended versions:** Smart Sync checks eligible YouTube and Spotify tracks for explicitly labeled extended versions before falling back to the requested version. It checks artist, version identity, duration, codec and spectrum before publication or replacement. Existing originals are backed up. Check state lives in the persistent SQLite database.
 4. **Review:** Print and save failed downloads, audio flags, uncertain extended matches and unconfirmed YouTube playlist entries. Latest CSV is `DJ Sync Reports/smart_sync_latest.csv`; PNGs live in `DJ Sync Reports/Spectrograms/`.
 
 **Limitations:** Spectral measurements can flag filtering consistent with lossy ancestry, and can miss transcodes with retained broadband energy. Coverage results may need manual confirmation. Automatic extended upgrades are version changes and require care with existing DJ grids and cues. Use downloads you are authorized to obtain.
@@ -136,5 +136,11 @@ The `audio_review_queue` is a legacy recovery path. Matching ready entries are r
 `pcm_quality_references` stores decoded PCM hashes for scanned low-bitrate MP3s. A corroborating lossless match requires matching sample rate, channels, frame count, and full normalized PCM. Cutoff evidence alone remains advisory.
 
 Overnight puts last-resort and substantial-warning Soulseek files ahead of legacy YouTube fallback upgrades. Candidate and existing-file measurements must demonstrate improvement, and compatible waveform alignment is required for a same-path upgrade. An uncertain comparison stays available for review when bounded search ends. The events table retains historical labels for compatibility.
+
+Duplicate review reads matching titles, file metadata and past quality events. It hashes equal-sized candidates to identify byte-identical contents. Confirmed selections use the macOS Trash API and are rechecked against their scanned file identities. Moving every file in a group requires explicit approval in the confirmation dialog.
+
+Transfer history is stored as nullable columns in SQLite `events`. Soulseek timing comes from local command and progress events. The yt-dlp command duration includes extraction, with separate transfer time and speed when the downloader reports them. Smart Sync and Overnight export timing in CSV. Historical rows keep their unrecorded fields blank.
+
+The read-only comparison on November 24, 2026 returned 18 eligible shares, including 15 FLACs, for ISOxo’s “MOLLY TALK” under both the previous and updated searches. The updated artist/title query found 15 shares and the FLAC-keyword query brought its total to 18. Riordan’s “WGTF? (Extended Mix)” returned 34 eligible shares, including one FLAC, under both searches. Some attempts timed out before retrying. These two tracks established comparable final coverage. The offline regression fixture verifies the separate case where the old MP3-first stop missed an available FLAC.
 
 See the README for the GUI and the companion CSV contract. The Mixxx exporter can consume the report without accessing the quality database or adding quality fields to cue and beatgrid XML. Run `python3 -m unittest test_audio_quality test_spectrum_cutoff` for synthetic fixtures and `python3 -m unittest discover` for the full suite.

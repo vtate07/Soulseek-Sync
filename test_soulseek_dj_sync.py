@@ -12,6 +12,134 @@ from unittest.mock import patch
 import soulseek_dj_sync as sync
 
 
+class LibraryDuplicateTests(unittest.TestCase):
+    def test_groups_differently_named_files_and_versions_across_folders(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            first = root / 'Playlist 1' / 'Café - Night Drive.mp3'
+            second = root / 'Playlist 2' / 'Archive' / '02 - Cafe - Night Drive.flac'
+            remix = first.with_name('Cafe - Night Drive (Nova Remix).mp3')
+            remaster = first.with_name('Cafe - Night Drive (2024 Remaster).mp3')
+            radio = first.with_name('Cafe - Night Drive (Radio Edit).mp3')
+            extended = second.with_name('Different filename.wav')
+            other_artist = first.with_name('Other - Night Drive.mp3')
+            no_artist = first.with_name('Night Drive.ogg')
+            typo = second.with_name('Night Drvie.flac')
+            unrelated = first.with_name('Cafe - Afternoon Walk.mp3')
+            matches = (first, second, remix, remaster, radio, extended, other_artist, no_artist, typo)
+            files = (*matches, unrelated)
+            for path in files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'fixture')
+
+            def metadata(path, **kwargs):
+                if path == first:
+                    return {'artist': 'Café feat. Guest', 'title': 'Night Drive (Original Mix) 128 BPM'}
+                if path == extended:
+                    return {'artist': 'CAFE', 'title': 'Night Drive (Extended Mix)'}
+                return {}
+
+            with patch.object(sync, 'tags', side_effect=metadata), patch.object(sync, 'db') as db:
+                groups, scanned, missing, unreadable = sync.library_duplicates(root)
+                db.assert_not_called()
+            self.assertEqual(len(groups), 1)
+            self.assertCountEqual([entry[2] for entry in groups[0]], matches)
+            self.assertEqual((scanned, missing, unreadable), (len(files), 0, []))
+            self.assertEqual({path for path in root.rglob('*') if path.is_file()}, set(files))
+            self.assertTrue(all(path.read_bytes() == b'fixture' for path in files))
+
+    def test_numbered_filename_matches_artist_title_even_with_wrong_tags(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            numbered = root / '08 - MOLLY TALK.flac'
+            artist = root / 'ISOxo - MOLLY TALK.mp3'
+            undelimited = root / 'ISOxo_MOLLY_TALK.wav'
+            for path in (numbered, artist, undelimited):
+                path.touch()
+            metadata = {numbered: {'title': 'Incorrect Tag'}}
+            with patch.object(sync, 'tags', side_effect=lambda path, **_: metadata.get(path, {})):
+                groups, scanned, missing, unreadable = sync.library_duplicates(root)
+            self.assertEqual((scanned, missing, unreadable), (3, 0, []))
+            self.assertEqual([[entry[2] for entry in group] for group in groups], [[numbered, artist, undelimited]])
+
+
+class BulkFlacConversionTests(unittest.TestCase):
+    def test_converts_nested_flac_and_skips_existing_mp3_while_reporting_errors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            subfolder = root / 'Playlist'
+            subfolder.mkdir()
+            first = subfolder / 'Track.FLAC'
+            conflict = root / 'Existing.flac'
+            existing_mp3 = conflict.with_suffix('.MP3')
+            bad = root / 'Broken.flac'
+            for path in (first, conflict, existing_mp3, bad):
+                path.write_bytes(b'original')
+
+            def probe(path):
+                if path in (first, bad):
+                    return {'codec': 'flac', 'sample_rate': 96000, 'duration': 10}
+                return {'codec': 'mp3', 'kbps': 320, 'duration': 10.05}
+
+            def encode(source, destination, *, sample_rate):
+                if source == bad:
+                    destination.write_bytes(b'incomplete')
+                    raise RuntimeError('Encoding failed')
+                self.assertEqual((source, sample_rate), (first, 48000))
+                destination.write_bytes(b'converted')
+
+            with patch.object(sync, 'need_tools'), patch.object(sync, 'probe', side_effect=probe), \
+                    patch.object(sync, 'encode_mp3', side_effect=encode):
+                outcomes = {path: state for path, state, _ in sync.convert_library_flac(root)}
+            self.assertEqual(outcomes, {bad: 'Failed', conflict: 'Skipped', first: 'Converted'})
+            self.assertEqual(first.with_suffix('.mp3').read_bytes(), b'converted')
+            self.assertFalse(bad.with_suffix('.mp3').exists())
+            self.assertTrue(all(path.read_bytes() == b'original' for path in (first, conflict, existing_mp3, bad)))
+            self.assertEqual(list(root.rglob('.dj-convert-*')), [])
+
+    def test_deletes_only_sources_with_new_verified_mp3(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            valid = root / 'Valid.flac'
+            corrupt = root / 'Corrupt.flac'
+            existing = root / 'Existing.flac'
+            changed = root / 'Changed.flac'
+            for path in (valid, corrupt, existing, existing.with_suffix('.mp3'), changed):
+                path.write_bytes(b'original')
+
+            def probe(path):
+                if path.suffix == '.flac':
+                    return {'codec': 'flac', 'sample_rate': 44100, 'duration': 10}
+                return {'codec': 'mp3', 'kbps': 320, 'duration': 10.05}
+
+            def encode(source, destination, **_):
+                destination.write_bytes(source.stem.encode())
+                if source == changed:
+                    source.write_bytes(b'edited audio')
+
+            def decode(path, _):
+                failed = path.read_bytes() == b'Corrupt'
+                return {'decode_completed': not failed, 'decode_error': 'Corrupt' if failed else '',
+                        'decoded_duration': 10}
+
+            with patch.object(sync, 'need_tools'), patch.object(sync, 'probe', side_effect=probe), \
+                    patch.object(sync, 'encode_mp3', side_effect=encode), \
+                    patch.object(sync.audio_quality, 'decode', side_effect=decode):
+                outcomes = {path: (state, detail) for path, state, detail in
+                            sync.convert_library_flac(root, delete_sources=True)}
+            self.assertEqual(outcomes[valid][0], 'Converted')
+            self.assertFalse(valid.exists())
+            self.assertEqual(valid.with_suffix('.mp3').read_bytes(), b'Valid')
+            self.assertEqual(outcomes[corrupt][0], 'Failed')
+            self.assertTrue(corrupt.exists())
+            self.assertFalse(corrupt.with_suffix('.mp3').exists())
+            self.assertEqual(outcomes[existing][0], 'Skipped')
+            self.assertTrue(existing.exists())
+            self.assertEqual(existing.with_suffix('.mp3').read_bytes(), b'original')
+            self.assertIn('source changed', outcomes[changed][1])
+            self.assertEqual(changed.read_bytes(), b'edited audio')
+
+
 class MemorySafetyTests(unittest.TestCase):
     def setUp(self):
         self.work = tempfile.TemporaryDirectory(prefix="dj-sync-test-")

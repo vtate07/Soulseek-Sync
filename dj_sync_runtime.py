@@ -269,3 +269,23 @@ def open_folder(path):
         return None
     command = "open" if sys.platform == "darwin" else "xdg-open"
     return subprocess.run([command, path], check=True, timeout=10)
+
+
+def move_to_trash(path):
+    """Use the macOS Trash API, including the volume's own Trash."""
+    if sys.platform != 'darwin':
+        raise RuntimeError('Moving library files to Trash requires macOS.')
+    script = '''
+ObjC.import('Foundation');
+function run(argv) {
+    const error = Ref();
+    const url = $.NSURL.fileURLWithPath(argv[0]);
+    if (!$.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, error)) {
+        throw Error(ObjC.unwrap(error[0].localizedDescription));
+    }
+}
+'''
+    result = run_command(['osascript', '-l', 'JavaScript', '-e', script, os.fspath(path)],
+                         text=True, capture_output=True, timeout=30)
+    if result.returncode:
+        raise OSError(result.stderr.strip() or 'macOS could not move the file to Trash.')
