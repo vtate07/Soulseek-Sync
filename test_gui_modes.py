@@ -40,9 +40,10 @@ class ModeControlsTests(unittest.TestCase):
         self.engine = SimpleNamespace(config_load=lambda: copy.deepcopy(self.cfg), config_save=Mock(),
                                       slug=lambda name: name, __file__='engine',
                                       writable_playlist_folder=writable_playlist_folder)
-        self.tk = SimpleNamespace(StringVar=Variable, BooleanVar=Variable, Text=Mock(side_effect=lambda *a, **k: Mock()))
+        self.tk = SimpleNamespace(StringVar=Variable, BooleanVar=Variable, Menu=Mock(),
+                                  Text=Mock(side_effect=lambda *a, **k: Mock()))
         self.ttk = SimpleNamespace(**{name: Mock(side_effect=lambda *a, **k: Mock()) for name in
-            ('Frame', 'Label', 'Combobox', 'Entry', 'Button', 'Treeview', 'Scrollbar', 'Checkbutton')})
+            ('Frame', 'Label', 'Combobox', 'Entry', 'Button', 'Treeview', 'Scrollbar', 'Checkbutton', 'Menubutton')})
         self.ttk.Treeview.side_effect = lambda *args, **kwargs: Mock(selection=Mock(return_value=()))
 
         def radio(*args, **kwargs):

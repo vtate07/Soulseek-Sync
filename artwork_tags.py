@@ -1,6 +1,7 @@
 """Read and replace front-cover frames without rewriting audio or other tags."""
 
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -10,7 +11,7 @@ import sqlite3
 import tempfile
 
 from overnight_library import copy_range
-from soulseek_dj_sync import filename_credits, quality_identity
+from soulseek_dj_sync import filename_credits, probe, quality_identity
 from dj_sync_runtime import run_command
 
 MAX_TAG = 32 * 1024 * 1024
@@ -216,11 +217,12 @@ def proposed_image(data):
     return data, image_preview(data)
 
 
-def replace_cover(track, image):
+def replace_cover(track, image, *, backup_dir=None):
     """Atomically publish the approved image with all other file bytes intact."""
     kind = _image_format(image)
     if not kind or len(image) > MAX_IMAGE:
         raise ValueError('Replacement must be a JPEG or PNG within 10 MiB')
+    image_preview(image)
     path = track.path
 
     def check_identity():
@@ -228,11 +230,10 @@ def replace_cover(track, image):
             raise ValueError('MP3 changed. Rescan before approving replacement.')
 
     check_identity()
-    probe = run_command(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
-                         '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', str(path)],
-                        capture_output=True, text=True, timeout=15)
-    if probe.returncode or probe.stdout.strip() != 'mp3':
-        raise ValueError('The selected file could not be verified as MP3 audio')
+    audio = probe(path, timeout=15)
+    if audio['codec'] != 'mp3' or audio['container'] != 'mp3':
+        raise ValueError('Expected an MP3 file, but detected '
+                         f"{audio['codec'] or 'unknown audio'} in {audio['container'] or 'an unknown container'}")
     fd, name = tempfile.mkstemp(prefix='.dj-artwork-', suffix='.tmp', dir=path.parent)
     pending = Path(name)
     try:
@@ -263,6 +264,24 @@ def replace_cover(track, image):
             shutil.copystat(path, pending)
             out.flush()
             os.fsync(out.fileno())
+        check_identity()
+        with pending.open('rb') as prepared:
+            _, _, verified = _read_tag(prepared)
+            if not any(_picture(frame) == (3, image) for frame in verified):
+                raise ValueError('The embedded front cover could not be verified')
+        if backup_dir is not None:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='.tags-', dir=backup_dir) as staging:
+                stage = Path(staging)
+                with path.open('rb') as original, (stage / 'original.id3').open('wb') as backup:
+                    copy_range(original, backup, 0, end)
+                    backup.flush()
+                    os.fsync(backup.fileno())
+                with (stage / 'track.json').open('w', encoding='utf-8') as manifest:
+                    json.dump({'path': str(path), 'identity': track.identity, 'audio_offset': end}, manifest)
+                    manifest.flush()
+                    os.fsync(manifest.fileno())
+                stage.rename(stage.with_name('tags-' + stage.name.removeprefix('.tags-')))
         check_identity()
         pending.replace(path)
     finally:

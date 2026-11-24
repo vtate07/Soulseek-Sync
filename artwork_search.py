@@ -64,7 +64,7 @@ class SearchCache:
 
     def clear_youtube(self):
         with self.lock, self.connection() as db:
-            db.execute("DELETE FROM results WHERE source IN ('youtube', 'hint-cover-v2')")
+            db.execute("DELETE FROM results WHERE source IN ('youtube', 'youtube-gallery-v1', 'hint-cover-v2')")
 
 
 @dataclass
@@ -147,27 +147,33 @@ class ArtworkSearch:
         self.youtube_next = 0
         self.youtube_paused_until = self.cache.setting('youtube-cooldown', 0)
         self.previews = {}
+        self.preview_lock = threading.Lock()
 
     @staticmethod
     def _wait(until, cancelled):
         if cancelled.wait(max(0, until - time.monotonic())):
             raise UpdaterCancelled('Artwork discovery cancelled')
 
-    def video(self, track, key, cancelled, *, preferred_only=True, network=True):
-        query = json.dumps([track.artist, track.title], ensure_ascii=False)
+    def cached_videos(self, track, query=''):
+        cache_key = json.dumps([track.artist, track.title, track.label, query.strip()], ensure_ascii=False)
+        entry = self.cache.get('youtube-gallery-v1', cache_key)
+        return None if entry is MISS else [discovery.Video(**video) for video in entry]
+
+    def video(self, track, key, cancelled, *, network=True, query=''):
+        cache_key = json.dumps([track.artist, track.title, track.label, query.strip()], ensure_ascii=False)
         with self.youtube_lock:
             if cancelled.is_set():
                 raise UpdaterCancelled('YouTube search cancelled')
-            entry = self.cache.get('youtube', query)
-            if preferred_only and entry is not MISS:
-                return [discovery.Video(**entry)] if entry else []
+            cached = self.cached_videos(track, query)
+            if cached is not None:
+                return cached
             if not network:
                 return None
             if time.time() < self.youtube_paused_until:
                 raise SearchPaused('YouTube quota or rate limit reached. Resume after the quota resets or the cooldown ends.')
             self._wait(self.youtube_next, cancelled)
             try:
-                videos = discovery.search(track, key, cancel=cancelled)
+                videos = discovery.search(track, key, cancel=cancelled, **({'query': query} if query else {}))
             except QuotaError as exc:
                 if exc.status == 429 or exc.reason in ('rateLimitExceeded', 'userRateLimitExceeded'):
                     self.youtube_paused_until = time.time() + 60
@@ -185,8 +191,8 @@ class ArtworkSearch:
                 self.youtube_next = time.monotonic() + 1.0
             if cancelled.is_set():
                 raise UpdaterCancelled('YouTube search cancelled')
-            best = videos[discovery.preferred_index(track, videos)] if videos else None
-            self.cache.put('youtube', query, asdict(best) if best else None, cancelled, days=7 if best else 1)
+            self.cache.put('youtube-gallery-v1', cache_key, [asdict(video) for video in videos],
+                           cancelled, days=7 if videos else 1)
             return videos
 
     def metadata(self, source, url, cancelled, trace):
@@ -208,7 +214,9 @@ class ArtworkSearch:
         if cover.source != discovery.CATALOG:
             return discovery.local_image(cover.reference)[1]
         key = cover.reference, cover.artwork_id
-        if key not in self.previews:
+        with self.preview_lock:
+            cached = self.previews.get(key)
+        if cached is None:
             def read(url):
                 data = REQUESTS.read('Cover Art Archive', url, discovery.MAX_IMAGE, cancelled, trace)
                 if data is None:
@@ -221,12 +229,13 @@ class ArtworkSearch:
             except (ValueError, OSError) as exc:
                 raise SourceError('Cover Art Archive', f'Image download or decoding error: {exc}',
                                   retryable=True) from None
-            if len(self.previews) >= 128:
-                self.previews.pop(next(iter(self.previews)))
-            self.previews[key] = image
-        else:
-            trace('Cover Art Archive', discovery.artwork_url(cover, thumbnail=True), 'Cached preview')
-        return self.previews[key]
+            with self.preview_lock:
+                if len(self.previews) >= 128:
+                    self.previews.pop(next(iter(self.previews)))
+                self.previews[key] = image
+            return image
+        trace('Cover Art Archive', discovery.artwork_url(cover, thumbnail=True), 'Cached preview')
+        return cached
 
     def lookup(self, track, hint, cancelled, *, progress=lambda source: None, extra_local=()):
         result = Lookup()

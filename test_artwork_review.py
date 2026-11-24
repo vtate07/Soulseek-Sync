@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import artwork_discovery as discovery
 import artwork_tags as tags
-from artwork_review_gui import Review, scan
+from artwork_review_gui import scan
 from artwork_search import ArtworkSearch
 import youtube_api
 
@@ -50,26 +50,49 @@ class DiscoveryTests(unittest.TestCase):
         links = discovery.release_links(self.track, videos[2], 'Night EP')
         self.assertEqual(links[0][1], 'https://example.bandcamp.com/album/night-ep')
         self.assertIn('Night+EP', links[1][1])
-        row = Review(self.track, videos=[videos[0]])
-        self.assertTrue(row.matches('Low-confidence matches'))
-        row.confirmed = True
-        self.assertFalse(row.matches('Low-confidence matches'))
+        self.assertTrue(discovery.plausible_video(self.track, videos[0]))
+        self.assertFalse(discovery.plausible_video(self.track, discovery.Video(
+            'DDDDDDDDDDD', 'Frequency Mix 026', 'DJ channel', '')))
 
     def test_public_api_search_preserves_result_order_and_uses_only_the_key(self):
         ids = ['AAAAAAAAAAA', 'BBBBBBBBBBB']
+        snippet = {'title': 'Night (Extended Mix)', 'channelTitle': 'DJ Example - Topic'}
         with patch.object(discovery, 'YouTubeAPI') as api:
             api.return_value.get.side_effect = [
-                {'items': [{'id': {'videoId': ident}, 'snippet': {'title': ident}} for ident in ids]},
-                {'items': [{'id': ident, 'snippet': {'title': ident,
-                           'description': 'Full description'}} for ident in reversed(ids)]},
+                {'items': [{'id': {'videoId': ident}, 'snippet': snippet} for ident in ids]},
+                {'items': [{'id': ident, 'snippet': {**snippet, 'description': 'Full description'},
+                           'contentDetails': {'duration': 'PT2M32S'}} for ident in reversed(ids)]},
             ]
             result = discovery.search(self.track, 'test-key')
         self.assertTrue(all(call.kwargs == {'api_key': 'test-key'} for call in api.call_args_list))
         search_call, details_call = api.return_value.get.call_args_list
-        self.assertEqual(search_call.args[1]['q'], 'DJ Example Night (Extended Mix)')
+        self.assertEqual(search_call.args[1]['q'], 'dj example night extended mix')
         self.assertEqual(details_call.args[1]['id'], ','.join(ids))
         self.assertEqual([video.id for video in result], ids)
         self.assertEqual(result[0].description, 'Full description')
+        self.assertEqual(result[0].duration, '2:32')
+
+    def test_original_mix_catalog_annotation_does_not_hide_official_version(self):
+        track = tags.Track(Path('Track.mp3'), '', 'Example', 'Turn It Up (Subtitle) (Original Mix)',
+                           '', '', '', False)
+        self.assertEqual(discovery.youtube_query(track), 'example turn it up subtitle')
+        exact = discovery.Video('AAAAAAAAAAA', 'Turn It Up (Subtitle)', 'Example - Topic', '')
+        bad = discovery.Video('BBBBBBBBBBB', 'Lumen Frequency Mix 026', 'LMF', '')
+        self.assertTrue(discovery.match_hint(track, exact)[0])
+        self.assertEqual(discovery.preferred_index(track, [bad, exact]), 1)
+
+    def test_gallery_cache_reuses_all_results_and_ignores_legacy_single_result(self):
+        videos = [discovery.Video('AAAAAAAAAAA', 'Night (Extended Mix)', 'DJ Example - Topic', ''),
+                  discovery.Video('BBBBBBBBBBB', 'DJ Example - Night (Extended Mix)', 'Known Label', '')]
+        with tempfile.TemporaryDirectory() as folder:
+            search = ArtworkSearch(folder)
+            cancelled = Event()
+            legacy_key = json.dumps([self.track.artist, self.track.title])
+            search.cache.put('youtube', legacy_key, {'title': 'Obsolete result'}, cancelled)
+            with patch.object(discovery, 'search', return_value=videos) as fetch:
+                self.assertEqual(search.video(self.track, 'key', cancelled), videos)
+                self.assertEqual(ArtworkSearch(folder).video(self.track, 'key', cancelled), videos)
+                fetch.assert_called_once()
 
     def test_youtube_media_cannot_be_loaded_as_release_artwork(self):
         with patch.object(discovery, '_public_read') as read:
@@ -255,6 +278,27 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), self.audio + b'changed')
             tags.replace_cover(tags.inspect_track(path), self.image)
             self.assertTrue(tags.inspect_track(path).has_cover)
+
+    def test_mp3_with_replay_gain_accepts_artwork(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / 'Track.mp3'
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=d=0.2',
+                            '-metadata', 'REPLAYGAIN_TRACK_GAIN=-3 dB', str(path)], check=True)
+            with path.open('rb') as stream:
+                _, audio_offset, _ = tags._read_tag(stream)
+                stream.seek(audio_offset)
+                original = stream.read()
+
+            backup_dir = path.parent / 'backups'
+            leading = path.read_bytes()[:audio_offset]
+            tags.replace_cover(tags.inspect_track(path), self.image, backup_dir=backup_dir)
+
+            self.assertEqual(tags.existing_image(tags.inspect_track(path)), self.image)
+            self.assertEqual(next(backup_dir.glob('tags-*/original.id3')).read_bytes(), leading)
+            with path.open('rb') as stream:
+                _, audio_offset, _ = tags._read_tag(stream)
+                stream.seek(audio_offset)
+                self.assertEqual(stream.read(), original)
 
 
 if __name__ == '__main__':

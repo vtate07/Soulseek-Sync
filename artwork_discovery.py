@@ -29,6 +29,8 @@ class Video:
     channel: str
     thumbnail: str
     description: str = ''
+    duration: str = ''
+    large_thumbnail: str = ''
 
 
 def video_id(url):
@@ -57,40 +59,65 @@ def api_key(data_dir):
             load_settings(data_dir)['api_key']).strip()
 
 
-def youtube_search_url(track):
-    return 'https://www.youtube.com/results?' + parse.urlencode(
-        {'search_query': ' '.join((track.artist, track.title)).strip()})
+def youtube_query(track):
+    title = re.sub(r'\s*(?:\(original mix\)|\[original mix\]|[- ]original mix)\s*$', '',
+                   tidy_title(track.title), flags=re.I)
+    return normalize(f'{track.artist} {title}')
 
 
-def _from_api(ident, snippet, *, decode=False):
+def youtube_search_url(track, query=''):
+    return 'https://www.youtube.com/results?' + parse.urlencode({'search_query': query or youtube_query(track)})
+
+
+def display_duration(value):
+    match = re.fullmatch(r'PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?', value or '')
+    if not match or not any(match.groups()):
+        return ''
+    hours, minutes, seconds = (int(x or 0) for x in match.groups())
+    return f'{hours}:{minutes:02d}:{seconds:02d}' if hours else f'{minutes}:{seconds:02d}'
+
+
+def _from_api(ident, snippet, *, decode=False, duration=''):
     thumbnails = snippet.get('thumbnails', {})
-    thumbnail = next((thumbnails[key]['url'] for key in ('medium', 'default', 'high')
+    thumbnail = next((thumbnails[key]['url'] for key in ('default', 'medium', 'high')
                       if key in thumbnails), '')
     title, channel = snippet.get('title', ''), snippet.get('channelTitle', '')
     if decode:
         title, channel = unescape(title), unescape(channel)
-    return Video(ident, title, channel, thumbnail, snippet.get('description', ''))
+    return Video(ident, title, channel, thumbnail, snippet.get('description', ''), display_duration(duration),
+                 thumbnails.get('medium', {}).get('url', ''))
 
 
-def search(track, key, *, cancel=None):
-    query = ' '.join((track.artist, track.title)).strip()
+def search(track, key, *, cancel=None, query=''):
     api = YouTubeAPI(api_key=key, cancel=cancel) if cancel is not None else YouTubeAPI(api_key=key)
-    response = api.get('search', {
-        'part': 'snippet', 'type': 'video', 'maxResults': 20, 'q': query,
-    })
-    items = {item['id']['videoId']: item['snippet'] for item in response.get('items', [])
-             if VIDEO_ID.fullmatch(item.get('id', {}).get('videoId', ''))}
-    if not items:
-        return []
-    try:
-        details = api.get('videos', {'part': 'snippet', 'id': ','.join(items)})
-    except (QuotaError, AuthorizationError, UpdaterCancelled):
-        raise
-    except YouTubeAPIError:
-        details = {}
-    snippets = {item['id']: item['snippet'] for item in details.get('items', [])}
-    return [_from_api(ident, snippets[ident]) if ident in snippets
-            else _from_api(ident, snippet, decode=True) for ident, snippet in items.items()]
+    primary = query.strip() or youtube_query(track)
+    fallback = normalize(' '.join((track.artist, version_identity(track.title)[0])))
+    queries = [primary]
+    if not query and fallback and fallback != primary:
+        queries.append(fallback)
+    videos = {}
+    for terms in queries:
+        response = api.get('search', {'part': 'snippet', 'type': 'video', 'maxResults': 12, 'q': terms})
+        for item in response.get('items', []):
+            ident = item.get('id', {}).get('videoId', '')
+            if VIDEO_ID.fullmatch(ident):
+                videos.setdefault(ident, _from_api(ident, item['snippet'], decode=True))
+        if (sum(plausible_video(track, video) for video in videos.values()) >= 2
+                and any(match_hint(track, video)[0] for video in videos.values())):
+            break
+    if videos:
+        try:
+            details = api.get('videos', {'part': 'snippet,contentDetails', 'id': ','.join(videos)})
+        except (QuotaError, AuthorizationError, UpdaterCancelled):
+            raise
+        except YouTubeAPIError:
+            details = {}
+        for item in details.get('items', []):
+            if item['id'] in videos:
+                videos[item['id']] = _from_api(item['id'], item['snippet'],
+                                               duration=item.get('contentDetails', {}).get('duration'))
+    ranked = sorted(videos.values(), key=lambda video: video_rank(track, video), reverse=True)
+    return (ranked if query else [video for video in ranked if plausible_video(track, video)])[:12]
 
 
 class _NoRedirect(request.HTTPRedirectHandler):
@@ -113,9 +140,10 @@ def lookup_video(ident, key=''):
     url = video_url(ident)
     if key:
         try:
-            response = YouTubeAPI(api_key=key).get('videos', {'part': 'snippet', 'id': ident})
+            response = YouTubeAPI(api_key=key).get('videos', {'part': 'snippet,contentDetails', 'id': ident})
             if response.get('items'):
-                return _from_api(ident, response['items'][0]['snippet'])
+                item = response['items'][0]
+                return _from_api(ident, item['snippet'], duration=item.get('contentDetails', {}).get('duration'))
         except YouTubeAPIError:
             pass
     endpoint = 'https://www.youtube.com/oembed?' + parse.urlencode({'url': url, 'format': 'json'})
@@ -126,13 +154,14 @@ def lookup_video(ident, key=''):
         raise ValueError('YouTube preview is unavailable. Open the link on YouTube to check the video.') from None
 
 
-def thumbnail_preview(video):
-    url = parse.urlsplit(video.thumbnail)
+def thumbnail_preview(video, *, large=False):
+    source = (video.large_thumbnail if large else '') or video.thumbnail
+    url = parse.urlsplit(source)
     if (url.scheme != 'https' or url.netloc not in THUMBNAIL_HOSTS or
             not url.path.startswith(f'/vi/{video.id}/')):
         return b''
     try:
-        return image_preview(_public_read(video.thumbnail, MAX_IMAGE), fit=False)
+        return image_preview(_public_read(source, MAX_IMAGE), fit=False)
     except (OSError, ValueError):
         return b''
 
@@ -159,40 +188,54 @@ def _version(title):
     return set(re.findall(VERSION, title.lower()))
 
 
-def match_hint(track, video):
-    """Estimate local track fit and prioritize channel evidence over upload claims."""
-    artist = normalize(track.artist)
-    label = normalize(track.label)
-    topic = re.search(r'\s+-\s+Topic$', video.channel, re.I)
-    channel = normalize(video.channel[:topic.start()] if topic else video.channel)
+def video_title(track, video):
     title = VIDEO_WORDS.sub('', video.title).strip()
     parts = re.split(r'\s+[-–—]\s+', title, maxsplit=1)
-    prefix, remainder = parts if len(parts) == 2 else ('', '')
-    if remainder and normalize(prefix) == artist:
-        title = remainder
-    source_title, source_versions = _title_parts(track.title)
-    video_title, video_versions = _title_parts(title)
-    byline = bool(artist and (artist == channel or normalize(prefix) == artist))
-    version_match = _version(track.title) == _version(title) and source_versions == video_versions
-    exact_recording = bool(source_title and source_title == video_title and byline and version_match)
+    if len(parts) == 2 and normalize(parts[0]) == normalize(track.artist):
+        return parts[1], True
+    return title, False
+
+
+def match_hint(track, video):
+    title, prefixed = video_title(track, video)
+    artist, label = normalize(track.artist), normalize(track.label)
+    topic = re.search(r'\s+-\s+Topic$', video.channel, re.I)
+    channel = normalize(video.channel[:topic.start()] if topic else video.channel)
+    artist_channel = bool(artist and artist == channel)
+    label_channel = bool(label and label == channel)
+    exact = bool((prefixed or artist_channel or label_channel) and version_identity(track.title)[0]
+                 and version_identity(track.title) == version_identity(title))
     generated = 'auto-generated by youtube' in video.description.casefold()
-    official = 3 if artist and channel == artist and (topic or generated) else 0
-    if not official and channel and channel in (artist, label):
-        official = 2
-    return exact_recording, official
+    official = 3 if artist_channel and (topic or generated) else 2 if artist_channel or label_channel else 0
+    return exact, official
+
+
+def plausible_video(track, video):
+    title, _ = video_title(track, video)
+    wanted = version_identity(track.title)[0]
+    actual = version_identity(title)[0]
+    if re.search(r'\b(?:dj set|dj mix|full set|compilation|livestream|'
+                 r'reaction|playlist|mega ?mix|continuous mix)\b', video.title, re.I) and wanted != actual:
+        return False
+    return bool(wanted and (wanted == actual or f' {wanted} ' in f' {actual} '))
+
+
+def video_rank(track, video):
+    exact, official = match_hint(track, video)
+    return plausible_video(track, video), exact, official
 
 
 def preferred_index(track, videos):
-    return max(range(len(videos)), key=lambda index: match_hint(track, videos[index]))
+    return max(range(len(videos)), key=lambda index: video_rank(track, videos[index]))
 
 
-def release_hint(track, video):
+def release_hint(track, video, *, use_local_album=True):
     """Use the structured album line on generated Art Tracks when available."""
     if video and 'auto-generated by youtube' in video.description.casefold():
         match = re.search(r'^.+\s+·\s+.+\n\s*([^\n]+)', video.description, re.M)
         if match and not match[1].lstrip().startswith(('℗', '©', 'Released on:')):
             return match[1].strip()
-    return track.album
+    return track.album if use_local_album else ''
 
 
 def release_links(track, video, release=''):
@@ -275,7 +318,8 @@ def known_isrc(track):
 
 
 def tidy_title(value):
-    value = value.strip()
+    value = re.sub(r'\s*[\[(]?\b(?:www\.)?[\w.-]+\.(?:com|net|org)\b[\])]?$',
+                   '', value.strip(), flags=re.I).strip()
     if '_' in value:
         match = re.search(r'[ _]+_(?=[^_]+(?:mix|edit|flip|remix|feat|bootleg|VIP)\b)', value, re.I)
         if match:

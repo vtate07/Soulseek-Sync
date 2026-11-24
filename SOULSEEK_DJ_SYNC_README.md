@@ -52,17 +52,25 @@ Spotify downloads use the same Client ID and browser sign-in as the Finder. The 
 
 The track table shows waiting/searching/downloading/validation/completed/review/failure states and the current source. **Details** exposes a bounded troubleshooting log; **Open Folder** opens the selected destination. Review is a retained file, not a failed download. The GUI shows structured track-stage progress; native Sockseek transfer bars remain available in the CLI.
 
-## Artwork Review
+## Library Cleanup & Artwork
 
-Open **Artwork Review**, choose a folder, and select **Find Artwork for All**. The starting view is **Missing artwork**. Select **All tracks** to search the whole folder. **Automatically find artwork after scanning** runs the same search in the background. **Retry Failed / Resume** picks up unfinished and temporarily blocked lookups. **Source Diagnostics** shows which service was contacted and distinguishes missing releases, missing covers, rejected matches, and request failures.
+Open **Library Cleanup & Artwork** from the desktop library controls and choose **Artwork Review** or **Standardize Filenames**.
 
-The search uses track tags, filenames, verified release identifiers, and applicable download history. It automatically checks MusicBrainz and the Cover Art Archive, including relevant release-group artwork. It also checks for matching artwork already in your library or beside the MP3. MusicBrainz requests are paced through one shared queue. Successful metadata and artwork references are cached. Temporary failures stay eligible for retry.
+### Artwork Review
 
-Select a track to compare images, see the source and edition, or choose **Try Another Candidate**. **Find Release Artwork** offers the proposed edition, the original artist or label release when available, and browser search. You can choose a local image or paste a direct HTTPS image URL from a permitted source. Check the edition and image permissions before **Approve and Save**. For batch approval, mark individual high-confidence covers as reviewed, then select **Approve Reviewed High-Confidence Covers**.
+The track browser shows the embedded cover on the left of each row and the proposed replacement beside it. The right panel shows several YouTube results for the selected track. You can adjust the search terms, open a result in the browser, or paste a video URL. **Settings** contains automatic search, YouTube preview consent, and the optional YouTube Data API key. Browser search and pasted public video previews are available without a key. API results are cached for up to seven days.
 
-**YouTube Settings** contains optional preview consent and API-key configuration. With preview consent and an API key, the queue automatically searches for matching Art Tracks or artist and label uploads. **Open Search** works without a key. After opting in, public videos that support oEmbed can be previewed from a pasted URL without a key. Video thumbnails are used for identification only.
+Select a video to look up its verified release cover. **Try Another Candidate** advances to the next result and keeps the choice with the track. If an embeddable release image is unavailable, choose a JPEG or PNG or enter a direct HTTPS image URL you have permission to use. YouTube thumbnails are used for identification. MusicBrainz and Cover Art Archive run in the background.
 
-Discovery reads your files and sends query metadata such as artist, title, release name, or ISRC to the relevant catalog. It leaves files untouched. Approved changes replace the front cover at the same path and preserve audio bytes, other ID3 frames, and trailing tags. [MusicBrainz rate limiting](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting) · [Cover Art Archive API](https://musicbrainz.org/doc/Cover_Art_Archive/API) · [YouTube public API authentication](https://developers.google.com/youtube/data/guides/authentication)
+Found covers for missing artwork are queued by default. Review them in **Selected for update**, toggle the Artwork column, or use **Include** and **Skip** on highlighted tracks. **Update Selected Covers** applies the queued images across the folder. DJ Sync validates the new front cover and backs up the original leading ID3 tag under **Artwork Review/Backups** in its app data. Artwork updates preserve audio bytes, other ID3 frames, and filenames. [MusicBrainz rate limiting](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting) · [Cover Art Archive API](https://musicbrainz.org/doc/Cover_Art_Archive/API) · [YouTube API authentication](https://developers.google.com/youtube/data/guides/authentication)
+
+### Standardize Filenames
+
+Choose the default library, another folder, or an individual file. The preview uses audio tags, download history, and filename or directory evidence to suggest **Artist - Title (Version)**. File extensions stay as they were. Check uncertain names, review optional YouTube credit evidence, and edit proposals before applying. Only included rows are renamed.
+
+The preview checks available Mixxx databases read-only. **Locate Mixxx Database** lets you add a database outside the usual locations. Known Mixxx references start unchecked. Applying or undoing a rename asks you to review potential Mixxx and Rekordbox relinking. DJ software databases are left untouched.
+
+Each batch checks for collisions before moving files and records a rollback manifest in **Filename Renames** in the app data directory. **Undo From Manifest** verifies that files still match the recorded state and restores the original paths without overwriting newer files.
 
 ## Audio Quality
 

@@ -298,6 +298,7 @@ class Application:
         self.youtube_window = None
         self.overnight_window = None
         self.artwork_window = None
+        self.filename_window = None
         self.closing_updater = False
         self.replacing = False
         self.notice = ""
@@ -424,7 +425,11 @@ class Application:
         duplicates = ttk.Button(table_actions, text='Check Library Duplicates', command=self.check_library_duplicates)
         duplicates.pack(side='left', padx=(10, 0))
         self.controls.append(duplicates)
-        artwork = ttk.Button(table_actions, text='Artwork Review', command=self.artwork_review)
+        artwork = ttk.Menubutton(table_actions, text='Library Cleanup & Artwork')
+        library_menu = tk.Menu(artwork, tearoff=False)
+        library_menu.add_command(label='Artwork Review', command=self.artwork_review)
+        library_menu.add_command(label='Standardize Filenames', command=self.standardize_filenames)
+        artwork.configure(menu=library_menu)
         artwork.pack(side='left', padx=(10, 0))
         self.controls.append(artwork)
         convert = ttk.Button(table_actions, text='Convert All FLAC to MP3', command=self.convert_all_flac)
@@ -638,6 +643,17 @@ class Application:
             self.artwork_window.choose_folder(initial=self.library_root)
         self.artwork_window.window.deiconify()
         self.artwork_window.window.lift()
+
+    def standardize_filenames(self, initial=None):
+        def open_review():
+            from library_filenames_gui import FilenameReview
+            if self.filename_window is None or not self.filename_window.window.winfo_exists():
+                self.filename_window = FilenameReview(self, initial)
+            else:
+                self.filename_window.window.lift()
+                if initial:
+                    self.filename_window.load(initial)
+        self._guard(open_review)
 
     def check_library_duplicates(self):
         folder = self.filedialog.askdirectory(parent=self.root, initialdir=self.library_root, mustexist=True)
