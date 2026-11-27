@@ -17,19 +17,28 @@ CLIENT_ID_SETTING = 'spotify_client_id'
 
 
 def playlist_id(value):
+    return _resource_id(value, 'playlist')
+
+
+def track_id(value):
+    return _resource_id(value, 'track')
+
+
+def _resource_id(value, kind):
     value = str(value or '').strip()
     parts = urlsplit(value)
     if parts.scheme == 'https' and parts.netloc.lower() == 'open.spotify.com':
-        match = re.fullmatch(r'/(?:intl-[a-z-]+/)?playlist/([A-Za-z0-9]{22})/?', parts.path)
+        match = re.fullmatch(rf'/(?:intl-[a-z-]+/)?{kind}/([A-Za-z0-9]{{22}})/?', parts.path)
     else:
-        match = re.fullmatch(r'spotify:playlist:([A-Za-z0-9]{22})', value)
+        match = re.fullmatch(rf'spotify:{kind}:([A-Za-z0-9]{{22}})', value)
     return match[1] if match else None
 
 
 def track_metadata(track):
     track = track if isinstance(track, dict) else {}
     title = track.get('name') or 'Unavailable Spotify track'
-    artists = [artist['name'] for artist in track.get('artists') or [] if artist.get('name')]
+    artists = [artist['name'] for artist in track.get('artists') or []
+               if isinstance(artist, dict) and artist.get('name')]
     duration = track.get('duration_ms')
     seconds = duration / 1000 if type(duration) is int and duration > 0 else 0
     available = bool(track.get('type') == 'track' and artists and seconds and track.get('name'))
@@ -114,7 +123,7 @@ def authorize(client_id, cancel, *, scope=''):
     return {'Authorization': f'Bearer {token}'}
 
 
-def read_playlist(ident, client_id, limit, cancel, *, limit_from_end=False):
+def read_playlist(ident, client_id, limit, cancel, *, limit_from_end=False, complete=False):
     from youtube_extended import PlanError, _check
 
     headers = authorize(client_id, cancel, scope='playlist-read-private playlist-read-collaborative')
@@ -122,23 +131,41 @@ def read_playlist(ident, client_id, limit, cancel, *, limit_from_end=False):
     title = _json(base + '?fields=name', headers=headers).get('name') or 'Spotify playlist'
     tail = limit if limit_from_end else None
     entries = deque(maxlen=tail) if tail else []
-    maximum = limit or 5001
+    maximum = None if complete else limit or 5001
     offset = 0
-    while tail or offset < maximum:
+    total = None
+    while maximum is None or tail or offset < maximum:
         _check(cancel)
-        query = urlencode({'limit': 50 if tail else min(50, maximum - offset), 'offset': offset})
+        query = urlencode({'limit': 50 if maximum is None or tail else min(50, maximum - offset),
+                           'offset': offset})
         page = _json(f'{base}/items?{query}', headers=headers)
         items = page.get('items')
         if not isinstance(items, list) or (not items and page.get('next')):
             raise PlanError('Spotify returned an incomplete playlist page.')
+        if complete:
+            page_total = page.get('total')
+            if (page.get('offset', offset) != offset or
+                    (total is not None and page_total != total)):
+                raise PlanError('Spotify playlist changed or returned out-of-order pages. Recheck Playlist to retry.')
+            total = page_total
         entries.extend(entry.get('item', entry.get('track')) if isinstance(entry, dict) else None
                        for entry in items)
         offset += len(items)
         if not page.get('next'):
             break
-    if len(entries) > 5000:
+    if complete and type(total) is int and offset != total:
+        raise PlanError(f'Spotify returned only {offset} of {total} playlist entries. Recheck Playlist to retry.')
+    if not complete and len(entries) > 5000:
         raise PlanError('Playlist exceeds 5000 entries. Enter a track count and scan again.')
     return title, list(entries)[:maximum]
+
+
+def read_track(ident, client_id, cancel):
+    from youtube_extended import _check
+
+    headers = authorize(client_id, cancel)
+    _check(cancel)
+    return _json(f'https://api.spotify.com/v1/tracks/{ident}', headers=headers)
 
 
 def search_tracks(query, headers):

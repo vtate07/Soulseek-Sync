@@ -72,6 +72,13 @@ class YtDlpReader:
     def soundcloud_metadata(self, url, *, playlist=False, end=None):
         return self._extract(url, flat=playlist, end=end)
 
+    def playlist_snapshot(self, url):
+        """Read the full ordered playlist before narrowing any Finder results."""
+        return self._extract(url, flat=True)
+
+    def track_snapshot(self, url):
+        return self._extract(url)
+
     def _launch(self, target, *, flat, end):
         # The local budget counts real yt-dlp launches, including one bounded retry.
         self._wait_until(self.last_request + 0.5)

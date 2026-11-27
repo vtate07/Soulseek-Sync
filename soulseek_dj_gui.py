@@ -429,6 +429,7 @@ class Application:
         library_menu = tk.Menu(artwork, tearoff=False)
         library_menu.add_command(label='Artwork Review', command=self.artwork_review)
         library_menu.add_command(label='Standardize Filenames', command=self.standardize_filenames)
+        library_menu.add_command(label='Check Playlist Downloads', command=self.check_playlist_downloads)
         artwork.configure(menu=library_menu)
         artwork.pack(side='left', padx=(10, 0))
         self.controls.append(artwork)
@@ -654,6 +655,20 @@ class Application:
                 if initial:
                     self.filename_window.load(initial)
         self._guard(open_review)
+
+    def check_playlist_downloads(self):
+        def open_comparison():
+            from playlist_downloads_gui import PlaylistDownloads
+
+            comparison = getattr(self, 'playlist_downloads_window', None)
+            if comparison is None or not comparison.window.winfo_exists():
+                self.playlist_downloads_window = PlaylistDownloads(self)
+            else:
+                comparison.refresh_sources()
+                comparison.window.deiconify()
+                comparison.window.lift()
+
+        self._guard(open_comparison)
 
     def check_library_duplicates(self):
         folder = self.filedialog.askdirectory(parent=self.root, initialdir=self.library_root, mustexist=True)

@@ -807,7 +807,7 @@ def playlist_metadata(playlist, limit=None, runner=None, *, limit_from_end=False
     return [entry for entry in (entries[-tail:] if tail else entries) if isinstance(entry, dict)]
 
 
-def playlist_track(entry, runner=None):
+def playlist_track(entry, runner=None, *, enrich=True):
     """Use the normal version only as identity/duration metadata, never as audio."""
     if entry.get('provider') == 'spotify':
         title, artists, seconds, available = spotify_source.track_metadata(entry)
@@ -829,7 +829,7 @@ def playlist_track(entry, runner=None):
     data = dict(entry)
     ambiguous_credit = isinstance(data.get('artist'), str) and bool(re.search(r'[,;&]|\s[xX]\s', data['artist']))
     needs_metadata = not ((data.get('artist') or data.get('artists')) and data.get('track') and data.get('duration'))
-    if needs_metadata or (ambiguous_credit and not data.get('artists')):
+    if enrich and (needs_metadata or (ambiguous_credit and not data.get('artists'))):
         try:
             res = runner(["yt-dlp", "--ignore-config", "--no-warnings", "--no-playlist",
                           "--dump-single-json", "--skip-download", uri],
@@ -1467,7 +1467,8 @@ def credits_payload(item):
     credits = credit_info(item)
     return json.dumps({'artist': credits.full, 'artists': list(credits.primary),
                        'featured_artists': list(credits.featured),
-                       **{key: item[key] for key in ('matched_platform', 'matched_url', 'matched_relation', 'remixers')
+                       **{key: item[key] for key in ('matched_platform', 'matched_url', 'matched_relation', 'remixers',
+                                                    'soulseek_path')
                           if item.get(key)}})
 
 
@@ -2923,7 +2924,9 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
                      cutoff_hz=event['cutoff_hz'],
                      audio_source=({'soundcloud': 'soundcloud_best_q0', 'youtube': 'youtube_opus_q0'}
                                    .get(provider, 'soulseek_native')),
-                     credits_json=credits_payload(item), media_id=source_media_id(item),
+                     credits_json=credits_payload({**item, 'soulseek_path': candidate_share(candidate)}
+                                                  if candidate and provider == 'soulseek' else item),
+                     media_id=source_media_id(item),
                      source_playlist_url=playlist_reference(playlist.get('url')),
                      custom_playlist_destination=1 if custom else None, **timing)
         rank = max(quality_rank(result) for result in measurements)

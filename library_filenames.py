@@ -119,13 +119,27 @@ def infer_folder(path, album, root):
     return candidate
 
 
-def read_tags(path):
-    result = run_command(['ffprobe', '-v', 'error', '-show_entries', 'format_tags=artist,title,album',
+def read_tags(path, *, with_duration=False):
+    fields = 'format_tags=artist,title,album'
+    if with_duration:
+        fields += (',version,mix,remixer:format=duration:stream=duration,codec_type:'
+                   'stream_tags=artist,title,album,version,mix,remixer')
+    result = run_command(['ffprobe', '-v', 'error', '-show_entries', fields,
                           '-of', 'json', str(path)], capture_output=True, text=True, timeout=12)
     if result.returncode:
+        if with_duration:
+            raise ValueError('Could not read audio metadata')
         return {}
-    data = json.loads(result.stdout).get('format', {}).get('tags', {})
-    return {key.casefold(): clean(value) for key, value in data.items() if isinstance(value, str)}
+    data = json.loads(result.stdout)
+    container = data.get('format') or {}
+    tags = dict(container.get('tags') or {})
+    if with_duration:
+        stream = next((item for item in data.get('streams', []) if item.get('codec_type') == 'audio'), None)
+        if stream is None:
+            raise ValueError('No readable audio stream')
+        tags = {**(stream.get('tags') or {}), **tags}
+        tags['duration'] = container.get('duration') or stream.get('duration') or ''
+    return {key.casefold(): clean(value) for key, value in tags.items() if isinstance(value, str)}
 
 
 def read_history(database, paths):
@@ -207,14 +221,27 @@ def mixxx_references(databases):
     return references, errors
 
 
-def scan(target, database, references, cancel):
+def audio_paths(target, cancel, *, onerror=None, skip_directory=None):
+    """Enumerate supported audio paths without following symlinks."""
     if target.is_file():
-        files = [target] if target.suffix.lower() in AUDIO and not target.is_symlink() else []
-        root = target.parent.parent
-    else:
-        files = sorted(path for path in target.rglob('*') if path.suffix.lower() in AUDIO
-                       and not path.is_symlink() and path.is_file())
-        root = target
+        return [target] if target.suffix.lower() in AUDIO and not target.is_symlink() else []
+    files = []
+    for folder, subdirs, names in os.walk(target, onerror=onerror):
+        if cancel.is_set():
+            break
+        parent = Path(folder)
+        if skip_directory is not None:
+            subdirs[:] = [name for name in subdirs if parent / name != skip_directory]
+        for name in names:
+            path = parent / name
+            if path.suffix.lower() in AUDIO and not path.is_symlink() and path.is_file():
+                files.append(path)
+    return sorted(files)
+
+
+def scan(target, database, references, cancel):
+    files = audio_paths(target, cancel)
+    root = target.parent.parent if target.is_file() else target
     history = read_history(database, files)
     proposals, errors = [], []
     for path in files:
