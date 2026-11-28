@@ -141,3 +141,61 @@ class OvernightLibraryTests(unittest.TestCase):
         self.assertEqual(track['status'], 'upgraded')
         self.assertNotEqual(library.digest(self.path), library.digest(self.original))
         self.assertEqual(library.digest(track['publication']['backup']), library.digest(self.original))
+
+    def test_manual_improvement_preserves_mp3_path_tags_and_rollback(self):
+        self.track.update(manual_request=True, current_quality='PASS')
+        verified = self.verify(self.good)
+        self.assertTrue(verified['applicable'], verified['alignment'])
+        start, _ = library.tag_bounds(self.path)
+        tags = self.path.read_bytes()[:start]
+        self.track['verified'] = verified
+        self.track['action'] = {'kind': 'apply', 'token': 'manual-apply', 'previous': self.track['fingerprint']}
+        library.apply(self.track, lambda: None)
+        self.assertTrue(self.path.is_file())
+        self.assertEqual(self.path.read_bytes()[:start], tags)
+        self.assertNotEqual(library.digest(self.path), library.digest(self.original))
+        self.track['action'] = {'kind': 'rollback', 'token': 'manual-rollback', 'previous': sync.fingerprint(self.path)}
+        library.rollback(self.track, lambda: None)
+        self.assertEqual(library.digest(self.path), library.digest(self.original))
+
+    def test_inconclusive_manual_candidate_is_reviewable_and_never_auto_applied(self):
+        sync.encode_mp3(self.good, self.path)
+        before = library.digest(self.path)
+        self.track.update(manual_request=True, fingerprint=sync.fingerprint(self.path))
+        share = candidate(seconds=6, size=self.good.stat().st_size)
+        daemon = Daemon()
+        daemon.result = [share]
+        store = overnight.Store(self.stage)
+        state = overnight.create_session([self.track], ['Library'], overnight.Settings(),
+                                         'http://127.0.0.1:5030', 1000, automatic=True,
+                                         order=overnight.QUEUE_MANUAL_ONLY)
+        scheduler = overnight.Scheduler(store, state, self.cfg, backend=daemon, clock=lambda: 1005)
+        self.addCleanup(scheduler.close)
+        for _ in range(4):
+            scheduler.tick()
+        track = state['tracks'][0]
+        operation = track['transfer']
+        incoming = Path(operation['stage']) / self.good.name
+        shutil.copy2(self.good, incoming)
+        daemon.terminal(operation['job'], downloadSource='Soulseek', resolvedUsername=share.username,
+                        resolvedFilename=share.share_path, downloadPath=str(incoming))
+        scheduler.tick()
+        scheduler.tick()
+        scheduler.verifying[1].result(timeout=30)
+        scheduler.tick()
+        self.assertEqual(track['status'], 'review')
+        self.assertFalse(track['verified']['applicable'])
+        self.assertTrue(Path(track['verified']['staged']).is_file())
+        self.assertNotIn('action', track)
+        self.assertEqual(library.digest(self.path), before)
+
+    def test_manual_lossless_original_is_reviewed_at_its_existing_path(self):
+        self.path = self.path.with_suffix('.flac')
+        shutil.copy2(self.transcode, self.path)
+        self.track.update(path=str(self.path), fingerprint=sync.fingerprint(self.path), manual_request=True)
+        before = library.digest(self.path)
+        verified = self.verify(self.good)
+        self.assertFalse(verified['applicable'])
+        self.assertIn('original format and path are preserved', verified['alignment'])
+        self.assertEqual(Path(verified['staged']).suffix, '.mp3')
+        self.assertEqual(library.digest(self.path), before)

@@ -7,7 +7,10 @@ import shutil
 from subprocess import TimeoutExpired
 
 import soulseek_dj_sync as sync
+from library_filenames import read_tags
 from overnight_library import alignment, digest
+from overnight_selection import title_with_version
+from playlist_downloads import versioned_title
 
 
 YOUTUBE = 'youtube_opus_q0'
@@ -125,7 +128,7 @@ def eligible_tracks(cfg):
                                             row['item']['artist'].casefold(), row['item']['title'].casefold(), row['path']))
 
 
-def assess(item, candidate, tolerance):
+def assess(item, candidate, tolerance, *, manual=False):
     issue, score = sync.assess(item, candidate, require_extended=False, tolerance=tolerance)
     if not issue:
         original = sync.source_title(sync.credit_info(item))
@@ -136,8 +139,27 @@ def assess(item, candidate, tolerance):
         remaster = r'\b(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?\b'
         if re.findall(remaster, original.casefold()) != re.findall(remaster, proposed.casefold()):
             issue = 'Remaster identity differs from the reference'
+        if manual:
+            remixers = item.get('remixers') or ()
+            if versioned_title(original, remixers=remixers)[1] != versioned_title(proposed, remixers=remixers)[1]:
+                issue = 'Mix or edit label differs from the selected recording'
     candidate.score = score if not issue else 0
     return issue or sync.advertised_quality(candidate)
+
+
+def confirm_manual_tags(item, incoming):
+    tags = read_tags(incoming, with_duration=True)
+    artist, title = tags.get('artist', ''), title_with_version(tags)
+    credits = sync.credit_info(item)
+    if artist and sync.nrm(artist) not in ('unknown', 'unknown artist', 'various artists'):
+        if not sync.candidate_identity(credits, 'Track.mp3', '', artist).artist_ok:
+            raise ValueError('Embedded artist differs from the selected recording')
+    if title and sync.nrm(title) not in ('unknown', 'unknown title', 'untitled track'):
+        remixers = item.get('remixers') or ()
+        core, labels = versioned_title(sync.source_title(credits), remixers=remixers)
+        candidate_core, candidate_labels = versioned_title(title, remixers=remixers)
+        if core != candidate_core or (candidate_labels and candidate_labels != labels):
+            raise ValueError('Embedded title or version differs from the selected recording')
 
 
 def check_original(track):
@@ -162,7 +184,10 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
             or (candidate.size and incoming.stat().st_size != candidate.size)):
         raise ValueError('Incomplete or unexpected audio file in transfer staging')
     original = check_original(track)
+    manual = track.get('manual_request', False)
     sync.confirm_advertised_artist(track['item'], candidate, incoming)
+    if manual:
+        confirm_manual_tags(track['item'], incoming)
     original_path = Path(track['path'])
     original_hash = digest(original_path)
     quality = sync.analyze_audio(incoming, cfg=cfg, policy='soulseek',
@@ -171,7 +196,7 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
         raise ValueError(quality['reason'])
     metadata = {**quality['metadata'], 'duration': quality['decoded_duration']}
     candidate.seconds = metadata['duration']
-    issue = assess({**track['item'], 'seconds': original['duration']}, candidate, tolerance)
+    issue = assess({**track['item'], 'seconds': original['duration']}, candidate, tolerance, manual=manual)
     if issue:
         raise ValueError('Decoded audio: ' + issue)
     if metadata['channels'] < original['channels']:
@@ -200,21 +225,29 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
     replacement_meta = {**replacement['metadata'], 'duration': replacement.get('decoded_duration'),
                         'cutoff_hz': replacement.get('cutoff_hz')}
     gain = sync.audio_quality.quality_gain(baseline, replacement, cfg.get('quality_preset'))
-    safe, alignment_note = alignment(original_path, staged, original_meta, replacement_meta, work)
+    aligned, alignment_note = alignment(original_path, staged, original_meta, replacement_meta, work)
     if not gain:
         alignment_note = 'Existing audio retained: comparison did not demonstrate a quality gain. ' + alignment_note
-    elif safe:
+    elif aligned:
         alignment_note = gain + '. ' + alignment_note
     if event['status'] != 'PASS_BASIC_SCREEN':
         alignment_note += ' Candidate warnings: ' + event['reason']
     # Alignment is required even for manual same-path replacement of compared audio.
-    improved = bool(gain and safe)
+    improved = bool(gain and aligned)
+    applicable = improved and original_path.suffix.lower() == '.mp3'
+    if manual and applicable and max(sync.quality_rank(quality), sync.quality_rank(replacement)) >= 2:
+        applicable = False
+        alignment_note += ' The candidate has a substantial audio warning and is available for review.'
+    if original_path.suffix.lower() != '.mp3':
+        alignment_note += ' The staged 320 kbps MP3 is available for review. The original format and path are preserved.'
     advisory_codes = {'spectrum', 'high_band'}
-    safe = (improved and sync.quality_rank(quality) < 2 and sync.quality_rank(replacement) < 2
+    safe = (applicable and sync.quality_rank(quality) < 2 and sync.quality_rank(replacement) < 2
             and (set(quality['codes']) | set(replacement['codes'])) <= advisory_codes)
     check_original(track)
     if digest(original_path) != original_hash:
         raise ValueError('Original changed during verification')
     return {'staged': str(staged), 'original_hash': original_hash, 'staged_hash': digest(staged),
             'original': original_meta, 'candidate': metadata, 'replacement': replacement_meta,
-            'quality': event['reason'], 'improved': improved, 'safe': safe, 'alignment': alignment_note}
+            'quality': event['reason'], 'replacement_status': replacement['status'],
+            'improved': improved, 'applicable': applicable, 'safe': safe,
+            'aligned': aligned, 'alignment': alignment_note}

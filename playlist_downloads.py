@@ -62,7 +62,7 @@ def _label(value):
     return ''
 
 
-def _title(value, version='', remixers=()):
+def versioned_title(value, version='', remixers=()):
     """Keep explicit mix labels that the shared song key intentionally collapses."""
     value = normalize_title(value)
     labels = {_label(version) or normalize(version)} if version.strip() else set()
@@ -131,7 +131,7 @@ def _evidence(source, data, *, folders=(), inferred_split=False):
     if data.get('structured_artists') is False:
         credits = credit_info({'title': title, 'artist': artist, 'featured_artists': list(credits.featured)})
     version = data.get('version')
-    core, versions = _title(credits.title, version if isinstance(version, str) else '', _remixers(data))
+    core, versions = versioned_title(credits.title, version if isinstance(version, str) else '', _remixers(data))
     return Evidence(source, credits.full, title, credits, core, versions, data.get('media_id') or '',
                     data.get('uri') or data.get('source_url') or '', folders, inferred_split)
 
@@ -357,7 +357,7 @@ def _history_paths(db, references):
 def saved_folder(playlist, root, store, database, slug):
     url = playlist['url']
     reference = playlist_source(url)[1]
-    remembered = store.folder(reference)
+    remembered = store.folder(reference) if store else None
     if remembered:
         return remembered
     if playlist.get('output_dir'):
@@ -452,7 +452,7 @@ def _history_evidence(rows, mtime):
     title = first['source_title'] or ''
     version = ''
     if ((history_data.get('selected_extended') or history_data.get('matched_relation') == 'extended')
-            and not _title(title)[1]):
+            and not versioned_title(title)[1]):
         version = 'extended mix'
     yield _evidence('Download history', {**history_data, 'artist': first['source_artist'] or '', 'title': title,
                                          'media_id': ids[0], 'uri': ids[1], 'version': version})

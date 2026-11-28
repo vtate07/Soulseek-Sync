@@ -154,6 +154,8 @@ def apply(track, checkpoint):
     verified = track['verified']
     if verified.get('improved') is False:
         raise ValueError('Existing audio retained: the comparison did not verify a compatible improvement')
+    if original.suffix.lower() != '.mp3' or verified.get('applicable') is False:
+        raise ValueError(verified.get('alignment') or 'A compatible same-path MP3 replacement is unavailable')
     staged = Path(verified['staged'])
     action = track['action']
     prepared = staged.parent / 'publication.mp3'
@@ -165,10 +167,12 @@ def apply(track, checkpoint):
         if digest(original) != verified['original_hash'] or digest(staged) != verified['staged_hash']:
             raise ValueError('Original or staged audio changed since verification')
         preserve_tags(original, staged, prepared)
-        if action.get('automatic'):
+        if action.get('automatic') or track.get('manual_request'):
             safe, reason = alignment(original, prepared, verified['original'], sync.probe(prepared), prepared.parent)
             if not safe:
                 track.update(reason=reason)
+                if track.get('manual_request'):
+                    verified.update(applicable=False, alignment=reason)
                 track.pop('action')
                 checkpoint()
                 prepared.unlink(missing_ok=True)
@@ -225,12 +229,21 @@ def _record(track, action, *, replacing):
                           (str(original), reason)).fetchone():
             meta = verified['replacement' if replacing else 'original']
             from overnight_audio import UPGRADE, YOUTUBE
+            status = 'PASS_BASIC_SCREEN'
+            source = UPGRADE if replacing else YOUTUBE
+            if track.get('manual_request'):
+                source = UPGRADE if replacing else track.get('source')
+                if not replacing and not source:
+                    status = 'OVERNIGHT_ROLLBACK'
+                elif (verified.get('replacement_status') if replacing else track.get('current_quality')) in (
+                        'REVIEW', 'LAST RESORT'):
+                    status = 'REVIEW_SPECTRUM'
             sync.record(connection=db, output_file=str(original), source_file=verified['staged'],
                         source_artist=item['artist'], source_title=item['title'], source_ref=item['uri'],
                         media_id=item.get('media_id'), credits_json=sync.credits_payload(item),
-                        status='PASS_BASIC_SCREEN', reason=reason, input_codec=meta['codec'],
+                        status=status, reason=reason, input_codec=meta['codec'],
                         input_bitrate=round(meta['kbps']), cutoff_hz=meta['cutoff_hz'],
-                        audio_source=UPGRADE if replacing else YOUTUBE,
+                        audio_source=source,
                         **(verified.get('timing', {}) if replacing else {}))
             db.execute('UPDATE playlist_selections SET fingerprint=? WHERE output_file=? AND fingerprint=?',
                        (current, str(original), action['previous']))

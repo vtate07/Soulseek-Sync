@@ -17,10 +17,16 @@ from uuid import uuid4
 import overnight_audio as audio
 from overnight_backend import AuthenticationError, DaemonError, DaemonProcess, RequestRejected, SockseekDaemon
 import overnight_library as library
+from overnight_selection import MANUAL_REQUEST
+from playlist_downloads import versioned_title
 import soulseek_dj_sync as sync
 
 
 SETTINGS_KEY = 'overnight_upgrade'
+QUEUE_AUTO = 'Automatic priority order'
+QUEUE_MANUAL_FIRST = 'Manual requests first'
+QUEUE_MANUAL_ONLY = 'Manual requests only'
+QUEUE_ORDERS = (QUEUE_AUTO, QUEUE_MANUAL_FIRST, QUEUE_MANUAL_ONLY)
 PEER_LIMIT = 2
 SEARCH_TIMEOUT = 90
 RECONCILE_SECONDS = 45
@@ -105,6 +111,7 @@ class Store:
         self.last_checkpoint = None
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, updated REAL, state TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS manual_requests (path TEXT PRIMARY KEY, track TEXT NOT NULL)')
 
     def connect(self):
         return closing(sqlite3.connect(self.path))
@@ -124,14 +131,30 @@ class Store:
                 raise ValueError('An overnight window is already managing these sessions') from exc
             yield
 
-    def save(self, state):
+    def save(self, state, *, consume_requests=False):
         serialized = json.dumps(state, allow_nan=False)
         checkpoint = (state['id'], serialized)
         if checkpoint != self.last_checkpoint:
             with self.connect() as db, db:
                 db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?,?)',
                            (state['id'], time.time(), serialized))
+                if consume_requests:
+                    db.executemany('DELETE FROM manual_requests WHERE path=?',
+                                   ((t['path'],) for t in state['tracks'] if t.get('manual_request')))
             self.last_checkpoint = checkpoint
+
+    def manual_requests(self):
+        with self.connect() as db:
+            return [json.loads(track) for (track,) in db.execute('SELECT track FROM manual_requests ORDER BY rowid')]
+
+    def add_manual_requests(self, tracks):
+        with self.connect() as db, db:
+            db.executemany('INSERT INTO manual_requests VALUES (?,?) ON CONFLICT(path) DO UPDATE SET track=excluded.track',
+                           ((t['path'], json.dumps(t, allow_nan=False)) for t in tracks))
+
+    def remove_manual_requests(self, paths):
+        with self.connect() as db, db:
+            db.executemany('DELETE FROM manual_requests WHERE path=?', ((path,) for path in paths))
 
     def list_sessions(self):
         with self.connect() as db:
@@ -157,19 +180,52 @@ class Store:
             raise ValueError('The saved overnight session could not be read. Staged files are preserved.') from exc
 
 
-def create_session(tracks, scope, settings, endpoint, now, *, eligible_count=None, automatic=False, tolerance=3):
+def merge_requests(tracks):
+    by_path = {}
+    for track in tracks:
+        path = track['path']
+        previous = by_path.get(path)
+        if previous is None:
+            by_path[path] = track
+        elif bool(previous.get('manual_request')) != bool(track.get('manual_request')):
+            automatic, manual = (track, previous) if previous.get('manual_request') else (previous, track)
+            item = manual['item']
+            audited = automatic['item']
+            if not (item['artist'] and item['title']):
+                item = audited
+            elif all(sync.nrm(item[key]) == sync.nrm(audited[key]) for key in ('artist', 'title')):
+                item = {**audited, **item, 'uri': audited['uri']}
+            by_path[path] = {**automatic, **manual, 'item': item, 'automatic_request': True,
+                             'playlists': sorted(set(automatic['playlists']) | set(manual['playlists']))}
+        else:
+            by_path[path] = track
+    return list(by_path.values())
+
+
+def order_requests(tracks, order):
+    if order not in QUEUE_ORDERS:
+        raise ValueError('Choose an overnight queue order')
+    tracks = merge_requests(tracks)
+    if order == QUEUE_MANUAL_ONLY:
+        tracks = [t for t in tracks if t.get('manual_request')]
+    return sorted(tracks, key=lambda t: (
+        order == QUEUE_MANUAL_FIRST and not t.get('manual_request'),
+        -t.get('priority', 0), -t.get('priority_coverage', 0), -t.get('priority_bandwidth', 0)))
+
+
+def create_session(tracks, scope, settings, endpoint, now, *, eligible_count=None, automatic=False, tolerance=3,
+                   order=QUEUE_AUTO):
+    tracks = order_requests(tracks, order)
     if not tracks:
         raise ValueError('Select at least one eligible track')
-    by_path = {track['path']: track for track in tracks}
     return {'version': 2, 'id': str(uuid4()), 'scope': list(scope), 'settings': asdict(settings),
-            'automatic': automatic, 'tolerance': tolerance,
+            'automatic': automatic, 'tolerance': tolerance, 'order': order,
             'endpoint': endpoint, 'started': now, 'window_start': now, 'ends': now + settings.hours * 3600,
             'mode': 'running', 'eligible_count': len(tracks) if eligible_count is None else eligible_count,
             'tracks': [
                 {**track, 'id': str(uuid4()), 'status': 'pending', 'reason': '', 'candidates': {},
                  'attempts': [], 'diagnostics': [], 'queries_done': 0}
-                for track in sorted(by_path.values(), key=lambda t: (-t.get('priority', 0), -t.get('priority_coverage', 0),
-                                                             -t.get('priority_bandwidth', 0)))]}
+                for track in tracks]}
 
 
 def candidate_key(candidate):
@@ -179,6 +235,17 @@ def candidate_key(candidate):
 def song_key(track):
     item = track['item']
     return item.get('media_id') or item.get('uri') or (sync.nrm(item['artist']), sync.nrm(item['title']))
+
+
+def search_queries(track):
+    item = track['item']
+    queries = sync.lossless_searches(item)
+    if track.get('manual_request') and queries:
+        _, labels = versioned_title(item['title'], remixers=item.get('remixers') or ())
+        if labels:
+            versioned = ' '.join((queries[0], *labels))
+            queries = list(dict.fromkeys((queries[0], versioned + ' flac', versioned, *queries)))
+    return queries
 
 
 class Scheduler:
@@ -383,7 +450,8 @@ class Scheduler:
     def _collect_results(self, track, op):
         count = 0
         for candidate in self.backend.results(op['job'], op['query']):
-            issue = audio.assess(track['item'], candidate, self.state['tolerance'])
+            issue = audio.assess(track['item'], candidate, self.state['tolerance'],
+                                 manual=track.get('manual_request', False))
             if issue:
                 if len(track['diagnostics']) < 100:
                     track['diagnostics'].append({'share': candidate.remote_path, 'reason': issue})
@@ -567,17 +635,25 @@ class Scheduler:
         if op.get('timing'):
             verified['timing'] = op['timing']
         incoming = Path(track.pop('incoming'))
-        op.update(result='rejected' if verified.get('improved') is False else 'verified',
+        manual = track.get('manual_request')
+        review_only = verified.get('improved') is False or (
+            manual and Path(track['path']).suffix.lower() == '.mp3' and verified.get('applicable') is False)
+        op.update(result=('compared' if manual else 'rejected') if review_only else 'verified',
                   reason=verified.get('alignment', verified['quality']))
         track['attempts'][-1] = op
-        if verified.get('improved') is False:
-            track.update(status='pending', reason=verified['alignment'], compared=verified)
-            self.save()
-            return
-        track.pop('compared', None)
-        track.update(status='review', reason=verified.get('alignment', verified['quality']), verified=verified)
-        if self.state['automatic'] and verified.get('safe') and self.state['mode'] != 'stopping':
-            self._prepare_action(track, 'apply', automatic=True)
+        if review_only:
+            track.update(status='pending', reason=verified['alignment'])
+            previous = track.get('compared', {})
+            if not manual or not previous.get('aligned') or verified.get('aligned'):
+                track['compared'] = verified
+            if not manual:
+                self.save()
+                return
+        else:
+            track.pop('compared', None)
+            track.update(status='review', reason=verified.get('alignment', verified['quality']), verified=verified)
+            if self.state['automatic'] and verified.get('safe') and self.state['mode'] != 'stopping':
+                self._prepare_action(track, 'apply', automatic=True)
         self.save()
         try:
             stage = self._stage(track, op)
@@ -699,7 +775,7 @@ class Scheduler:
                        if key not in tried and entry['backend'] == self.backend_identity]
             available = [choice for choice in choices if choice[0] not in shares and
                          peers[sync.candidate_username(choice[2]).casefold()] < PEER_LIMIT]
-            queries = sync.lossless_searches(track['item'])
+            queries = search_queries(track)
             compare_formats = (track['queries_done'] < min(3, len(queries)) and
                                self.state['ends'] - self.clock() > 12)
             if compare_formats and not searching and (not available or not tried):
@@ -748,7 +824,9 @@ class Scheduler:
         state['awaiting_resume'] = self.awaiting_resume
         tracks = []
         for track in self.state['tracks']:
-            row = {k: track[k] for k in ('id', 'item', 'path', 'status', 'reason', 'verified', 'action') if k in track}
+            row = {k: track[k] for k in ('id', 'item', 'path', 'status', 'reason', 'verified', 'action',
+                                        'manual_request', 'automatic_request', 'current_format', 'current_kbps',
+                                        'current_quality') if k in track}
             row['attempt_count'] = len(track['attempts'])
             if track.get('transfer'):
                 op = track['transfer']
@@ -763,6 +841,7 @@ class Scheduler:
         counts = Counter(t['status'] for t in tracks)
         report = {
             'session': self.state['id'], 'scope': self.state['scope'], 'configuration': self.state['settings'],
+            'queue_order': self.state.get('order', QUEUE_AUTO),
             'automatically_apply_safe_upgrades': self.state['automatic'],
             'eligible': self.state.get('eligible_count', len(tracks)), 'selected': len(tracks),
             'counts': dict(counts), 'total_bytes': sum(a['bytes'] for t in tracks for a in t['attempts']),
@@ -780,7 +859,8 @@ class Scheduler:
         with tmp.open('w', newline='', encoding='utf-8-sig') as stream:
             writer = csv.writer(stream)
             writer.writerow(('Artist', 'Title', 'Playlists', 'State', 'Reason', 'Original quality',
-                             'Replacement quality', 'Attempts', 'Local file', 'Source', *sync.DOWNLOAD_TIMING,
+                             'Replacement quality', 'Attempts', 'Local file', 'Request type', 'Current quality',
+                             'Source', *sync.DOWNLOAD_TIMING,
                              'Playlist elapsed seconds'))
             for track in tracks:
                 verified = track.get('verified') or track.get('compared') or {}
@@ -788,7 +868,9 @@ class Scheduler:
                 writer.writerow((track['item']['artist'], track['item']['title'], ', '.join(track['playlists']),
                                  track['status'], track['reason'], verified.get('original', track.get('original', '')),
                                  verified.get('replacement', ''), len(track['attempts']), track['path'],
-                                 'Soulseek' if timing else '', *(timing.get(key) for key in sync.DOWNLOAD_TIMING),
+                                 MANUAL_REQUEST if track.get('manual_request') else 'Automatic',
+                                 track.get('current_quality', ''), 'Soulseek' if timing else '',
+                                 *(timing.get(key) for key in sync.DOWNLOAD_TIMING),
                                  report['duration_seconds']))
         tmp.replace(csv_path)
         self.state['report'] = str(path)

@@ -168,7 +168,7 @@ def safe_name(artist, title, extension):
     return f'{" ".join(artist.split())} - {" ".join(title.split()).rstrip(". ")}{extension}'
 
 
-def propose(path, root, metadata, history, references):
+def identify(path, root, metadata, history):
     local_artist, local_title, album = (metadata.get(k, '') for k in ('artist', 'title', 'album'))
     source_artist, source_title, source_path = history
     filename_artist, filename_title = split_filename(path.stem, local_title)
@@ -188,12 +188,17 @@ def propose(path, root, metadata, history, references):
                 and not re.search(r'\([^()]+\)$', title)
                 and any(is_version(label) for label in re.findall(r'\(([^()]+)\)', filename_title))):
             title = filename_title
-    referenced = path_key(path) in references
     evidence = ('Audio tags' if local_artist and local_title else 'Download history' if source_artist or source_title
                 else 'Filename' if filename_artist else 'Folder inference · review' if artist else 'Artist unknown · edit filename')
+    return artist, title, evidence, bool(raw_artist or filename_artist)
+
+
+def propose(path, root, metadata, history, references):
+    artist, title, evidence, strong_identity = identify(path, root, metadata, history)
+    referenced = path_key(path) in references
     name = safe_name(artist, title, path.suffix) if artist and title else ''
     return Proposal(path, name, quality_identity(path), evidence, referenced,
-                    bool(name and name != path.name and (raw_artist or filename_artist) and not referenced))
+                    bool(name and name != path.name and strong_identity and not referenced))
 
 
 def mixxx_databases(home=None):
