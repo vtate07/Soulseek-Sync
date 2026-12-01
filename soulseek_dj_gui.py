@@ -299,6 +299,7 @@ class Application:
         self.overnight_window = None
         self.artwork_window = None
         self.filename_window = None
+        self.mixxx_window = None
         self.closing_updater = False
         self.replacing = False
         self.notice = ""
@@ -419,6 +420,8 @@ class Application:
         table_actions.grid(row=8, column=0, columnspan=3, sticky="w")
         self.replace_button = ttk.Button(table_actions, text="Replace with YouTube", command=self.replace_review)
         self.replace_button.pack(side="left", padx=(0, 10))
+        ttk.Button(table_actions, text='Mixxx → Rekordbox Sync',
+                   command=lambda: self._guard(self._open_mixxx_sync)).pack(side='left', padx=(0, 10))
         self.show_details = tk.BooleanVar(value=False)
         ttk.Checkbutton(table_actions, text="Details (last 2000 lines)", variable=self.show_details,
                         command=self.toggle_details).pack(side="left")
@@ -949,6 +952,12 @@ class Application:
         if self.worker.busy:
             return
         self._guard(self._open_overnight)
+
+    def _open_mixxx_sync(self):
+        if self.mixxx_window is None:
+            from mixxx_gui import MixxxWindow
+            self.mixxx_window = MixxxWindow(self)
+        self.mixxx_window.show()
 
     def _open_overnight(self):
         if self.overnight_window is None:
