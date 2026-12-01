@@ -31,6 +31,7 @@ DJ Sync Reports/
 
 # Temporary and incomplete downloads
 *.tmp
+*.bak
 *.part
 *.partial
 

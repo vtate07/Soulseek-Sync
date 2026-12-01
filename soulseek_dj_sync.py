@@ -53,7 +53,6 @@ CONFIG_FILE = DATA / "config.json"
 DATABASE = DATA / "quality.sqlite3"
 REPORT_DIR = runtime.reports_dir(Path(__file__).resolve().parent, DATA)
 REVIEW_DIR = HOME / "Music" / "DJ Sync Review"
-DEFAULT_PLAYLIST = {"name": "MN mix", "url": "https://www.youtube.com/playlist?list=PLNRZq_v9Rtos"}
 AUDIO_EXTS = {".mp3", ".flac", ".wav", ".wave", ".aif", ".aiff"}
 SOULSEEK_FORMATS = "mp3,flac,wav,wave,aif,aiff"
 BAD_NAMES = {".incomplete", ".part"}
@@ -107,7 +106,7 @@ def slug(value, max_len=95):
 
 def default_config():
     return {"output_dir": str(DEST), "keep_lossless_sources": False,
-            "playlists": [dict(DEFAULT_PLAYLIST)], "quality_preset": audio_quality.DEFAULT_PRESET,
+            "playlists": [], "quality_preset": audio_quality.DEFAULT_PRESET,
             "soulseek_shorter_tolerance": 3, "soulseek_start_timeout": 45,
             "soulseek_inactivity_timeout": 120}
 

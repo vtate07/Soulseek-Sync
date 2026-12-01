@@ -2,17 +2,15 @@
 
 A Python/Tkinter desktop interface and CLI for macOS, Windows, and Linux, supporting YouTube and SoundCloud tracks/playlists. The interface wraps the existing selection, quality, retry, and backup rules. Soulseek is preferred; YouTube uses an Opus fallback, while SoundCloud uses its **best available source audio**. Requires Python 3.9+, Tkinter for the window, a Soulseek account, [Sockseek](https://github.com/fiso64/sockseek) 3.x, FFmpeg/FFprobe, and yt-dlp. There is no browser server, Electron app, or additional Python framework.
 
-## Your paths
+## Quick start
 
-- **Program folder:** `/Users/valtate/Music/Soulseek-DJ-Sync`
-- **Finished MP3 library:** `/Users/valtate/Music/Updated Mixxx`
-- **Quality reports:** `~/Music/Soulseek-DJ-Sync/DJ Sync Reports/`
-- **Spectrograms:** generated on demand from Audio Quality and saved in the reports folder.
-- **New downloads:** playable tracks publish with their quality flags. Confirmed failures and corroborated fake-quality copies stay out of the library.
-- **Extended-mix original backups:** `~/Music/DJ Sync Backups/Extended Mixes/`
-- **Settings + SQLite database:** `~/Library/Application Support/Soulseek DJ Sync/`
+1. Download and extract the release source, or clone this repository.
+2. Install Python with Tkinter, FFmpeg and FFprobe, yt-dlp, and Sockseek. See [prerequisites](#prerequisites-and-updating) for platform details and Sockseek setup.
+3. Open the launcher for your platform. Choose a destination folder and use **Single Song** or **Playlist URL** for a first run. **Manage** adds a playlist for repeat use.
 
-The saved `MN mix` YouTube playlist is included by default. Existing playlists and preferences in the settings folder are preserved when you update the scripts.
+The desktop app also includes an audio quality scanner, duplicate and artwork review, filename previews with undo, and overnight quality upgrades with staging and rollback. Use recordings you are authorized to obtain.
+
+The default output folder is `~/Music/Updated Mixxx` and can be changed in the app. [Per-user data locations](#cross-platform-data-locations) lists where settings and scan history live. Existing saved playlists remain in place when upgrading.
 
 ## Desktop Interface
 
@@ -200,44 +198,44 @@ The terminal tracker shows each song as pending, reading metadata, searching, do
 
 ```bash
 # Select one saved playlist and download its first 3 entries
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py smart --limit 3
+python3 soulseek_dj_sync.py smart --limit 3
 
 # One named playlist only
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py smart --playlist "MN mix"
+python3 soulseek_dj_sync.py smart --playlist "My Playlist"
 
 # Discover extended candidates, but download/keep normal versions instead
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py smart --no-upgrade
+python3 soulseek_dj_sync.py smart --no-upgrade
 
 # At most five NEW extended checks in the selected playlist
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py smart --max-extended 5
+python3 soulseek_dj_sync.py smart --max-extended 5
 
 # Revisit previously checked versions before the 14-day recheck window
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py smart --force-extended
+python3 soulseek_dj_sync.py smart --force-extended
 ```
 
 ### Existing menu + manual songs
 
 ```bash
 # Menu for managing playlists, one-song downloads, scans, and reports
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py
+python3 soulseek_dj_sync.py
 
 # One song with Soulseek retries, then screened YouTube Opus fallback
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py song "Basement Jaxx - Red Alert (Jaxx Radio Mix)"
+python3 soulseek_dj_sync.py song "Basement Jaxx - Red Alert (Jaxx Radio Mix)"
 
 # Choose the exact single-song destination without an interactive picker
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py song "Artist - Song" --output-dir "$HOME/Music/Updated Mixxx"
+python3 soulseek_dj_sync.py song "Artist - Song" --output-dir "$HOME/Music/Updated Mixxx"
 
 # SoundCloud track: normal Soulseek search, then best SoundCloud fallback
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py song "https://soundcloud.com/artist/track" -o "$HOME/Music/Updated Mixxx/bassline"
+python3 soulseek_dj_sync.py song "https://soundcloud.com/artist/track" -o "$HOME/Music/Updated Mixxx/bassline"
 
 # Append a SoundCloud set into the local folder of a saved destination playlist
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py playlist "https://soundcloud.com/artist/sets/source-set" --into-playlist "bassline"
+python3 soulseek_dj_sync.py playlist "https://soundcloud.com/artist/sets/source-set" --into-playlist "bassline"
 
 # Any supported source playlist can also use an exact destination folder
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py playlist "YOUTUBE_OR_SOUNDCLOUD_PLAYLIST_URL" --output-dir "$HOME/Music/Updated Mixxx/bassline"
+python3 soulseek_dj_sync.py playlist "YOUTUBE_OR_SOUNDCLOUD_PLAYLIST_URL" --output-dir "$HOME/Music/Updated Mixxx/bassline"
 
 # A manually downloaded file can be spectrogram-checked and converted:
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py scan "/Users/valtate/Music/Updated Mixxx"
+python3 soulseek_dj_sync.py scan "$HOME/Music/Updated Mixxx"
 ```
 
 Menu option **1** selects and syncs one saved playlist: YouTube is extended-first, SoundCloud is normal requested-version only. There is no sync-all option. Option **6** previews entries without downloads; options **8** and **9** run standalone extended preview/upgrades for non-SoundCloud sources. Single songs preserve their requested version and use alternate-share retries plus the appropriate source fallback. The CLI `playlist URL --preview` remains download-free; `--output-dir` and `--into-playlist` are mutually exclusive destination overrides.
@@ -298,39 +296,13 @@ For a smaller download, set **Track count** and choose **First** or **Last**. Le
 
 Existing writable `DJ Sync Reports` folders beside the scripts are preserved. Otherwise, reports use `Reports` inside the per-user data folder, so the program need not write into an installed/read-only application directory. Destination folders remain user-selected. Credentials stay in Sockseek's own configuration, not the app's settings JSON.
 
-## Program layout (November 2026)
+## Development
 
-Smart Sync, extended matching, retries, conversion and CLI commands are in
-`soulseek_dj_sync.py`. The bounded-memory spectral detector is in
-`spectrum_cutoff.py`; credit parsing and matching helpers are in `artist_credits.py`. Shared title and version normalization is in `song_titles.py`.
-SoundCloud URL/type validation and metadata extraction are in `soundcloud_support.py`.
-`soulseek_dj_gui.py` provides the Tk window; `dj_sync_runtime.py` handles platform
-paths, tool lookup and cancellable subprocesses. Launchers stay beside these files.
+Run these commands from the project folder. The test suite uses temporary files and mocked service calls. FFmpeg and FFprobe enable the audio fixture tests.
 
-```text
-~/Music/Soulseek-DJ-Sync/
-├── soulseek_dj_sync.py         # Sync, selection, retries, conversion and CLI
-├── soulseek_dj_gui.py          # Native Tkinter/ttk desktop interface
-├── dj_sync_runtime.py          # Platform paths, tools and cancellation
-├── spectrum_cutoff.py          # Required sampled spectral cutoff detector
-├── artist_credits.py           # Required structured artist/feature matching
-├── song_titles.py              # Required shared title and version normalization
-├── soundcloud_support.py       # SoundCloud tracks, sets and metadata identities
-├── run_dj_sync.command        # Double-click Smart Sync
-├── run_dj_sync.bat            # Windows desktop launcher
-├── run_dj_sync.sh             # POSIX desktop launcher
-├── DJ Sync Reports/           # CSVs (new check images are temporary)
-└── SOULSEEK_DJ_SYNC_README.md # This guide (optional)
+```sh
+python3 -m pip install -r requirements-artwork.txt -r requirements-youtube.txt
+python3 -m unittest discover
 ```
 
-**After verifying v1.3 runs**, you may delete obsolete `smart_sync.py` and
-`extended_mix_upgrader.py` from this folder. They are no longer imported.
-Keep all six Python modules and the appropriate launcher for your platform.
-
-To move existing reports, drag the OLD `~/Music/DJ Sync Reports` folder
-into `~/Music/Soulseek-DJ-Sync/` using Finder. Do not overwrite or delete old
-reports without reviewing any name conflicts. New reports always use the project folder.
-
-Settings, `quality.sqlite3`, and the 14-day extended-search cache remain
-in `~/Library/Application Support/Soulseek DJ Sync/`; your existing playlist
-entries and completed downloads are preserved.
+`soulseek_dj_gui.py` is the desktop entry point. `soulseek_dj_sync.py` is the CLI entry point and coordinates searches, transfers, and audio verification. `dj_sync_runtime.py` handles paths, tools, and subprocesses across platforms.
