@@ -37,6 +37,59 @@ _NAMED_MIX = re.compile(
     r'(.+?)\s+(?:(?:radio|short|single|extended|club|original)\s+)?(?:mix|edit|version)', re.I)
 _UNSAFE = re.compile(r'\b(?:loop|compilation|live|cover|sped|slowed|nightcore|hour|mashup|'
                      r'dj\s+(?:mix|set)|full\s+set|continuous\s+mix|megamix)\b', re.I)
+_VIDEO_FORMAT = r'(?:(?:official\s+)?(?:4k\s+|hd\s+)?music[\s-]+video|official\s+(?:(?:4k|hd)\s+)?(?:video|m\s*/?\s*v))'
+_VIDEO_EDIT = r'(?:mix|edit|version)'
+_VIDEO_ANNOTATION = rf'{_VIDEO_FORMAT}(?:\s+{_VIDEO_EDIT})?|video\s+{_VIDEO_EDIT}'
+_VIDEO_QUALITY = r'(?:[\s,]+(?:hdr?|4k|1080p))*'
+_MUSIC_VIDEO_LABEL = re.compile(rf'(?:{_VIDEO_ANNOTATION}|m\s*/?\s*v){_VIDEO_QUALITY}', re.I)
+_MUSIC_VIDEO_TAIL = re.compile(rf'\s+(?:{_VIDEO_ANNOTATION}){_VIDEO_QUALITY}$', re.I)
+_AUDIO_ANNOTATION = r'official\s+audio|(?:official\s+)?art\s+track|full\s+track'
+_RELEASED_AUDIO_LABEL = re.compile(rf'{_AUDIO_ANNOTATION}|\b(?:original|extended)\s+mix\b', re.I)
+_YOUTUBE_FORMAT = (rf'{_AUDIO_ANNOTATION}|{_VIDEO_FORMAT}|(?:official\s+)?(?:lyrics?\s+video|video\s+lyrics?)|'
+                   r'official\s+visuali[sz]er(?:\s+video)?')
+_YOUTUBE_PRESENTATION = re.compile(
+    rf'(?:{_YOUTUBE_FORMAT}|lyrics?|visuali[sz]er(?:\s+video)?){_VIDEO_QUALITY}', re.I)
+_YOUTUBE_PRESENTATION_TAIL = re.compile(rf'\s+(?:{_YOUTUBE_FORMAT}){_VIDEO_QUALITY}$', re.I)
+
+
+def is_music_video(title, version=None):
+    """Recognize explicit upload labels in title suffixes and version metadata."""
+    if isinstance(version, str) and _MUSIC_VIDEO_LABEL.fullmatch(version.strip()):
+        return True
+    if not isinstance(title, str):
+        return False
+    if any(_MUSIC_VIDEO_LABEL.fullmatch(label.strip()) for tag in _BRACKETS.findall(title)
+           for label in re.split(r'\s+[|/–—-]\s+', tag)):
+        return True
+    outside_tags = _BRACKETS.sub(' ', title).strip()
+    parts = _TITLE_SEPARATOR.split(outside_tags)
+    if _MUSIC_VIDEO_TAIL.search(parts[-1].strip()):
+        return True
+    if len(parts) > 2:
+        return any(_MUSIC_VIDEO_LABEL.fullmatch(label.strip()) for label in parts[2:])
+    # A bare MV or Music Video can be the track name in "Artist - Title".
+    return len(parts) == 2 and bool(_MUSIC_VIDEO_LABEL.fullmatch(parts[-1].strip())
+                                    and not re.fullmatch(r'music[\s-]+video|m\s*/?\s*v', parts[-1].strip(), re.I))
+
+
+def youtube_audio_preference(title, channel=''):
+    """Prefer released-audio labels and Topic channels among equivalent matches."""
+    return bool(_RELEASED_AUDIO_LABEL.search(title or '') or re.search(r'\s+-\s+Topic$', channel or '', re.I))
+
+
+def youtube_song_title(title):
+    """Remove presentation labels while preserving named mixes and edits."""
+    def strip_tag(tag):
+        label = tag[1].strip()
+        return ' ' if _YOUTUBE_PRESENTATION.fullmatch(label) or re.fullmatch(r'm\s*/?\s*v', label, re.I) else tag[0]
+
+    title = _BRACKETS.sub(strip_tag, title)
+    parts = _TITLE_SEPARATOR.split(title)
+    label = parts[-1].strip()
+    if len(parts) > 1 and (_YOUTUBE_PRESENTATION_TAIL.fullmatch(' ' + label)
+                           or len(parts) > 2 and _YOUTUBE_PRESENTATION.fullmatch(label)):
+        title = ' - '.join(parts[:-1])
+    return _YOUTUBE_PRESENTATION_TAIL.sub('', title.rstrip()).strip()
 
 
 def clean_title(text: str) -> str:

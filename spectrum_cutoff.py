@@ -1,7 +1,7 @@
 """Measured spectral extent, not source-quality certification.
 
-Report sharp low-pass edges below 18 kHz or sustained broadband support reaching
-18 kHz and above. None means inconclusive, not a low-pass or quality verdict.
+Report sharp low-pass edges below 19.5 kHz or sustained broadband support reaching
+19.5 kHz and above. None means inconclusive, not a low-pass or quality verdict.
 Natural instrumentation, mastering filters, and sample-rate conversion can all
 produce edges; a lossy source can also retain or synthesize high frequencies.
 """
@@ -14,7 +14,7 @@ from dj_sync_runtime import run_command
 import sys
 
 
-DEFAULT_CUTOFF_HZ = 18000.0
+DEFAULT_CUTOFF_HZ = 19500.0
 SAMPLE_RATE = 48000
 FFT_SIZE = 4096
 BAND_BINS = 16
@@ -66,7 +66,7 @@ def _edge(bands):
         return None
     # Quiet broadband shelves are still support. Require 1125 Hz of adjacent
     # bands above -40 dB, rather than accepting isolated tones or deep noise.
-    # The upper edge of a partially occupied band may straddle exactly 18 kHz.
+    # The upper edge of a partially occupied band may straddle exactly 19.5 kHz.
     support = None
     last_band = int(MAX_SUPPORT_HZ / BAND_HZ)
     for i in range(math.ceil(DEFAULT_CUTOFF_HZ / BAND_HZ) - 6, last_band - 5):
@@ -103,7 +103,7 @@ def _ceiling(bands):
         return None
     power_db = [10 * math.log10(max(value / reference, 1e-15)) for value in bands]
     supported = []
-    for i in range(54, 95):
+    for i in range(54, math.ceil(DEFAULT_CUTOFF_HZ / BAND_HZ)):
         before = statistics.median(power_db[i - 9:i - 3])
         after = statistics.median(power_db[i + 3:i + 10])
         tail = power_db[i + 3:112]
@@ -137,7 +137,7 @@ def sustained_ceiling(segments):
 def measure_spectrum(path, duration, *, ceiling_segments=None):
     """Return (spectral extent in Hz, high-to-mid band ratio in dB).
 
-    Below 18 kHz this is an apparent sharp low-pass edge. At/above 18 kHz it
+    Below 19.5 kHz this is an apparent sharp low-pass edge. At/above 19.5 kHz it
     is the upper edge of contiguous occupied bands (at least 1125 Hz wide,
     above -40 dB relative to the 8-14 kHz reference), not necessarily a cutoff.
     A caller can gate on result is not None and result >= DEFAULT_CUTOFF_HZ;
@@ -156,10 +156,10 @@ def measure_spectrum(path, duration, *, ceiling_segments=None):
     high support returns the minimum supported edge across measured positions.
 
     Resolution is 187.5 Hz, not single-Hz accuracy. High support uses occupied
-    band upper edges, so a partial band straddling 18 kHz accepts the exact
+    band upper edges, so a partial band straddling 19.5 kHz accepts the exact
     boundary, with nominal one-band (187.5 Hz) tolerance plus FFT/FIR leakage.
     This also means near-boundary cutoffs cannot be strictly distinguished.
-    Sharp low edges keep a one-band margin below 18 kHz; ambiguous edges with
+    Sharp low edges keep a one-band margin below 19.5 kHz; ambiguous edges with
     neither confident low-pass nor boundary support return None. High results
     are capped at MAX_SUPPORT_HZ (22125 Hz), not an estimate of Nyquist cutoff.
     """

@@ -250,7 +250,7 @@ class OvernightTests(unittest.TestCase):
 
         def verifier(track, share, *args):
             if share.username == 'peer':
-                raise ValueError('Spectral cutoff')
+                raise sync.AudioIntegrityFailure('Truncated audio')
             return {'quality': 'Passed', 'staged': str(self.root / 'verified.mp3')}
 
         scheduler = self.start(verifier=verifier)
@@ -263,7 +263,7 @@ class OvernightTests(unittest.TestCase):
             self.tick(scheduler)
             _, future = scheduler.verifying
             if peer == 'peer':
-                with self.assertRaisesRegex(ValueError, 'Spectral cutoff'):
+                with self.assertRaisesRegex(sync.AudioIntegrityFailure, 'Truncated audio'):
                     future.result(timeout=1)
             else:
                 future.result(timeout=1)

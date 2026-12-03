@@ -298,7 +298,8 @@ class CreditSearchTests(unittest.TestCase):
         self.assertEqual(len(commands), 2)
 
     def test_original_youtube_url_bypasses_fallback_lookup(self):
-        item = {**self.item, "uri": "https://www.youtube.com/watch?v=abcdefghijk"}
+        item = {**self.item, "uri": "https://www.youtube.com/watch?v=abcdefghijk",
+                "youtube_title": "Alpha - Northern Lights (Official Audio)"}
         self.assertEqual(sync.youtube_source_for(item), item)
 
     def test_credits_json_record_selection_and_library_preserve_roles(self):

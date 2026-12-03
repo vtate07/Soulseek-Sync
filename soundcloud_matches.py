@@ -39,7 +39,7 @@ def rank(candidate):
 def best_match(row, platform):
     if row.get('keep_original'):
         return {}
-    matches = [item for item in row['candidates'] if item['platform'] == platform]
+    matches = [item for item in row['candidates'] if item['platform'] == platform and finder.candidate_is_eligible(item)]
     selected = row.get('preferred', {}).get(platform)
     if selected:
         return next((item for item in matches if candidate_id(item) == selected), {})
@@ -67,7 +67,8 @@ def _queries(identity):
 
 
 def _match(row, entry, platform):
-    candidate = finder._candidate(row['identity'], row, entry, check_duration=False, cross_platform=True)
+    candidate = finder._candidate(row['identity'], row, {**entry, 'platform': platform},
+                                  check_duration=False, cross_platform=True)
     return {**candidate, 'platform': platform} if candidate['eligible'] else None
 
 
@@ -80,13 +81,13 @@ def _youtube_matches(api, cache, row, query, cancel):
         if hint:
             preview = finder._candidate(row['identity'], row, finder._metadata(hint),
                                         check_duration=False, cross_platform=True)
-            if not preview['title_match']:
+            if not preview['title_match'] or finder.is_youtube_music_video(preview):
                 continue
         video = finder._videos(api, [ident], cancel, cache=cache).get(ident)
         if not video or not video['available']:
             continue
         match = _match(row, video, 'youtube')
-        if not match and getattr(api, 'read_only_finder', False):
+        if not match and not finder.is_youtube_music_video(video) and getattr(api, 'read_only_finder', False):
             preliminary = finder.video_identity(video)
             if finder._needs_credits(video, preliminary):
                 detail = cache.get(api, 'credits', {'id': ident}, cancel)
@@ -285,7 +286,8 @@ def set_decision(plan, index, candidate=None, *, automatic=False):
     if candidate is not None:
         platform = candidate['platform']
         selected = candidate_id(candidate)
-        if not any(c['platform'] == platform and candidate_id(c) == selected for c in row['candidates']):
+        if not any(c['platform'] == platform and candidate_id(c) == selected and finder.candidate_is_eligible(c)
+                   for c in row['candidates']):
             raise finder.PlanError('Select a candidate from this track')
         row['preferred'][platform] = selected
         row['download_preference'] = platform
@@ -334,4 +336,5 @@ def approved_target(item, choices):
     return {**item, 'title': title, 'seconds': match['seconds'],
             'remixers': list(dict.fromkeys([*finder._names_in(('remixers', 'remixer'), item), *identity['remixers']])),
             'matched_platform': match['platform'], 'matched_url': url,
-            'matched_relation': match['relation']}
+            'matched_relation': match['relation'],
+            **({'youtube_title': match['title']} if match['platform'] == 'youtube' else {})}

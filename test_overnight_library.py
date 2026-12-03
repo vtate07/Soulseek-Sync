@@ -63,9 +63,10 @@ class OvernightLibraryTests(unittest.TestCase):
         cand = candidate(seconds=6, size=incoming.stat().st_size)
         return audio.verify(self.track, cand, incoming, self.stage, self.stage / 'verified', self.cfg, 3)
 
-    def test_transcode_review_does_not_change_original(self):
+    def test_filtered_candidate_requires_quality_gain_to_replace_original(self):
         verified = self.verify(self.transcode)
         self.assertFalse(verified['safe'])
+        self.assertIn('did not demonstrate a quality gain', verified['alignment'])
         self.assertTrue(Path(verified['staged']).is_file())
         self.track['verified'] = verified
         self.track['action'] = {'kind': 'apply', 'token': 'uncertain', 'previous': self.track['fingerprint']}

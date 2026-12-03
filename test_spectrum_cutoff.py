@@ -21,6 +21,10 @@ class BandEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence['edge_hz'], 16000)
         self.assertIsNone(detector.sustained_ceiling(recurring[:4] + [excerpt(14500), {}, {}]))
 
+    def test_ceiling_detection_covers_the_upper_range_below_target(self):
+        bands = [1.0 if i < 100 else 1e-7 for i in range(128)]
+        self.assertAlmostEqual(detector._ceiling(bands)['edge_hz'], 18750, delta=detector.BAND_HZ)
+
     def test_isolated_high_frequency_bin_does_not_hide_an_edge(self):
         bands = [1.0 if i < 86 else 1e-7 for i in range(128)]
         bands[110] = 1.0
@@ -80,7 +84,7 @@ class SpectrumCutoffTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix="spectrum-cutoff-")
         cls.addClassCleanup(cls.temp.cleanup)
         cls.paths = {}
-        for cutoff in (16000, 17000, 18000, 18500, 19000, 20000):
+        for cutoff in (16000, 17000, 18000, 18500, 19000, 19500, 20000):
             path = Path(cls.temp.name) / (str(cutoff) + ".wav")
             graph = ("anoisesrc=r=48000:d=6:seed=412:amplitude=0.5[noise];"
                      f"sinc=r=48000:lp={cutoff}:lptaps=2047[ir];"
@@ -148,7 +152,7 @@ class SpectrumCutoffTests(unittest.TestCase):
                        stderr=subprocess.PIPE, timeout=30)
 
     def test_real_lowpass_edges(self):
-        for cutoff in (16000, 17000):
+        for cutoff in (16000, 17000, 18000, 18500, 19000):
             with self.subTest(cutoff=cutoff):
                 measured = detector.estimate_cutoff(self.paths[cutoff], 6)
                 self.assertIsNotNone(measured)
@@ -157,13 +161,14 @@ class SpectrumCutoffTests(unittest.TestCase):
                                 detector.DEFAULT_CUTOFF_HZ)
 
     def test_exact_boundary_accepts_measured_support_with_bin_tolerance(self):
-        measured = detector.estimate_cutoff(self.paths[18000], 6)
+        self.assertEqual(detector.DEFAULT_CUTOFF_HZ, 19500)
+        measured = detector.estimate_cutoff(self.paths[19500], 6)
         self.assertIsNotNone(measured)
         self.assertGreaterEqual(measured, detector.DEFAULT_CUTOFF_HZ)
-        self.assertLessEqual(measured - 18000, detector.BOUNDARY_TOLERANCE_HZ)
+        self.assertLessEqual(measured - 19500, detector.BOUNDARY_TOLERANCE_HZ)
 
     def test_above_boundary_reports_support(self):
-        for cutoff in (18500, 19000):
+        for cutoff in (19500, 20000):
             with self.subTest(cutoff=cutoff):
                 measured = detector.estimate_cutoff(self.paths[cutoff], 6)
                 self.assertIsNotNone(measured)

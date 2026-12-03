@@ -12,9 +12,9 @@ import tempfile
 import threading
 
 from dj_sync_runtime import run_command
-from spectrum_cutoff import measure_spectrum, sustained_ceiling
+from spectrum_cutoff import DEFAULT_CUTOFF_HZ, measure_spectrum, sustained_ceiling
 
-VERSION = 4
+VERSION = 5
 SCAN_EXTENSIONS = frozenset({
     '.mp3', '.flac', '.wav', '.wave', '.aif', '.aiff', '.aifc',
     '.m4a', '.aac', '.ogg', '.opus', '.alac', '.wma', '.mp2', '.wv',
@@ -26,7 +26,7 @@ FLAT_STEP = 0.0003
 PRESETS = {
     'Lenient': {'clip': (1.0, 0.25, 12, 3), 'edge': 12500, 'band': -45},
     'Balanced': {'clip': (0.4, 0.10, 8, 2), 'edge': 16500, 'band': -30},
-    'Strict': {'clip': (0.15, 0.025, 4, 2), 'edge': 18000, 'band': -28},
+    'Strict': {'clip': (0.15, 0.025, 4, 2), 'edge': DEFAULT_CUTOFF_HZ, 'band': -28},
 }
 DEFAULT_PRESET = 'Lenient'
 MP3_RECOVERY_MAX_ERRORS = 2
@@ -113,7 +113,7 @@ def quality_indicators(evidence, preset):
     severe_edge = cutoff is not None and cutoff < PRESETS[DEFAULT_PRESET]['edge'] and band is not None and band <= -45
     if cutoff is None:
         info['spectrum'] = 'Spectral extent inconclusive'
-    elif cutoff < 18000:
+    elif cutoff < DEFAULT_CUTOFF_HZ:
         info['spectrum'] = f'Consistent sharp cutoff near {cutoff / 1000:.1f} kHz; filtering or a transcode is possible'
     if band is not None and band <= -28:
         info['high_band'] = f'Weak high band ({band:.1f} dB relative to 11–15.5 kHz)'
@@ -442,7 +442,7 @@ def quality_gain(original, candidate, preset=None):
     if (new_clip or candidate.get('spectral_ceiling') or candidate.get('native_low_bitrate')
             or (before and after and after < before - 750)):
         return None
-    if (before and after and before <= 17000 and after >= 18000 and after - before >= 1500
+    if (before and after and before < DEFAULT_CUTOFF_HZ <= after and after - before >= 1500
             and old_band is not None and new_band is not None and new_band - old_band >= 12):
         return 'Broader audio bandwidth with substantially stronger high-band support'
     if ('decode_recovered' in original.get('codes', ())

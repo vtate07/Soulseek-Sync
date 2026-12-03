@@ -39,7 +39,8 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.output.mkdir()
         self.playlist = {"name": "Offline", "url": "playlist:offline"}
         self.item = {"id": "abcdefghijk", "uri": "https://www.youtube.com/watch?v=abcdefghijk",
-                     "artist": "Artist", "title": "Song", "seconds": 6}
+                     "artist": "Artist", "title": "Song", "seconds": 6,
+                     "youtube_title": "Artist - Song (Official Audio)"}
         self.cfg = {'quality_preset': 'Strict', "output_dir": str(self.output), "keep_lossless_sources": False,
                     "playlists": [self.playlist]}
         for name, value in {"HOME": self.root / "home", "DATA": self.root / "data",
@@ -270,7 +271,7 @@ class YouTubeQ0Tests(unittest.TestCase):
 
     def test_opus_and_mp3_publish_with_review_for_low_or_unknown_spectra(self):
         for suffix in ('.opus', '.mp3'):
-            for cutoff in (17999, None, float('nan'), float('inf')):
+            for cutoff in (19499, None, float('nan'), float('inf')):
                 with self.subTest(suffix=suffix, cutoff=cutoff):
                     self.cutoff.side_effect = lambda p, d: cutoff if Path(p).suffix == suffix else 20000
                     destination, status, _ = self.download()
@@ -279,7 +280,7 @@ class YouTubeQ0Tests(unittest.TestCase):
                     destination.unlink()
                     self.assert_clean()
         self.cutoff.side_effect = None
-        self.cutoff.return_value = 18000
+        self.cutoff.return_value = 19500
         self.assertEqual(self.download()[1], 'PASS_BASIC_SCREEN')
 
     def test_missing_retained_opus_or_ambiguous_mp3_cannot_publish(self):
@@ -383,7 +384,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.assertEqual([Path(c.args[0]).suffix for c in self.cutoff.call_args_list], [".opus", ".mp3"])
         with sync.db() as cx:
             event = cx.execute("SELECT * FROM events WHERE output_file=?", (str(destination),)).fetchone()
-        self.assertGreaterEqual(event["cutoff_hz"], 19000)
+        self.assertGreaterEqual(event["cutoff_hz"], 19500)
         self.assertEqual(event["audio_source"], "youtube_opus_q0")
         sync.remember_selection(self.playlist, self.item, destination, "normal", True)
         self.assertIsNotNone(sync.existing_playlist_track(self.playlist, self.item))

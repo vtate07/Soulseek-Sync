@@ -19,7 +19,8 @@ import uuid
 
 from artist_credits import artist_key, artist_variants, credit_info, matching_credit_keys, normalize
 from song_titles import (
-    RADIO_LABEL, clean_title, _BRACKETS, _EXPLICIT_EXTENDED, _EXTENDED, _ORIGINAL_MIX,
+    RADIO_LABEL, clean_title, is_music_video, youtube_audio_preference, youtube_song_title,
+    _BRACKETS, _EXPLICIT_EXTENDED, _EXTENDED, _ORIGINAL_MIX,
     _STANDARD_MIX, _TITLE_SEPARATOR, _UNSAFE, _has_original_mix, _release_title,
     _song_key, _title_parts, _version_suffix,
 )
@@ -389,8 +390,8 @@ def _display_parts(title, track, known):
 
 def video_identity(video, expected_artists=(), expected_remixers=()):
     """Read artist, guest, track and named-version evidence from the video."""
-    display, track = video.get('title') or '', video.get('track') or ''
-    track = track if isinstance(track, str) else ''
+    display, track = youtube_song_title(video.get('title') or ''), video.get('track') or ''
+    track = youtube_song_title(track) if isinstance(track, str) else ''
     tagged = credit_info({**video, 'title': track, 'featured_artists': list(_names_in(('featured_artists',), video))})
     remixers = _names_in(('remixer', 'remixers', 'remix_artist', 'remix_artists'), video)
     prefix, title = _display_parts(display, track, remixers + tagged.primary + tuple(expected_artists))
@@ -560,6 +561,8 @@ def _candidate(identity, source, video, *, check_duration=True, original_version
     result = {**video, 'identity': proposed, 'artist_credit': ' & '.join(candidate.primary),
               'rating': 'Rejected', 'eligible': False, 'verified': False,
               'score': 0, 'title_match': title_match}
+    if is_youtube_music_video(video):
+        return {**result, 'reason': 'Upload is labeled as a music video'}
     explicit = proposed['explicit_extended']
     delta = 0
     if check_duration:
@@ -684,12 +687,25 @@ def _view_count(value):
     return None
 
 
+def is_youtube_music_video(candidate):
+    return candidate.get('platform') != 'spotify' and (
+        is_music_video(candidate.get('title'), candidate.get('version'))
+        or is_music_video(candidate.get('track')))
+
+
+def candidate_is_eligible(candidate):
+    return (candidate.get('eligible') is True and candidate.get('rating') in ('Strong', 'Review')
+            and not is_youtube_music_video(candidate))
+
+
 def candidate_rank(candidate):
-    if candidate.get('eligible') is not True or candidate.get('rating') not in ('Strong', 'Review'):
-        return (2, 0, 0)
+    if not candidate_is_eligible(candidate):
+        return (2, 0, 0, 0)
     score = candidate.get('score', 0)
     views = _view_count(candidate.get('view_count'))
-    return (0 if candidate.get('rating') == 'Strong' else 1,
+    preferred = candidate.get('platform') != 'spotify' and youtube_audio_preference(
+        candidate.get('title'), candidate.get('channel'))
+    return (0 if candidate.get('rating') == 'Strong' else 1, -preferred,
             -(views if views is not None else -1), -score)
 
 
@@ -705,13 +721,13 @@ def replacement_choice(row, *, use_recommendations=False):
     decision = row.get('decision')
     if decision:
         approved = next((c for c in row['candidates'] if c['video_id'] == decision), None)
-        if approved is not None and not replacement_is_longer(row, approved):
+        if approved is not None and (is_youtube_music_video(approved) or not replacement_is_longer(row, approved)):
             return None
         return decision
     if not use_recommendations:
         return None
     candidate = min((c for c in row['candidates'] if c.get('title_match') is not False
-                     and c['eligible'] and c['rating'] in ('Strong', 'Review')
+                     and candidate_is_eligible(c)
                      and replacement_is_longer(row, c)),
                     key=candidate_rank, default={})
     return candidate.get('video_id')
@@ -951,13 +967,14 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
                     positions = {candidate['video_id']: i for i, candidate in enumerate(row['candidates'])}
                     if finder:
                         done.append(query)
-                        if any(candidate['rating'] == 'Strong' for candidate in row['candidates']):
+                        if any(candidate['rating'] == 'Strong' and candidate_is_eligible(candidate)
+                               for candidate in row['candidates']):
                             row['finder_search_complete'] = True
                     save_plan(plan)
                     _event(plan, progress, index=row['index'], total=total, status='Reviewing search results')
                     if finder and row.get('finder_search_complete'):
                         break
-                row['state'] = ('MATCHES' if any(c['eligible'] for c in row['candidates'])
+                row['state'] = ('MATCHES' if any(candidate_is_eligible(c) for c in row['candidates'])
                                 else 'NO_MATCH' if row['video_id'] else 'UNAVAILABLE')
             if spotify_id and row['state'] == 'UNAVAILABLE':
                 row['metadata_failure'] = 'spotify_unmatched' if row['available'] else 'spotify_unsupported'
@@ -988,8 +1005,7 @@ def set_decision(plan, index, video_id=None, *, automatic=False):
     if plan.get('journal'):
         raise PlanError('Decisions cannot change after a copy starts')
     row = plan['rows'][index]
-    if video_id is not None and not any(c['video_id'] == video_id and c['eligible']
-                                        and c['rating'] in ('Strong', 'Review')
+    if video_id is not None and not any(c['video_id'] == video_id and candidate_is_eligible(c)
                                         and replacement_is_longer(row, c) for c in row['candidates']):
         raise PlanError('Only eligible reviewed candidates longer than the original may be approved')
     row['decision'] = video_id
@@ -1144,7 +1160,7 @@ def _edit_changes(plan, mode, baseline):
     changes = []
     for index, row in enumerate(rows):
         decision = replacement_choice(row, use_recommendations=True)
-        if decision and not any(c['video_id'] == decision and c['eligible'] and c['rating'] in ('Strong', 'Review')
+        if decision and not any(c['video_id'] == decision and candidate_is_eligible(c)
                                 for c in row['candidates']):
             raise PlanError('Saved approval is not an eligible candidate')
         if mode == 'replace':
@@ -1329,7 +1345,7 @@ def _create_copy(api, plan, cancel, progress, retry_uncertain, use_recommendatio
         decision = replacement_choice(row, use_recommendations=use_recommendations)
         decisions.append(decision)
         if decision is not None:
-            if not any(c['video_id'] == decision and c['eligible'] and c['rating'] in ('Strong', 'Review')
+            if not any(c['video_id'] == decision and candidate_is_eligible(c)
                        for c in row['candidates']):
                 raise PlanError('Saved approval is not an eligible candidate')
             sequence.append(decision)

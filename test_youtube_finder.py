@@ -295,6 +295,24 @@ class FinderScanTests(unittest.TestCase):
         result = workflow.scan_playlist(reader, SOURCE, directory or self.root, limit=1)
         return result['rows'][0], reader._extract
 
+    def test_music_video_uploads_do_not_stop_extended_discovery(self):
+        original = entry(title='Artist - Video Games')
+        video = music('video000001', 'Artist - Video Games (Extended Mix) [Official Music Video]', 330)
+        visualizer = music('video000002', 'Artist - Video Games (Extended Mix) (Official Visualizer 4K)', 330)
+        audio = music('video000003', 'Artist - Video Games (Extended Mix) (Official Audio)', 330,
+                      view_count=2)
+        art = music('video000004', 'Video Games (Extended Mix) (Art Track)', 330,
+                    channel='Artist - Topic', view_count=1)
+        lyric = music('video000005', 'Artist - Video Games (Extended Mix) (Official Lyric Video)', 330)
+        row, _ = self.scan_uploads(original, {'12 Inch Full Length': [video],
+                                              'Original Mix': [visualizer, audio, art, lyric]})
+        candidates = {candidate['video_id']: candidate for candidate in row['candidates']}
+        self.assertFalse(candidates[video['id']]['eligible'])
+        self.assertIn('music video', candidates[video['id']]['reason'])
+        for upload in (visualizer, audio, art, lyric):
+            self.assertTrue(candidates[upload['id']]['eligible'], candidates[upload['id']])
+        self.assertEqual(proposal(row)['video_id'], audio['id'])
+
     def test_credit_variations_are_eligible_through_discovery(self):
         cases = [
             ('A', 'Silva Bumpa & Riordan - Lifting', {},
@@ -321,7 +339,7 @@ class FinderScanTests(unittest.TestCase):
             ('dash remix', 'Asha - Runaway - Niko Remix', {},
              'Asha - Runaway Niko Remix (Extended Mix)', {}, 'Strong'),
             ('punctuation and decorations', "Maya Jane Coles - Don't Put Me In Your Box", {},
-             'Maya Jane Coles — Dont Put Me In Your Box - Extended Mix [Official Video]', {}, 'Strong'),
+             'Maya Jane Coles — Dont Put Me In Your Box - Extended Mix [Official Audio]', {}, 'Strong'),
         ]
         for name, source_title, source_info, title, info, rating in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:

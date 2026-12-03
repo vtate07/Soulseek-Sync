@@ -98,7 +98,7 @@ class QualityFallbackTests(unittest.TestCase):
         self.assertEqual(list(sync.DATA.glob("playlist-track-*")), [])
         self.assertEqual(list(self.output.glob(".dj-selected-*")), [])
 
-    def test_confirmed_source_cutoff_below_18k_preserves_source(self):
+    def test_filtered_audio_keeps_source_for_review(self):
         self.fake_encoding()
         src = self.source()
         self.cutoff.return_value = 16000
@@ -124,7 +124,7 @@ class QualityFallbackTests(unittest.TestCase):
     def test_opus_success_requires_final_mp3_cutoff_and_codec_check(self):
         src = self.source()
         encoder = self.fake_encoding()
-        self.cutoff.side_effect = [19000, 19000]
+        self.cutoff.side_effect = [19500, 19500]
         result, out = sync.handle_audio(src, strict_cutoff=True, allow_opus=True)
         self.assertEqual(result, "success")
         self.assertEqual(out.suffix, ".mp3")
@@ -160,16 +160,29 @@ class QualityFallbackTests(unittest.TestCase):
         self.assertEqual(self.cutoff.call_count, 2)
         self.assert_no_staging()
 
-    def test_normal_route_publishes_low_cutoff_with_review(self):
-        self.cutoff.return_value = 17900
+    def test_soulseek_publishes_filtered_audio_after_retrying_for_a_pass(self):
+        self.cutoff.return_value = 18400
         destination = self.output / 'selected.mp3'
-        path, status, _ = sync.download_playlist_track(
-            self.playlist, self.item, 'slsk://peer/Music/Song.mp3', destination,
-            candidate=self.candidate(), extended_candidate=False, runner=self.transfer_runner())
-        self.assertEqual((path, status), (destination, 'REVIEW_SPECTRUM'))
+        candidates = [self.candidate(i) for i in range(2)]
+        transfer = self.transfer_runner()
+
+        def runner(cmd, **kwargs):
+            if cmd[1] == sync.get_direct_link(self.item, candidates[1]):
+                raise OSError('Second share unavailable')
+            return transfer(cmd, **kwargs)
+
+        real_download = sync.download_playlist_track
+        def download(*args, **kwargs):
+            return real_download(*args, runner=runner, **kwargs)
+
+        self.mock('download_playlist_track', side_effect=download)
+        self.mock('search_normal_candidates', return_value=candidates)
+        youtube = self.mock('youtube_source_for')
+        result, status, *_ = sync.download_with_fallback(self.playlist, self.item, destination)
+        self.assertEqual((result, status), (destination, 'REVIEW_SPECTRUM'))
         self.assertTrue(destination.exists())
-        self.assertIn('cutoff', sync.published_audio_quality(path)['reason'])
-        self.assertEqual(sync.quality_reviews(), [])
+        self.assertEqual(sync.download_playlist_track.call_count, 2)
+        youtube.assert_not_called()
         self.assert_no_staging()
 
     def test_high_cutoff_with_weak_high_band_publishes_with_review(self):
@@ -290,8 +303,9 @@ class QualityFallbackTests(unittest.TestCase):
         self.assert_no_staging()
 
     def test_youtube_original_url_needs_no_metadata_search(self):
-        runner = unittest.mock.Mock(side_effect=AssertionError("Original video must be reused"))
-        self.assertEqual(sync.youtube_source_for(self.item, runner=runner), self.item)
+        runner = unittest.mock.Mock(side_effect=AssertionError("Known original audio must be reused"))
+        item = {**self.item, 'youtube_title': 'Artist - Song (Official Audio)'}
+        self.assertEqual(sync.youtube_source_for(item, runner=runner), item)
         runner.assert_not_called()
 
     def test_youtube_text_search_rejects_wrong_artist_title_and_remix_before_match(self):
@@ -310,6 +324,30 @@ class QualityFallbackTests(unittest.TestCase):
         self.assertIn("--skip-download", cmd)
         self.assertIn("--ignore-config", cmd)
         self.assertEqual(runner.call_args.kwargs["timeout"], 120)
+
+    def test_youtube_fallback_replaces_explicit_video_with_matching_released_audio(self):
+        source = {**self.item, 'title': 'Video Games'}
+        uploads = [
+            {'id': 'abcdefghijk', 'title': 'Artist - Video Games (Official Video)', 'duration': 200},
+            {'id': 'video000002', 'title': 'Artist - Video Games (Music Video Edit)', 'duration': 200},
+            {'id': 'video000003', 'title': 'Artist - Video Games (Visualizer)', 'duration': 200},
+            {'id': 'video000004', 'title': 'Artist - Video Games (Official Audio)', 'duration': 200},
+        ]
+        def runner(cmd, **kwargs):
+            if cmd[-1].startswith('ytsearch'):
+                result = {'entries': uploads}
+            else:
+                upload = next(entry for entry in uploads if cmd[-1].endswith(entry['id']))
+                result = {'artist': 'Artist', 'track': 'Video Games', **upload}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(result), '')
+
+        result = sync.youtube_source_for(source, runner=runner)
+        self.assertTrue(result['uri'].endswith('video000004'))
+        uploads.pop()
+        self.assertTrue(sync.youtube_source_for(source, runner=runner)['uri'].endswith('video000003'))
+        uploads.pop()
+        with self.assertRaisesRegex(RuntimeError, 'No matching YouTube audio version'):
+            sync.youtube_source_for(source, runner=runner)
 
     def test_youtube_metadata_verification_is_bounded_to_five(self):
         item = {**self.item, "uri": "song:offline"}

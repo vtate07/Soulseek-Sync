@@ -41,6 +41,7 @@ from spectrum_cutoff import DEFAULT_CUTOFF_HZ
 import audio_quality
 from artist_credits import normalize, credit_info, artist_variants, candidate_identity, matching_credit_keys
 from song_titles import EXTENDED_LABEL, RADIO_LABEL, VIDEO_WORDS, clean_title, _title_parts, _UNSAFE
+from song_titles import is_music_video, youtube_audio_preference, youtube_song_title
 import dj_sync_runtime as runtime
 from dj_sync_runtime import run_command
 import soundcloud_support as soundcloud
@@ -447,8 +448,8 @@ def check_pcm_provenance(path, evidence, policy):
 def cached_bitrate_review(path, cfg):
     """Read new bitrate evidence without running a full decode during catalog discovery."""
     with db() as cx:
-        row = cx.execute('SELECT payload FROM audio_measurements WHERE identity=? AND version=?',
-                         (quality_identity(path), audio_quality.VERSION)).fetchone()
+        row = cx.execute('SELECT payload FROM audio_measurements WHERE identity=? AND version<=? '
+                         'ORDER BY version DESC LIMIT 1', (quality_identity(path), audio_quality.VERSION)).fetchone()
     if row:
         evidence = json.loads(row['payload'])
         if evidence.get('spectral_ceiling') or evidence.get('upconversion'):
@@ -875,10 +876,10 @@ def playlist_track(entry, runner=None, *, enrich=True):
         title_artist, title = title.split(" - ", 1)
         if not structured:
             artist = title_artist.strip()
-    if not artist and not data.get('artists'):
-        channel = str(data.get("uploader") or data.get("channel") or "")
-        if channel.endswith(" - Topic"):
-            artist = channel[:-8].strip()
+    channel = str(data.get("uploader") or data.get("channel") or "")
+    if not artist and not data.get('artists') and channel.endswith(" - Topic"):
+        artist = channel[:-8].strip()
+    title = youtube_song_title(title)
     title = VIDEO_WORDS.sub(lambda m: m.group() if REMIX_LABEL.search(m.group()) else '', title).strip()
     if not title or title.lower() in ("[deleted video]", "[private video]"):
         raise ValueError("Playlist entry is unavailable or has no song title")
@@ -887,8 +888,10 @@ def playlist_track(entry, runner=None, *, enrich=True):
         seconds = 0
     credits = credit_info({'artist': artist, 'artists': data.get('artists'),
                            'featured_artists': data.get('featured_artists'), 'title': title})
+    upload = {'youtube_title': display, 'youtube_channel': channel, 'youtube_version': data.get('version')}
     return {"uri": uri, "id": ident, "artist": credits.full, "title": title, "seconds": seconds,
-            'artists': list(credits.primary), 'featured_artists': list(credits.featured)}
+            'artists': list(credits.primary), 'featured_artists': list(credits.featured),
+            **{key: value for key, value in upload.items() if value}}
 
 
 
@@ -2336,13 +2339,23 @@ def search_normal_candidates(item, runner=None, *, diagnostics=None):
 
 
 def youtube_source_for(item, runner=None):
-    """Use the original video, or verify a bounded metadata search for text input."""
-    if maybe_youtube_video(item['uri']):
-        return item
+    """Verify the original upload or select a matching audio upload from a bounded search."""
     runner = runner or run_command
+    if maybe_youtube_video(item['uri']):
+        original = item
+        if not item.get('youtube_title'):
+            try:
+                original = playlist_track({'id': youtube_id(item['uri'])}, runner=runner)
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                original = {}
+        if original and not is_music_video(original.get('youtube_title') or original.get('title'),
+                                           original.get('youtube_version')) and not is_music_video(original.get('title')):
+            return item
     credits = credit_info(item)
     queries = [f'{artist} - {source_title(credits)}' for artist in artist_variants(item, limit=2)]
     seen = set()
+    matched = None
+    remaining = 5
     for index, query in enumerate(queries):
         result = runner(['yt-dlp', '--ignore-config', '--no-warnings', '--flat-playlist',
                          '--dump-single-json', '--skip-download', 'ytsearch5:' + query],
@@ -2350,7 +2363,7 @@ def youtube_source_for(item, runner=None):
         if result.returncode:
             raise RuntimeError('YouTube fallback metadata search failed: ' + result.stderr[-250:])
         # Reserve two metadata lookups for a second primary-artist query.
-        budget = 3 if len(queries) > 1 and index == 0 else 5 - len(seen)
+        budget = min(3, remaining) if len(queries) > 1 and index == 0 else remaining
         assessed = 0
         for entry in json.loads(result.stdout).get('entries', [])[:5]:
             if not isinstance(entry, dict) or assessed >= budget:
@@ -2359,10 +2372,16 @@ def youtube_source_for(item, runner=None):
             if not ident or ident in seen:
                 continue
             seen.add(ident)
+            if is_music_video(entry.get('title'), entry.get('version')) or is_music_video(entry.get('track')):
+                continue
             assessed += 1
+            remaining -= 1
             try:
                 video = playlist_track(entry, runner=runner)
             except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                continue
+            display = video.get('youtube_title') or entry.get('title') or video['title']
+            if is_music_video(display, video.get('youtube_version')) or is_music_video(video['title']):
                 continue
             video_credits = credit_info(video)
             primary = next((name for name in video_credits.primary if nrm(name) in
@@ -2377,8 +2396,15 @@ def youtube_source_for(item, runner=None):
                                   primary + ' - ' + video_credits.title + '.mp3', '.mp3', query)
             issue, score = assess(item, candidate, require_extended=False)
             if not issue and score >= 0.83:
-                return {**item, 'uri': video['uri'], 'seconds': item['seconds'] or video['seconds']}
-    raise RuntimeError('No matching YouTube video could be verified for Opus fallback')
+                source = {**item, 'uri': video['uri'], 'seconds': item['seconds'] or video['seconds'],
+                          'youtube_title': display, 'youtube_version': video.get('youtube_version')}
+                if youtube_audio_preference(display, video.get('youtube_channel')):
+                    return source
+                if matched is None:
+                    matched = source
+        if matched is not None:
+            return matched
+    raise RuntimeError('No matching YouTube audio version could be verified for Opus fallback')
 
 
 def get_direct_link(item, candidate, runner=None):
@@ -3280,7 +3306,8 @@ def download_with_fallback(playlist, item, destination, *, existing=None, progre
                 return (*result, publication.get(result[1], 'Downloaded') + '; query: ' + candidate.query)
             if target is preferred and preferred['matched_platform'] == 'youtube':
                 try:
-                    result = download_playlist_track(playlist, preferred, preferred['matched_url'], destination,
+                    video = youtube_source_for({**preferred, 'uri': preferred['matched_url']})
+                    result = download_playlist_track(playlist, preferred, video['uri'], destination,
                                                      provider='youtube', existing=existing, progress=progress)
                 except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                     diagnostics.append(f'Approved YouTube fallback failed: {exc}')
@@ -3295,7 +3322,8 @@ def download_with_fallback(playlist, item, destination, *, existing=None, progre
             progress(provider.upper(), f'{outcome}. Trying {fallback_label}')
         try:
             video = item if from_soundcloud else youtube_source_for(item)
-            result = download_playlist_track(playlist, video, video.get('source_url') or video['uri'], destination,
+            source = (video.get('source_url') or video['uri']) if from_soundcloud else video['uri']
+            result = download_playlist_track(playlist, video, source, destination,
                                              provider=provider, existing=existing, progress=progress)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             diagnostics.append(f'{fallback_label} failed: {exc}')
@@ -3510,7 +3538,8 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
             if EVENT_FILE is not None and quality in ('REVIEW_SPECTRUM', 'LAST_RESORT') and quality_audit and quality_audit['audio_source'] != 'youtube_opus_q0':
                 replacement = {'path': str(path), 'fingerprint': fingerprint(path), 'playlist': playlist['name'],
                                'item': {key: item[key] for key in ('uri', 'id', 'artist', 'title', 'seconds',
-                                        'provider', 'artists', 'featured_artists', 'media_id') if key in item}}
+                                        'provider', 'artists', 'featured_artists', 'media_id',
+                                        'youtube_title', 'youtube_version') if key in item}}
             tracker.update(number - 1, 'LAST_RESORT' if quality == 'LAST_RESORT' else 'REVIEW' if quality in ('REVIEW_SPECTRUM', 'BAD_QUALITY') else
                            'EXISTING' if cached else 'FALLBACK' if normal and not from_soundcloud else 'COMPLETED',
                            (report_reason or path.name) if quality in ('REVIEW_SPECTRUM', 'LAST_RESORT') else path.name,

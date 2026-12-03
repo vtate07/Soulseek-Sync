@@ -16,6 +16,26 @@ import soulseek_dj_sync as sync
 import overnight_audio
 
 
+class SpectralPolicyTests(unittest.TestCase):
+    def test_shared_target_and_preset_warnings_preserve_filtered_audio(self):
+        self.assertEqual(sync.MIN_CUTOFF_HZ, 19500)
+        self.assertEqual([preset['edge'] for preset in audio_quality.PRESETS.values()], [12500, 16500, 19500])
+        evidence = {'metadata': {'sample_rate': 48000, 'duration': 180}, 'decoded_duration': 180,
+                    'cutoff_hz': 18400, 'high_band_db': -20}
+        for preset, expected in (('Lenient', 'PASS'), ('Balanced', 'PASS'), ('Strict', 'REVIEW')):
+            with self.subTest(preset=preset):
+                assessment = audio_quality.assess(evidence, preset=preset)
+                self.assertEqual(assessment['status'], expected)
+                self.assertNotIn('upconversion', assessment)
+
+    def test_bandwidth_gain_requires_extent_and_stronger_high_band(self):
+        original = {'status': 'REVIEW', 'decoded_duration': 180, 'cutoff_hz': 18100, 'high_band_db': -34}
+        better = {'status': 'PASS', 'decoded_duration': 180, 'cutoff_hz': 19900, 'high_band_db': -20}
+        self.assertIsNotNone(audio_quality.quality_gain(original, better))
+        self.assertIsNone(audio_quality.quality_gain(original, {**better, 'high_band_db': -33}))
+        self.assertIsNone(audio_quality.quality_gain(original, {**better, 'cutoff_hz': 19300}))
+
+
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'Requires FFmpeg and FFprobe')
 class NativeQualityTests(unittest.TestCase):
     @classmethod
@@ -302,6 +322,8 @@ class NativeQualityTests(unittest.TestCase):
             self.assertEqual([item['path'] for item in candidates], [str(track), str(baseline)])
             self.assertGreater(candidates[0]['priority'], candidates[1]['priority'])
             self.assertIn('ceiling', candidates[0]['priority_evidence'])
+            ceiling = sync.cached_bitrate_review(track, self.cfg)['spectral_ceiling']
+            self.assertEqual(candidates[0]['priority_bandwidth'], 19500 - ceiling['edge_hz'])
         self.assertEqual(sync.audio_digest(track), digest)
 
     def test_clipping_channels_and_loud_clean_control(self):

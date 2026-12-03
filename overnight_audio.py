@@ -113,14 +113,14 @@ def eligible_tracks(cfg):
             severity = max((peak.get('flat_top_percent', 0)
                             for result in published['measurements'] for peak in result.get('channel_peaks', ())),
                            default=0.0)
-            bandwidth = max((18000 - result['cutoff_hz']
-                             for result in published['measurements'] if result.get('cutoff_hz')), default=0)
+            bandwidth = max(0, max((sync.MIN_CUTOFF_HZ - result['cutoff_hz']
+                             for result in published['measurements'] if result.get('cutoff_hz')), default=0))
         if bitrate_review:
             priority = max(priority, 3 + bool(bitrate_review.get('upconversion')))
             explanation = bitrate_review['reason']
             ceiling = bitrate_review.get('spectral_ceiling')
             if ceiling:
-                bandwidth = 18000 - ceiling['edge_hz']
+                bandwidth = max(0, sync.MIN_CUTOFF_HZ - ceiling['edge_hz'])
         eligible.append({'path': filename, 'fingerprint': signature, 'priority': priority,
                          'priority_evidence': explanation, 'priority_coverage': severity, 'priority_bandwidth': bandwidth,
                          'item': item, 'playlists': sorted(playlists), 'source': audit['audio_source']})

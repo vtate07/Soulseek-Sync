@@ -9,6 +9,7 @@ import soundcloud_matches
 import soundcloud_support
 from spotify_source import CLIENT_ID_SETTING as SPOTIFY_CLIENT_ID, playlist_id as spotify_playlist_id
 from youtube_extended import (DEFAULT_MIN_DURATION_INCREASE, MAX_DURATION_INCREASE, PlanError,
+                              candidate_is_eligible, is_youtube_music_video,
                               playlist_id as youtube_playlist_id, replacement_is_longer)
 
 
@@ -92,12 +93,13 @@ def duration(seconds):
 
 
 def eligible(candidate):
-    return candidate.get("eligible") is True and candidate.get("rating") in {"Strong", "Review"}
+    return candidate_is_eligible(candidate)
 
 
 def proposal(row):
     from youtube_extended import candidate_rank
-    candidates = [c for c in row.get('candidates', []) if replacement_is_longer(row, c)]
+    candidates = [c for c in row.get('candidates', [])
+                  if replacement_is_longer(row, c) and not is_youtube_music_video(c)]
     if row.get('keep_original'):
         return {}
     decision = row.get('decision')
@@ -651,7 +653,8 @@ class Window:
         try:
             row = self.selected_row()
             if self.plan.get('source', {}).get('provider') == 'soundcloud':
-                self.candidates = sorted(row['candidates'], key=soundcloud_matches.rank)
+                self.candidates = sorted((c for c in row['candidates'] if not is_youtube_music_video(c)),
+                                         key=soundcloud_matches.rank)
                 labels = [f"{c['platform'].title()} · {c['title']} · {duration(c['seconds'])} · {c['relation']} · {c['rating']}"
                           for c in self.candidates]
                 labels.extend((_KEEP_ORIGINAL, _AUTOMATIC))
@@ -664,7 +667,7 @@ class Window:
                 self.update_details()
                 return
             self.candidates = [c for c in row.get("candidates", [])
-                               if replacement_is_longer(row, c)
+                               if replacement_is_longer(row, c) and not is_youtube_music_video(c)
                                and (c.get('title_match') is not False or c.get('video_id') == row.get('decision'))]
             self.candidates.sort(key=candidate_rank)
             proposed = proposal(row)
@@ -684,7 +687,7 @@ class Window:
     def update_details(self, event=None):
         details = []
         selected = {}
-        source_failure = None
+        source_failure = source_state = None
         for candidate in (False, True):
             try:
                 item = self.selected_candidate() if candidate else self.selected_row()
@@ -692,6 +695,7 @@ class Window:
                     selected = item
                 else:
                     source_failure = item.get('metadata_failure')
+                    source_state = item.get('state')
                 details.append(('Proposed: ' if candidate else 'Original: ') + describe_credits(item))
             except ValueError:
                 continue
@@ -706,6 +710,8 @@ class Window:
             message = 'No matching original or extended upload was found on YouTube.'
         elif failure == 'spotify_unsupported':
             message = 'Spotify did not provide the title, artist, and duration for a music track.'
+        elif not message and source_state in ('NO_MATCH', 'MATCHES') and not any(map(eligible, self.candidates)):
+            message = 'No suitable YouTube audio version was found.'
         self.confidence_status.configure(text=message)
 
     def configure_confidence_colors(self, event=None):

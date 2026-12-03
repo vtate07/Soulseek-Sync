@@ -280,6 +280,32 @@ class ExtendedTests(unittest.TestCase):
         with self.assertRaises(workflow.PlanError):
             workflow.set_decision(plan, 0, 'extended')
 
+    def test_explicit_music_video_labels_are_ineligible_even_in_old_approvals(self):
+        source = workflow._metadata(video('normal'))
+        for label in ('Official Music Video', 'Official Video', 'Music Video', 'Video Version',
+                      'Video Edit', 'Official MV', 'MV', 'M/V', 'Official 4K Music-Video Edit',
+                      'Official Music Video, 4K HDR', 'Extended Mix | Official Music Video'):
+            with self.subTest(label=label):
+                upload = workflow._metadata(video('extended', f'Artist - Song (Extended Mix) [{label}]', 320))
+                result = workflow._candidate(workflow.video_identity(source), source, upload)
+                self.assertFalse(result['eligible'])
+                self.assertIn('music video', result['reason'])
+                old_approval = {**result, 'eligible': True, 'rating': 'Strong'}
+                row = {**source, 'candidates': [old_approval]}
+                self.assertIsNone(workflow.replacement_choice(row, use_recommendations=True))
+                self.assertIsNone(workflow.replacement_choice({**row, 'decision': 'extended'}))
+
+    def test_video_word_in_track_or_remix_credit_is_preserved(self):
+        title = 'Artist - Video Games (Video Game Remix)'
+        source = workflow._metadata(video('normal', title, 180))
+        upload = workflow._metadata(video('extended', title + ' (Extended Mix) (Lyric Video)', 300))
+        self.assertTrue(workflow._candidate(workflow.video_identity(source), source, upload)['eligible'])
+
+    def test_bare_presentation_words_can_be_part_of_the_song_title(self):
+        source = workflow._metadata(video('normal', 'Artist - Song Lyrics', 180))
+        upload = workflow._metadata(video('extended', 'Artist - Song (Extended Mix)', 300))
+        self.assertFalse(workflow._candidate(workflow.video_identity(source), source, upload)['eligible'])
+
     def test_generic_channel_does_not_prove_artist(self):
         self.api.videos['extended']['snippet']['title'] = 'Song (Extended Mix)'
         candidate = self.scan()['rows'][0]['candidates'][0]

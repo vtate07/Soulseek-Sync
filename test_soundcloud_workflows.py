@@ -270,16 +270,16 @@ class SoundCloudWorkflowTests(unittest.TestCase):
                 self.assert_clean()
         self.external.assert_not_called()
 
-    def test_below_18k_input_or_mp3_publishes_with_review(self):
+    def test_below_target_input_or_mp3_publishes_with_review(self):
         for suffix in (".m4a", ".mp3"):
             with self.subTest(suffix=suffix):
-                self.cutoff.side_effect = lambda p, d: 17999 if Path(p).suffix == suffix else 20000
+                self.cutoff.side_effect = lambda p, d: 19499 if Path(p).suffix == suffix else 20000
                 destination, status, _ = self.download()
                 self.assertEqual(status, 'REVIEW_SPECTRUM')
                 destination.unlink()
                 self.assert_clean()
 
-    def test_unknown_input_or_output_cutoff_keeps_review_and_18k_boundary_passes(self):
+    def test_unknown_input_or_output_cutoff_keeps_review_and_target_passes(self):
         for suffix in (".m4a", ".mp3"):
             with self.subTest(suffix=suffix):
                 self.cutoff.side_effect = lambda p, d: None if Path(p).suffix == suffix else 20000
@@ -290,7 +290,7 @@ class SoundCloudWorkflowTests(unittest.TestCase):
                 destination.unlink()
                 self.assert_clean()
         self.cutoff.side_effect = None
-        self.cutoff.return_value = 18000
+        self.cutoff.return_value = 19500
         self.assertEqual(self.download()[1], "PASS_BASIC_SCREEN")
 
     def test_invalid_channels_or_duration_cannot_publish(self):

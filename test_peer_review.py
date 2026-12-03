@@ -45,7 +45,7 @@ class PeerReviewTests(unittest.TestCase):
         self.mock("need_tools")
         self.mock("pace_search")
         self.probe = self.mock("probe", side_effect=self.metadata)
-        self.cutoff, self.hf = stub_media(self.stack, cutoff=18000)
+        self.cutoff, self.hf = stub_media(self.stack, cutoff=19500)
         self.external = self.stack.enter_context(patch.object(subprocess, "run",
             side_effect=AssertionError("Real subprocess forbidden")))
         self.stack.enter_context(patch.object(socket.socket, "connect",
@@ -286,7 +286,7 @@ class PeerReviewTests(unittest.TestCase):
                 self.assertEqual(self.latest(source)["status"], "REVIEW_SPECTRUM")
 
     def test_low_edge_keeps_source_and_records_review(self):
-        for cutoff in (17900, 18000, 18500):
+        for cutoff in (18000, 19499, 19500, 20000):
             with self.subTest(cutoff=cutoff):
                 source = self.root / f"boundary-{cutoff}.mp3"
                 source.write_bytes(b"valid codec")
@@ -295,11 +295,11 @@ class PeerReviewTests(unittest.TestCase):
                 self.assertEqual((status, out), ("success", source))
                 self.assertTrue(source.exists())
                 self.assertEqual(self.latest(source)['status'],
-                                 'REVIEW_SPECTRUM' if cutoff < 18000 else 'PASS_BASIC_SCREEN')
+                                 'REVIEW_SPECTRUM' if cutoff < 19500 else 'PASS_BASIC_SCREEN')
 
     def test_helper_publishes_review_flag_for_normal_and_youtube(self):
         cases = (("soulseek", False, [None]), ("soulseek", True, [None]),
-                 ("youtube", False, [None, 18000]), ("youtube", False, [18000, None]))
+                 ("youtube", False, [None, 19500]), ("youtube", False, [19500, None]))
         for index, (provider, extended, cutoffs) in enumerate(cases):
             with self.subTest(provider=provider, extended=extended, cutoffs=cutoffs):
                 self.cutoff.side_effect = cutoffs
