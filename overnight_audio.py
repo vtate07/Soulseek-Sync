@@ -76,9 +76,9 @@ def eligible_tracks(cfg):
             signature = sync.fingerprint(path)
             if checks.get(filename) == signature:
                 continue
-            published = (sync.published_audio_quality(path, cfg) if audit['audio_source'] in
+            published = (sync.published_audio_quality(path) if audit['audio_source'] in
                          ('soulseek_native', *sync.EXTRACTED_MP3_SOURCES) else None)
-            bitrate_review = sync.cached_bitrate_review(path, cfg)
+            bitrate_review = sync.cached_bitrate_review(path)
             if not bitrate_review and published:
                 bitrate_review = next((item for item in published['measurements']
                                        if item.get('spectral_ceiling') or item.get('upconversion')), None)
@@ -190,7 +190,7 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
         confirm_manual_tags(track['item'], incoming)
     original_path = Path(track['path'])
     original_hash = digest(original_path)
-    quality = sync.analyze_audio(incoming, cfg=cfg, policy='soulseek',
+    quality = sync.analyze_audio(incoming, policy='soulseek',
                                  expected_bytes=candidate.size, expected_duration=candidate.seconds)
     if quality['status'] == 'FAIL' or quality.get('upconversion') or not quality.get('decoded_duration'):
         raise ValueError(quality['reason'])
@@ -209,22 +209,22 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
     item = track['item']
     result, staged = sync.handle_audio(source, cfg={**cfg, 'keep_lossless_sources': True},
                                       item_name='Overnight staging', artist=item['artist'],
-                                      title=item['title'], uri=item['uri'], strict_cutoff=True,
+                                      title=item['title'], uri=item['uri'],
                                       credits_json=sync.credits_payload(item), media_id=item.get('media_id'), analysis=quality)
     with sync.db() as db:
         event = db.execute('SELECT status,reason,cutoff_hz,spectrum_db FROM events WHERE source_file=? '
                            'ORDER BY id DESC LIMIT 1', (str(source.resolve()),)).fetchone()
     if result != 'success' or event is None:
         raise ValueError(event['reason'] if event else 'Audio verification failed')
-    baseline = sync.analyze_audio(original_path, cfg=cfg)
-    replacement = sync.analyze_audio(staged, cfg=cfg)
+    baseline = sync.analyze_audio(original_path)
+    replacement = sync.analyze_audio(staged)
     if replacement['status'] == 'FAIL' or not replacement.get('decoded_duration'):
         raise ValueError(replacement['reason'])
     original_meta = {**original, 'duration': baseline.get('decoded_duration') or original['duration'],
                      'cutoff_hz': baseline.get('cutoff_hz')}
     replacement_meta = {**replacement['metadata'], 'duration': replacement.get('decoded_duration'),
                         'cutoff_hz': replacement.get('cutoff_hz')}
-    gain = sync.audio_quality.quality_gain(baseline, replacement, cfg.get('quality_preset'))
+    gain = sync.audio_quality.quality_gain(baseline, replacement)
     aligned, alignment_note = alignment(original_path, staged, original_meta, replacement_meta, work)
     if not gain:
         alignment_note = 'Existing audio retained: comparison did not demonstrate a quality gain. ' + alignment_note

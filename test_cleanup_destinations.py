@@ -134,7 +134,7 @@ class CleanupDestinationTests(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 source = self.root / ("source" + suffix)
                 source.write_bytes(b"audio")
-                status, output = sync.handle_audio(source, strict_cutoff=True)
+                status, output = sync.handle_audio(source)
                 self.assertEqual(status, "success")
                 self.assertTrue(output.is_file())
                 self.assert_images_clean()

@@ -14,7 +14,6 @@ def show(app):
     cfg = engine.config_load()
     playlists = {'Playlist: ' + p['name']: p for p in cfg.get('playlists', [])}
     source = tk.StringVar(value='Custom folder')
-    preset = tk.StringVar(value=engine.audio_quality.preset_name(cfg.get('quality_preset')))
     status = tk.StringVar(value='Choose a downloaded playlist or folder.')
     detail = tk.StringVar(value='')
     tasks = queue.Queue()
@@ -30,21 +29,7 @@ def show(app):
     start.pack(side='left', padx=6)
     cancel = ttk.Button(toolbar, text='Stop', command=stop.set, state='disabled')
     cancel.pack(side='left')
-    ttk.Label(toolbar, text='Quality preset').pack(side='left', padx=(12, 5))
-    preset_box = ttk.Combobox(toolbar, textvariable=preset, state='readonly', width=10,
-                              values=tuple(engine.audio_quality.PRESETS))
-    preset_box.pack(side='left')
-
-    def save_preset(_event=None):
-        try:
-            current = engine.config_load()
-            current['quality_preset'] = preset.get()
-            engine.config_save(current)
-            status.set(f'{preset.get()} saved. Open the selection again to apply it to the displayed results.')
-        except (OSError, ValueError) as exc:
-            status.set(str(exc))
-
-    preset_box.bind('<<ComboboxSelected>>', save_preset)
+    ttk.Label(toolbar, text=f'Spectral target {engine.MIN_CUTOFF_HZ:,} Hz').pack(side='left', padx=12)
     ttk.Label(frame, textvariable=status, wraplength=970).pack(anchor='w')
     table = ttk.Frame(frame)
     table.pack(fill='both', expand=True, pady=8)
@@ -67,7 +52,6 @@ def show(app):
     def buttons():
         index = selected()
         start.configure(state='disabled' if busy else 'normal')
-        preset_box.configure(state='disabled' if busy else 'readonly')
         cancel.configure(state='normal' if busy else 'disabled')
         save.configure(state='normal' if rows and not busy else 'disabled')
         for button in (picture, listen):

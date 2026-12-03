@@ -13,8 +13,8 @@ import soulseek_dj_sync as sync
 MANUAL_REQUEST = 'Manual Upgrade Request'
 
 
-def current_quality(path, cfg):
-    published = sync.published_audio_quality(path, cfg)
+def current_quality(path):
+    published = sync.published_audio_quality(path)
     if published:
         status = 'LAST RESORT' if published['last_resort'] else 'REVIEW' if published['rank'] else 'PASS'
         measurements = published['measurements']
@@ -24,8 +24,7 @@ def current_quality(path, cfg):
                          (sync.quality_identity(path), sync.audio_quality.VERSION)).fetchone()
     if row:
         evidence = json.loads(row['payload'])
-        status = 'FAIL' if evidence.get('probe_error') else sync.audio_quality.assess(
-            evidence, preset=cfg.get('quality_preset'))['status']
+        status = 'FAIL' if evidence.get('probe_error') else sync.audio_quality.assess(evidence)['status']
         return status, evidence.get('metadata', {})
     return 'Not analyzed', {}
 
@@ -63,7 +62,6 @@ def identify_file(path, root, tags, history, playlist_names):
 
 class ManualLibrary:
     def __init__(self, cfg, staging, cancel):
-        self.cfg = cfg
         self.staging = staging
         self.cancel = cancel
         self.root = Path(cfg['output_dir']).expanduser().resolve()
@@ -128,7 +126,7 @@ class ManualLibrary:
                 haystack = normalize(' '.join((item['artist'], item['title'], path.stem)).replace('_', ' '))
                 if not all(term in haystack for term in terms):
                     continue
-                status, metadata = current_quality(path, self.cfg)
+                status, metadata = current_quality(path)
                 if not metadata and not probed:
                     try:
                         probed = sync.probe(path, timeout=12)

@@ -78,26 +78,27 @@ Each batch checks for collisions before moving files and records a rollback mani
 
 Click **Audio Quality** and choose a downloaded playlist, **Custom folder**, or **Earlier staged downloads**. Click **Open**. Saved playlists use their recorded local members, with the configured playlist folder as a fallback for older downloads. Custom folder scans recurse through supported audio files. Select a row to see its evidence and use **Open spectrogram** for a visual check or **Open audio** to listen. **Stop** cancels the active scan. Start the same scan again to reuse completed measurements. Scans read audio and write only app data, reports, or spectrograms you request.
 
-- **Pass** means the track passed the selected quality checks. Encoding history remains unverified.
+- **Pass** means the track passed the quality checks. Encoding history remains unverified.
 - **Review** publishes the playable track and preserves its warning. **Last resort** marks substantial defects or native lower-bitrate MP3s and prioritizes matching Soulseek downloads for Overnight Quality Upgrade.
 - **Fail** covers strict decoding errors, confirmed incompleteness, and unsupported formats. A corroborated fake-quality transcode has its own skipped outcome. Other spectral suspicions remain eligible.
 - A matching earlier staged download is revalidated when the song is synced again. You can still inspect the earlier queue under **Earlier staged downloads**.
 
-Select **Quality preset** in the Audio Quality window. It is saved for future downloads and scans. Integrity checks are the same for all three presets. Cached raw measurements are reused as you change sensitivity.
+Downloads, scans, and Overnight Quality Upgrade use one audio quality policy. Raw measurements can be reused when an unchanged file is checked again.
 
-| Preset | Clipping pattern on any channel | Spectral warning |
+| Check | What triggers Review | Why it matters |
 | --- | --- | --- |
-| Lenient (default) | At least 1% near full scale, 0.25% in qualifying plateaus, 12 events and 3 one-second sections | Cutoff below 12.5 kHz with high-band energy at or below −45 dB |
-| Balanced | At least 0.4% near full scale, 0.10% in plateaus, 8 events and 2 sections | Cutoff below 16.5 kHz with high-band energy at or below −30 dB |
-| Strict | At least 0.15% near full scale, 0.025% in plateaus, 4 events and 2 sections | Cutoff below 19.5 kHz, high-band energy at or below −28 dB, or inconclusive extent |
+| Frequency spectrum | Sharp cutoff below 19.5 kHz, high-band energy at or below −28 dB, or inconclusive extent | The track may be bandwidth-limited. The screen also catches legitimately filtered or dark mixes. |
+| Repeated flat-topping | On either channel, at least 0.15% of samples near full scale, 0.025% in plateaus, four events and two one-second sections | Repeated flat peaks can indicate clipping. A single peak can be an overshoot. |
+
+Substantial clipping requires at least 1% near full scale, 0.25% in plateaus, 12 events and three one-second sections. It qualifies for last-resort ranking.
 
 Samples qualify as near full scale at an absolute amplitude of 0.999 or higher. A plateau stays within 0.0003 of its starting sample for at least eight samples or 0.15 ms, whichever is longer. The event count and occupied seconds help distinguish recurring flat tops from isolated overshoots. These measurements do not establish audible clipping or the cause of a flat top. High-band energy is relative to the 11–15.5 kHz band.
 
 The analyzer checks transfer bytes where available and counts per-channel PCM samples during full FFmpeg decoding. Native FLAC, MP3 Xing/Info, and standard WAV/AIFF declarations provide independent length references. Format-specific tolerances account for frames and encoder padding. Independent evidence can corroborate a lossy source when complete decoded PCM matches a previously scanned MP3 of 160 kbps or less. For a 320 kbps MP3, DJ Sync tests for an exact match to a reproducible 320 kbps encode of that reference. Changed audio, encoder settings, or encoder versions can prevent a match. Only corroborated matches are excluded from automatic selection.
 
-Recoverable MP3 packet errors can qualify for Review and last-resort publication. After a strict error, FFmpeg decodes the full MP3 again with normal tolerance. Recovery requires a completed decode, no unrelated decoder errors, and at most two recognizable packet errors. The decoded sample count must agree with the Xing/Info frame count within 0.15 seconds. Where that header is absent, a separately expected track length can corroborate the result, with up to 0.65 seconds allowed for whole-second rounding. More extensive or unconfirmed damage stays out of the library. A recoverable packet error can still cause a local audible glitch. The integrity policy is the same for every preset.
+Recoverable MP3 packet errors can qualify for Review and last-resort publication. After a strict error, FFmpeg decodes the full MP3 again with normal tolerance. Recovery requires a completed decode, no unrelated decoder errors, and at most two recognizable packet errors. The decoded sample count must agree with the Xing/Info frame count within 0.15 seconds. Where that header is absent, a separately expected track length can corroborate the result, with up to 0.65 seconds allowed for whole-second rounding. More extensive or unconfirmed damage stays out of the library. A recoverable packet error can still cause a local audible glitch.
 
-High-bitrate MP3 scans also look for a sustained spectral ceiling in both channels across up to seven excerpts. A repeated strong drop is a Review warning even in Lenient, because filtering and a lossy source can produce similar evidence. Existing downloaded tracks with this evidence gain Overnight Upgrade priority after a scan. These tracks remain playable and eligible for selection.
+High-bitrate MP3 scans also look for a sustained spectral ceiling in both channels across up to seven excerpts. A repeated strong drop is a Review warning, because filtering and a lossy source can produce similar evidence. Existing downloaded tracks with this evidence gain Overnight Upgrade priority after a scan. These tracks remain playable and eligible for selection.
 
 **Mixxx → Rekordbox reporting.** Choose **Export CSV** after a scan, or run:
 

@@ -43,7 +43,7 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         self.yt_item = {**self.item, "provider": "youtube",
                         "uri": "https://www.youtube.com/watch?v=12345678901"}
         self.yt_item.pop("source_url")
-        self.cfg = {'quality_preset': 'Strict', "output_dir": str(self.library), "keep_lossless_sources": False,
+        self.cfg = {"output_dir": str(self.library), "keep_lossless_sources": False,
                     "playlists": [self.playlist, {"name": "Target B", "url": self.youtube["url"]}]}
         self.original_cfg = copy.deepcopy(self.cfg)
         for name, value in {"HOME": self.root / "home", "DATA": self.root / "data",
@@ -309,7 +309,7 @@ class SoundCloudWorkflowTests(unittest.TestCase):
             with self.subTest(provenance=provenance):
                 src = self.root / "vbr.mp3"
                 src.write_bytes(self.audio_bytes)
-                status, output = sync.handle_audio(src, strict_cutoff=True, fallback_source=provenance)
+                status, output = sync.handle_audio(src, fallback_source=provenance)
                 self.assertEqual(status, "success" if provenance else "failed")
                 if provenance:
                     self.assertEqual(output.read_bytes(), self.audio_bytes)

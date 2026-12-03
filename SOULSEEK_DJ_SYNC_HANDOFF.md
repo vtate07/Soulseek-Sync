@@ -131,7 +131,7 @@ Strict MP3 decode errors get a separate normal-tolerance pass. Raw cache and CSV
 
 The `audio_measurements` table is keyed by device, inode, size, mtime, ctime and analyzer version. Bump the version when raw measurements or their interpretation changes incompatibly. Transfer-specific expectations and the high-band policy are evaluated after cache lookup. Confirmed native-header truncation is distinct from an uncertain estimate or expected-track mismatch. Unreadable tools or interrupted analysis should not be cached as clean results.
 
-The `audio_review_queue` is a legacy recovery path. Matching ready entries are revalidated and can publish on rerun. New REVIEW files publish through bounded candidate ranking. `published_audio_quality` stores the source and prepared measurements and the last-resort flag by path and file identity. Changing presets reclassifies cached measurements.
+The `audio_review_queue` is a legacy recovery path. Matching ready entries are revalidated and can publish on rerun. New REVIEW files publish through bounded candidate ranking. `published_audio_quality` stores the source and prepared measurements and the last-resort flag by path and file identity. The same 19.5 kHz policy evaluates cached measurements and new downloads.
 
 `pcm_quality_references` stores decoded PCM hashes for scanned low-bitrate MP3s. A corroborating lossless match requires matching sample rate, channels, frame count, and full normalized PCM. Cutoff evidence alone remains advisory.
 

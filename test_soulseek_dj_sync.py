@@ -243,7 +243,7 @@ class MemorySafetyTests(unittest.TestCase):
             self.assertIsNone(sync.validate_input(output, sync.probe(output)))
             with sync.db() as cx:
                 self.assertEqual(cx.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
-        self.assertFalse(source.exists())  # Lenient treats inconclusive spectrum as informational.
+        self.assertTrue(source.exists())  # Keep lossless input when the spectrum goes to review.
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools unavailable")
     def test_real_ffmpeg_creates_short_and_multi_panel_pngs(self):

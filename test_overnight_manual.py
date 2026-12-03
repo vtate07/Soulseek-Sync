@@ -42,15 +42,22 @@ class ManualOvernightTests(unittest.TestCase):
                 'manual_request': manual, 'priority': priority,
                 'item': {'artist': 'Artist', 'title': path.stem, 'uri': '', 'seconds': 0}}
 
-    def save_quality(self, path, *, review=False, last_resort=False):
+    def save_quality(self, path, *, review=False, last_resort=False, cutoff_hz=20000):
         evidence = {'metadata': {'codec': 'mp3', 'kbps': 320, 'duration': 240, 'sample_rate': 48000},
-                    'decoded_duration': 240}
+                    'decoded_duration': 240, 'cutoff_hz': cutoff_hz, 'high_band_db': -12}
         if review:
             evidence['native_low_bitrate'] = evidence['metadata']['kbps'] = 128
         status = {'last_resort': last_resort, 'rank': int(review), 'measurements': [evidence]}
         with sync.db() as db:
             db.execute('INSERT INTO published_audio_quality VALUES (?,?,?)',
                        (str(path), sync.quality_identity(path), json.dumps(status)))
+
+    def test_cached_passing_download_gets_current_spectral_warning(self):
+        path = self.file(self.library, 'Artist - Filtered.mp3')
+        self.save_quality(path, cutoff_hz=18400)
+        quality = sync.published_audio_quality(path)
+        self.assertEqual(quality['rank'], 1)
+        self.assertIn('18.4 kHz', quality['reason'])
 
     def test_multiple_files_keep_pass_review_and_last_resort_classifications(self):
         files = [self.file(self.library, f'Artist - {title}.mp3') for title in ('Pass', 'Review', 'Fallback')]

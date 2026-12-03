@@ -41,7 +41,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.item = {"id": "abcdefghijk", "uri": "https://www.youtube.com/watch?v=abcdefghijk",
                      "artist": "Artist", "title": "Song", "seconds": 6,
                      "youtube_title": "Artist - Song (Official Audio)"}
-        self.cfg = {'quality_preset': 'Strict', "output_dir": str(self.output), "keep_lossless_sources": False,
+        self.cfg = {"output_dir": str(self.output), "keep_lossless_sources": False,
                     "playlists": [self.playlist]}
         for name, value in {"HOME": self.root / "home", "DATA": self.root / "data",
                             "DATABASE": self.root / "data" / "quality.sqlite3",
@@ -225,7 +225,7 @@ class YouTubeQ0Tests(unittest.TestCase):
             with self.subTest(youtube=youtube):
                 src = self.root / ("youtube.mp3" if youtube else "soulseek.mp3")
                 src.write_bytes(self.staged_bytes)
-                result, out = sync.handle_audio(src, strict_cutoff=True, youtube_mp3=youtube)
+                result, out = sync.handle_audio(src, youtube_mp3=youtube)
                 self.assertEqual(result, "success" if youtube else "failed")
                 if youtube:
                     self.assertEqual(out.read_bytes(), self.staged_bytes)

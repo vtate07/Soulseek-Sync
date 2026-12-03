@@ -108,7 +108,7 @@ def slug(value, max_len=95):
 
 def default_config():
     return {"output_dir": str(DEST), "keep_lossless_sources": False,
-            "playlists": [dict(DEFAULT_PLAYLIST)], "quality_preset": audio_quality.DEFAULT_PRESET,
+            "playlists": [dict(DEFAULT_PLAYLIST)],
             "soulseek_shorter_tolerance": 3, "soulseek_start_timeout": 45,
             "soulseek_inactivity_timeout": 120}
 
@@ -118,6 +118,7 @@ def config_load():
         return default_config()
     d = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     initial = default_config()
+    d.pop('quality_preset', None)
     initial.update(d)
     return initial
 
@@ -125,7 +126,8 @@ def config_load():
 def config_save(cfg):
     DATA.mkdir(parents=True, exist_ok=True)
     tmp = CONFIG_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    settings = {key: value for key, value in cfg.items() if key != 'quality_preset'}
+    tmp.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     tmp.replace(CONFIG_FILE)
 
 
@@ -290,10 +292,9 @@ def quality_identity(path):
     return ':'.join(str(v) for v in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
 
 
-def analyze_audio(path, *, cfg=None, policy='scan', expected_bytes=None, expected_duration=None):
+def analyze_audio(path, *, policy='scan', expected_bytes=None, expected_duration=None):
     """Cache file measurements; evaluate transfer and format policy for each caller."""
     path = Path(path).expanduser().resolve()
-    cfg = config_load() if cfg is None else cfg
     evidence = {'metadata': {}}
     try:
         identity = quality_identity(path)
@@ -360,7 +361,7 @@ def analyze_audio(path, *, cfg=None, policy='scan', expected_bytes=None, expecte
             expected_duration = published['measurements'][-1].get('expected_duration')
     if not policy_error and not evidence.get('decode_error') and not evidence.get('unsupported'):
         check_pcm_provenance(path, evidence, policy)
-    return audio_quality.assess(evidence, preset=cfg.get('quality_preset'), policy_error=policy_error,
+    return audio_quality.assess(evidence, policy_error=policy_error,
                                 expected_duration=expected_duration)
 
 
@@ -445,7 +446,7 @@ def check_pcm_provenance(path, evidence, policy):
                            (json.dumps(payload), evidence['file_identity'], audio_quality.VERSION))
 
 
-def cached_bitrate_review(path, cfg):
+def cached_bitrate_review(path):
     """Read new bitrate evidence without running a full decode during catalog discovery."""
     with db() as cx:
         row = cx.execute('SELECT payload FROM audio_measurements WHERE identity=? AND version<=? '
@@ -453,23 +454,24 @@ def cached_bitrate_review(path, cfg):
     if row:
         evidence = json.loads(row['payload'])
         if evidence.get('spectral_ceiling') or evidence.get('upconversion'):
-            result = audio_quality.assess(evidence, preset=cfg.get('quality_preset'))
+            result = audio_quality.assess(evidence)
             if result['status'] == 'REVIEW':
                 return result
     return None
 
 
-def published_audio_quality(path, cfg=None):
+def published_audio_quality(path):
     path = Path(path)
     with db() as cx:
         row = cx.execute('SELECT identity, payload FROM published_audio_quality WHERE path=?', (str(path),)).fetchone()
     if not row or row['identity'] != quality_identity(path):
         return None
     quality = json.loads(row['payload'])
-    if cfg is not None and not quality['last_resort']:
-        preset = cfg.get('quality_preset')
-        assessments = [audio_quality.assess(item, preset=preset) for item in quality['measurements']]
-        quality['rank'] = max((quality_rank(item) for item in assessments), default=0)
+    if not quality['last_resort']:
+        assessments = (audio_quality.assess(item) for item in quality['measurements'])
+        strongest = max(assessments, key=quality_rank, default=None)
+        if strongest and quality_rank(strongest) > quality['rank']:
+            quality.update(rank=quality_rank(strongest), reason=strongest['reason'])
     return quality
 
 
@@ -550,7 +552,7 @@ def encode_mp3(source, destination, *, sample_rate=None):
 
 
 def handle_audio(path, *, cfg=None, item_name='', artist='', title='', uri='', hook=False,
-                 strict_cutoff=False, allow_opus=False, youtube_mp3=False, credits_json=None,
+                 allow_opus=False, youtube_mp3=False, credits_json=None,
                  fallback_source=None, media_id=None, analysis=None, measurements=None):
     """Prepare a verified file for publication; callers decide when to publish."""
     cfg = config_load() if cfg is None else cfg
@@ -564,7 +566,7 @@ def handle_audio(path, *, cfg=None, item_name='', artist='', title='', uri='', h
               'extracted' if youtube_mp3 or fallback_source else 'soulseek')
     try:
         need_tools('ffmpeg', 'ffprobe')
-        source = analysis if analysis is not None else analyze_audio(src, cfg=cfg, policy=policy)
+        source = analysis if analysis is not None else analyze_audio(src, policy=policy)
         context.update(audit_quality(source))
         if source['status'] == 'FAIL':
             record(**context, status=QUALITY_AUDIT['FAIL'], reason=source['reason'])
@@ -584,7 +586,7 @@ def handle_audio(path, *, cfg=None, item_name='', artist='', title='', uri='', h
                 temp = Path(f.name)
             try:
                 encode_mp3(src, temp)
-                encoded = analyze_audio(temp, cfg=cfg, policy='soulseek', expected_duration=source['decoded_duration'])
+                encoded = analyze_audio(temp, policy='soulseek', expected_duration=source['decoded_duration'])
                 if measurements is not None:
                     measurements.append(encoded)
                 if encoded['status'] == 'FAIL' or not encoded.get('decoded_duration'):
@@ -1129,9 +1131,9 @@ def scan_quality(paths, *, canceled=None):
             if canceled and canceled():
                 break
             runtime.check_cancelled()
-            analysis = analyze_audio(path, cfg=cfg)
+            analysis = analyze_audio(path)
             try:
-                saved = published_audio_quality(path, cfg)
+                saved = published_audio_quality(path)
             except OSError:
                 saved = None
             if saved and (saved['last_resort'] or saved['rank']):
@@ -2472,7 +2474,7 @@ def auto_upgrade(item: dict, candidate: Candidate, runner=None):
         measurements = [analysis]
         outcome, converted = sync.handle_audio(source, cfg={**sync.config_load(), "keep_lossless_sources": True},
                                                 item_name="extended mix candidate", artist=item["artist"],
-                                                title=candidate.filename, uri=link, strict_cutoff=True,
+                                                title=candidate.filename, uri=link,
                                                 credits_json=credits_payload(item), analysis=analysis,
                                                 measurements=measurements)
         if outcome != "success" or not converted or not converted.is_file():
@@ -2644,7 +2646,7 @@ def existing_playlist_track(playlist, item):
         audit = cx.execute("SELECT status,spectrum_png,cutoff_hz,audio_source FROM events WHERE output_file=? "
                            "AND status IN ('PASS_BASIC_SCREEN','REVIEW_SPECTRUM') ORDER BY id DESC LIMIT 1",
                            (str(path),)).fetchone()
-    saved = published_audio_quality(path, config_load())
+    saved = published_audio_quality(path)
     policy = ('extracted' if audit and audit['audio_source'] in EXTRACTED_MP3_SOURCES else
               'soulseek_candidate' if saved and saved['provider'] == 'soulseek_native' else 'soulseek')
     analysis = analyze_audio(path, policy=policy)
@@ -2874,7 +2876,7 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
                 raise RuntimeError('Expected one retained source for input spectrum verification')
             if originals:
                 original = originals[0]
-                original_analysis = analyze_audio(original, cfg=cfg, policy='opus' if provider == 'youtube' else 'source')
+                original_analysis = analyze_audio(original, policy='opus' if provider == 'youtube' else 'source')
                 if original_analysis['status'] == 'FAIL':
                     raise RuntimeError(provider.title() + ' source: ' + original_analysis['reason'])
                 if original_analysis.get('upconversion'):
@@ -2891,7 +2893,7 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
         confirm_advertised_artist(item, candidate, src)
         if progress and not extracted:
             progress('VALIDATING', 'Transfer finished; checking audio and duration')
-        analysis = analyze_audio(src, cfg=cfg, policy=('extracted' if extracted else
+        analysis = analyze_audio(src, policy=('extracted' if extracted else
                                  'soulseek_candidate' if candidate else 'soulseek'),
                                  expected_bytes=candidate.size if candidate else None,
                                  expected_duration=candidate.seconds if candidate else item.get('seconds'))
@@ -2926,7 +2928,7 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
         measurements = ([original_analysis] if extracted and originals else []) + [analysis]
         result, converted = handle_audio(src, cfg={**cfg, 'keep_lossless_sources': True},
                                          item_name=playlist['name'], artist=item['artist'],
-                                         title=item['title'], uri=item['uri'], strict_cutoff=True,
+                                         title=item['title'], uri=item['uri'],
                                          youtube_mp3=provider == 'youtube', credits_json=credits_payload(item),
                                          fallback_source='soundcloud_best_q0' if provider == 'soundcloud' else None,
                                          media_id=source_media_id(item), analysis=analysis, measurements=measurements)
@@ -3025,10 +3027,9 @@ def publish_prepared_download(converted, destination, audit, quality, *, extract
 def verify_same_path_gain(destination, pending, quality):
     from overnight_library import alignment, preserve_tags
 
-    cfg = config_load()
-    previous = analyze_audio(destination, cfg=cfg)
+    previous = analyze_audio(destination)
     candidate = quality['measurements'][-1]
-    gain = audio_quality.quality_gain(previous, candidate, cfg.get('quality_preset'))
+    gain = audio_quality.quality_gain(previous, candidate)
     if not gain or quality['rank'] >= 2:
         raise RuntimeError('Existing audio retained: comparison did not demonstrate a quality gain')
     with tempfile.TemporaryDirectory(prefix='same-path-', dir=DATA) as folder:
@@ -3115,7 +3116,7 @@ def record_soulseek_report(playlist, item, status, diagnostics):
                media_id=source_media_id(item), source_playlist_url=playlist_reference(playlist.get('url')))
 
 
-def recover_review_candidate(destination, item, extended, cfg):
+def recover_review_candidate(destination, item, extended):
     """Re-verify an intact download held by the earlier approval workflow."""
     if not DATABASE.is_file():
         return None
@@ -3141,10 +3142,10 @@ def recover_review_candidate(destination, item, extended, cfg):
         return None
     provider = audit['audio_source'] or 'soulseek_native'
     extracted = provider in EXTRACTED_MP3_SOURCES
-    measurements = [analyze_audio(prepared, cfg=cfg, policy='extracted' if extracted else 'soulseek_candidate',
+    measurements = [analyze_audio(prepared, policy='extracted' if extracted else 'soulseek_candidate',
                                   expected_duration=None if extended else item.get('seconds'))]
     if source != prepared:
-        measurements.insert(0, analyze_audio(source, cfg=cfg, policy='source' if extracted else 'soulseek_candidate'))
+        measurements.insert(0, analyze_audio(source, policy='source' if extracted else 'soulseek_candidate'))
     if any(value['status'] == 'FAIL' or value.get('upconversion') or not value.get('decoded_duration')
            for value in measurements):
         return None
@@ -3178,7 +3179,7 @@ def download_soulseek_candidates(playlist, item, destination, candidates, diagno
             diagnostics.append(f'Playable candidate {candidate.remote_path}: {audit["reason"]}')
             if best is None or quality['rank'] < best[2]['rank'] or (
                     quality['rank'] == best[2]['rank'] and audio_quality.quality_gain(
-                        best[2]['measurements'][-1], quality['measurements'][-1], cfg.get('quality_preset'))):
+                        best[2]['measurements'][-1], quality['measurements'][-1])):
                 folder = (Path(staging.enter_context(tempfile.TemporaryDirectory(prefix='ranked-', dir=DATA)))
                           if best is None else best[0].parent)
                 saved = folder / 'candidate.mp3'
@@ -3189,7 +3190,7 @@ def download_soulseek_candidates(playlist, item, destination, candidates, diagno
 
         if not existing:
             try:
-                recovered = recover_review_candidate(destination, item, extended_candidate, cfg)
+                recovered = recover_review_candidate(destination, item, extended_candidate)
             except (OSError, sqlite3.Error, KeyError, ValueError) as exc:
                 diagnostics.append(f'Earlier staged file could not be recovered: {exc}')
                 recovered = None

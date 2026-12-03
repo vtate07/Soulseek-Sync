@@ -27,7 +27,7 @@ class PeerReviewTests(unittest.TestCase):
         self.playlist = {"name": "Offline", "url": "playlist:offline"}
         self.item = {"id": "abcdefghijk", "uri": "https://www.youtube.com/watch?v=abcdefghijk",
                      "artist": "Artist", "title": "Song", "seconds": 200}
-        self.cfg = {'quality_preset': 'Strict', "output_dir": str(self.output), "keep_lossless_sources": False,
+        self.cfg = {"output_dir": str(self.output), "keep_lossless_sources": False,
                     "playlists": [self.playlist]}
         for name, value in {"HOME": self.root / "home", "DATA": self.root / "data",
                             "DATABASE": self.root / "data" / "quality.sqlite3",
@@ -275,13 +275,13 @@ class PeerReviewTests(unittest.TestCase):
         self.assertEqual(transfer.call_count, 3)
         fallback.assert_called_once()
 
-    def test_strict_unknown_audio_is_kept_with_review_flag(self):
+    def test_unknown_spectrum_is_kept_with_review_flag(self):
         for index, cutoff in enumerate((None, float("nan"), float("inf"))):
             with self.subTest(cutoff=cutoff):
                 source = self.root / f"unknown-{index}.mp3"
                 source.write_bytes(b"valid unknown cutoff")
                 self.cutoff.return_value = cutoff
-                self.assertEqual(sync.handle_audio(source, strict_cutoff=True), ("success", source))
+                self.assertEqual(sync.handle_audio(source), ("success", source))
                 self.assertTrue(source.exists())
                 self.assertEqual(self.latest(source)["status"], "REVIEW_SPECTRUM")
 
@@ -291,7 +291,7 @@ class PeerReviewTests(unittest.TestCase):
                 source = self.root / f"boundary-{cutoff}.mp3"
                 source.write_bytes(b"valid codec")
                 self.cutoff.return_value = cutoff
-                status, out = sync.handle_audio(source, strict_cutoff=True)
+                status, out = sync.handle_audio(source)
                 self.assertEqual((status, out), ("success", source))
                 self.assertTrue(source.exists())
                 self.assertEqual(self.latest(source)['status'],

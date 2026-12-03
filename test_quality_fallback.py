@@ -30,7 +30,7 @@ class QualityFallbackTests(unittest.TestCase):
         self.playlist = {"name": "Offline", "url": "playlist:offline"}
         self.item = {"id": "abcdefghijk", "uri": "https://www.youtube.com/watch?v=abcdefghijk",
                      "artist": "Artist", "title": "Song", "seconds": 200}
-        self.cfg = {'quality_preset': 'Strict', "output_dir": str(self.output), "keep_lossless_sources": False,
+        self.cfg = {"output_dir": str(self.output), "keep_lossless_sources": False,
                     "playlists": [self.playlist], "spectrum_cutoff_db": -28}
         for name, value in {"HOME": self.root / "home", "DATA": self.root / "data",
                             "DATABASE": self.root / "data" / "quality.sqlite3",
@@ -102,7 +102,7 @@ class QualityFallbackTests(unittest.TestCase):
         self.fake_encoding()
         src = self.source()
         self.cutoff.return_value = 16000
-        outcome, output = sync.handle_audio(src, strict_cutoff=True, allow_opus=True)
+        outcome, output = sync.handle_audio(src, allow_opus=True)
         self.assertEqual(outcome, 'success')
         self.assertTrue(output.is_file())
         self.assertTrue(src.is_file())
@@ -113,7 +113,7 @@ class QualityFallbackTests(unittest.TestCase):
         self.fake_encoding()
         src = self.source()
         self.cutoff.side_effect = [20000, None]
-        status, output = sync.handle_audio(src, strict_cutoff=True, allow_opus=True)
+        status, output = sync.handle_audio(src, allow_opus=True)
         self.assertEqual(status, 'success')
         self.assertTrue(output.is_file())
         self.assertTrue(src.exists())
@@ -125,7 +125,7 @@ class QualityFallbackTests(unittest.TestCase):
         src = self.source()
         encoder = self.fake_encoding()
         self.cutoff.side_effect = [19500, 19500]
-        result, out = sync.handle_audio(src, strict_cutoff=True, allow_opus=True)
+        result, out = sync.handle_audio(src, allow_opus=True)
         self.assertEqual(result, "success")
         self.assertEqual(out.suffix, ".mp3")
         self.assertEqual(out.read_bytes(), b"encoded MP3")
@@ -415,7 +415,7 @@ class QualityFallbackTests(unittest.TestCase):
             self.skipTest("FFmpeg lacks libopus")
         self.assertEqual(generated.returncode, 0, generated.stderr)
         with patch.object(sync.subprocess, "run", side_effect=REAL_RUN), patch.object(sync, "probe", side_effect=REAL_PROBE):
-            result, out = sync.handle_audio(src, strict_cutoff=True, allow_opus=True)
+            result, out = sync.handle_audio(src, allow_opus=True)
             self.assertEqual(result, "success")
             meta = REAL_PROBE(out)
         self.assertEqual(meta["codec"], "mp3")
@@ -472,8 +472,8 @@ class RealCutoffIntegrationTests(unittest.TestCase):
                     if result.returncode and 'Unknown encoder' in result.stderr:
                         self.skipTest('FFmpeg lacks libopus')
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    status, output = sync.handle_audio(source, cfg={'quality_preset': 'Strict', 'output_dir': str(root),
-                        'keep_lossless_sources': False}, strict_cutoff=True, allow_opus=True)
+                    status, output = sync.handle_audio(source, cfg={'output_dir': str(root),
+                        'keep_lossless_sources': False}, allow_opus=True)
                     self.assertEqual(source.exists(), cutoff < sync.MIN_CUTOFF_HZ)
                     with sync.db() as db:
                         audit = db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 1').fetchone()

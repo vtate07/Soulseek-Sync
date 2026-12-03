@@ -17,16 +17,26 @@ import overnight_audio
 
 
 class SpectralPolicyTests(unittest.TestCase):
-    def test_shared_target_and_preset_warnings_preserve_filtered_audio(self):
+    def test_single_target_preserves_legitimate_filtered_audio(self):
         self.assertEqual(sync.MIN_CUTOFF_HZ, 19500)
-        self.assertEqual([preset['edge'] for preset in audio_quality.PRESETS.values()], [12500, 16500, 19500])
         evidence = {'metadata': {'sample_rate': 48000, 'duration': 180}, 'decoded_duration': 180,
                     'cutoff_hz': 18400, 'high_band_db': -20}
-        for preset, expected in (('Lenient', 'PASS'), ('Balanced', 'PASS'), ('Strict', 'REVIEW')):
-            with self.subTest(preset=preset):
-                assessment = audio_quality.assess(evidence, preset=preset)
-                self.assertEqual(assessment['status'], expected)
-                self.assertNotIn('upconversion', assessment)
+        assessment = audio_quality.assess(evidence)
+        self.assertEqual(assessment['status'], 'REVIEW')
+        self.assertNotIn('upconversion', assessment)
+        self.assertEqual(audio_quality.assess({**evidence, 'cutoff_hz': 19500})['status'], 'PASS')
+
+    def test_config_drops_removed_quality_setting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'config.json'
+            old_config = {'output_dir': '/library', 'quality_preset': 'previous-setting'}
+            path.write_text(json.dumps(old_config))
+            with patch.multiple(sync, DATA=Path(folder), CONFIG_FILE=path):
+                loaded = sync.config_load()
+                self.assertEqual(loaded['output_dir'], '/library')
+                self.assertNotIn('quality_preset', loaded)
+                sync.config_save(old_config)
+                self.assertEqual(json.loads(path.read_text()), {'output_dir': '/library'})
 
     def test_bandwidth_gain_requires_extent_and_stronger_high_band(self):
         original = {'status': 'REVIEW', 'decoded_duration': 180, 'cutoff_hz': 18100, 'high_band_db': -34}
@@ -111,10 +121,10 @@ class NativeQualityTests(unittest.TestCase):
             pcm.write_bytes(samples.tobytes())
             cls.make(name, '-f', 'f32le', '-ar', '44100', '-ac', '1', '-i', pcm, '-c:a', 'pcm_f32le')
         pcm.unlink()
-        for preset, opts in [('wide', ()), ('limited', ('-cutoff', '15500'))]:
-            cls.make(preset + '-128.mp3', '-i', cls.file('master.flac'), '-c:a', 'libmp3lame', '-b:a', '128k', *opts)
-            cls.make(preset + '.flac', '-i', cls.file(preset + '-128.mp3'), '-c:a', 'flac')
-            cls.make(preset + '-320.mp3', '-i', cls.file(preset + '-128.mp3'), '-c:a', 'libmp3lame', '-b:a', '320k')
+        for label, opts in [('wide', ()), ('limited', ('-cutoff', '15500'))]:
+            cls.make(label + '-128.mp3', '-i', cls.file('master.flac'), '-c:a', 'libmp3lame', '-b:a', '128k', *opts)
+            cls.make(label + '.flac', '-i', cls.file(label + '-128.mp3'), '-c:a', 'flac')
+            cls.make(label + '-320.mp3', '-i', cls.file(label + '-128.mp3'), '-c:a', 'libmp3lame', '-b:a', '320k')
 
     @classmethod
     def file(cls, name):
@@ -155,29 +165,27 @@ class NativeQualityTests(unittest.TestCase):
         self.assertAlmostEqual(self.analyze('boundary.flac')['decoded_duration'], 21.989, places=2)
 
     def test_normal_tolerance_recovers_only_isolated_mp3_errors(self):
-        for preset in audio_quality.PRESETS:
-            cfg = {**self.cfg, 'quality_preset': preset}
-            recovered = self.analyze('isolated-header.mp3', cfg=cfg, policy='soulseek_candidate')
-            self.assertEqual(recovered['status'], 'REVIEW', recovered)
-            self.assertIn('decode_recovered', recovered['codes'])
-            self.assertEqual(sync.quality_rank(recovered), 2)
-            self.assertTrue(recovered['normal_decode_completed'])
-            self.assertEqual(recovered['normal_mp3_packet_errors'], 1)
-            self.assertRegex(recovered['decode_error'], r'Header missing|Invalid data')
-            self.assertLess(recovered['strict_decoded_duration'], 10)
-            self.assertAlmostEqual(recovered['decoded_duration'], 24, delta=0.06)
-            self.assertEqual(recovered['decoded_samples_per_channel'],
-                             round(recovered['decoded_duration'] * 44100))
-            for name, errors in [('repeated-headers.mp3', 3), ('truncated-with-bad-header.mp3', 1)]:
-                failed = self.analyze(name, cfg=cfg, policy='soulseek_candidate')
-                self.assertEqual(failed['status'], 'FAIL', failed)
-                self.assertTrue(failed['normal_decode_completed'])
-                self.assertEqual(failed['normal_mp3_packet_errors'], errors)
-                self.assertIn('decode', failed['codes'])
-            clean = self.analyze('direct.mp3', cfg=cfg)
-            self.assertEqual(audio_quality.quality_gain(recovered, clean, preset),
-                             'Strict decoding succeeded with comparable bandwidth')
-            self.assertIsNone(audio_quality.quality_gain(clean, recovered, preset))
+        recovered = self.analyze('isolated-header.mp3', policy='soulseek_candidate')
+        self.assertEqual(recovered['status'], 'REVIEW', recovered)
+        self.assertIn('decode_recovered', recovered['codes'])
+        self.assertEqual(sync.quality_rank(recovered), 2)
+        self.assertTrue(recovered['normal_decode_completed'])
+        self.assertEqual(recovered['normal_mp3_packet_errors'], 1)
+        self.assertRegex(recovered['decode_error'], r'Header missing|Invalid data')
+        self.assertLess(recovered['strict_decoded_duration'], 10)
+        self.assertAlmostEqual(recovered['decoded_duration'], 24, delta=0.06)
+        self.assertEqual(recovered['decoded_samples_per_channel'],
+                         round(recovered['decoded_duration'] * 44100))
+        for name, errors in [('repeated-headers.mp3', 3), ('truncated-with-bad-header.mp3', 1)]:
+            failed = self.analyze(name, policy='soulseek_candidate')
+            self.assertEqual(failed['status'], 'FAIL', failed)
+            self.assertTrue(failed['normal_decode_completed'])
+            self.assertEqual(failed['normal_mp3_packet_errors'], errors)
+            self.assertIn('decode', failed['codes'])
+        clean = self.analyze('direct.mp3')
+        self.assertEqual(audio_quality.quality_gain(recovered, clean),
+                         'Strict decoding succeeded with comparable bandwidth')
+        self.assertIsNone(audio_quality.quality_gain(clean, recovered))
 
     def test_recovery_without_xing_requires_independent_track_length(self):
         name = 'missing-xing-damaged.mp3'
@@ -246,31 +254,30 @@ class NativeQualityTests(unittest.TestCase):
                 self.assertEqual(analysis['status'], expected, analysis)
                 self.assertAlmostEqual(analysis['decoded_duration'], 24.0, places=2)
 
-    def test_presets_calibrate_music_like_signals_and_reuse_cached_measurements(self):
+    def test_fixed_policy_flags_spectral_and_clipping_evidence_and_reuses_measurements(self):
         statuses = {
-            'direct.mp3': ['PASS'] * 3,
-            'loud.flac': ['PASS'] * 3,
-            'saturated.flac': ['PASS'] * 3,
-            'isolated.wav': ['PASS'] * 3,
-            'mild.wav': ['PASS', 'PASS', 'REVIEW'],
-            'moderate.wav': ['PASS', 'REVIEW', 'REVIEW'],
-            'clipped.flac': ['REVIEW'] * 3,
-            'filtered.flac': ['PASS', 'REVIEW', 'REVIEW'],
-            'limited-320.mp3': ['REVIEW'] * 3,
-            'wide-320.mp3': ['PASS'] * 3,
-            'boundary.flac': ['FAIL'] * 3,
-            'truncated.wav': ['FAIL'] * 3,
+            'direct.mp3': 'PASS',
+            'loud.flac': 'PASS',
+            'saturated.flac': 'PASS',
+            'isolated.wav': 'PASS',
+            'mild.wav': 'REVIEW',
+            'moderate.wav': 'REVIEW',
+            'clipped.flac': 'REVIEW',
+            'filtered.flac': 'REVIEW',
+            'limited-320.mp3': 'REVIEW',
+            'wide-320.mp3': 'PASS',
+            'boundary.flac': 'FAIL',
+            'truncated.wav': 'FAIL',
         }
         for name, expected in statuses.items():
             with self.subTest(name=name), patch.object(audio_quality, 'measure', wraps=audio_quality.measure) as measure:
-                rows = [self.analyze(name, cfg={**self.cfg, 'quality_preset': preset})
-                        for preset in audio_quality.PRESETS]
-                self.assertEqual([row['status'] for row in rows], expected,
-                                 [(row['preset'], row['reason'], row.get('channel_peaks')) for row in rows])
+                row = self.analyze(name)
+                self.assertEqual(row['status'], expected, row['reason'])
+                self.assertEqual(self.analyze(name), row)
                 self.assertEqual(measure.call_count, 1)
         isolated = self.analyze('isolated.wav')
         self.assertAlmostEqual(isolated['channel_peaks'][0]['peak'], 1.535)
-        self.assertIn('no substantial flat-topping', ' '.join(isolated['information']))
+        self.assertIn('no repeated flat-topping', ' '.join(isolated['information']))
 
     def test_corroborates_lossless_upconversion_against_scanned_lower_bitrate_copy(self):
         self.assertNotIn('upconversion', self.analyze('wide.flac'))
@@ -279,19 +286,18 @@ class NativeQualityTests(unittest.TestCase):
         self.assertIn('128 kbps MP3', matched['upconversion'])
         self.assertEqual(matched['status'], 'REVIEW')
         self.assertNotIn('upconversion', self.analyze('master.flac'))
-        for preset in audio_quality.PRESETS:
-            recoded = self.analyze('wide-320.mp3', cfg={**self.cfg, 'quality_preset': preset})
-            self.assertEqual(recoded['status'], 'REVIEW')
-            self.assertIn('128 kbps MP3', recoded['upconversion'])
-            self.assertNotIn('upconversion', self.analyze('direct.mp3', cfg={**self.cfg, 'quality_preset': preset}))
-            self.assertNotIn('upconversion', self.analyze('filtered-320.mp3', cfg={**self.cfg, 'quality_preset': preset}))
+        recoded = self.analyze('wide-320.mp3')
+        self.assertEqual(recoded['status'], 'REVIEW')
+        self.assertIn('128 kbps MP3', recoded['upconversion'])
+        self.assertNotIn('upconversion', self.analyze('direct.mp3'))
+        self.assertNotIn('upconversion', self.analyze('filtered-320.mp3'))
 
     def test_ceiling_separates_dark_audio_from_repeatable_band_limiting(self):
         clean = self.analyze('direct.mp3')
         self.assertEqual(clean['status'], 'PASS')
         self.assertIsNone(clean['spectral_ceiling'])
         dark = self.analyze('dark-320.mp3')
-        self.assertEqual(dark['status'], 'PASS')
+        self.assertEqual(dark['status'], 'REVIEW')
         self.assertIsNone(dark['spectral_ceiling'])
         filtered = self.analyze('filtered-320.mp3')
         self.assertNotEqual(filtered['status'], 'FAIL')
@@ -322,7 +328,7 @@ class NativeQualityTests(unittest.TestCase):
             self.assertEqual([item['path'] for item in candidates], [str(track), str(baseline)])
             self.assertGreater(candidates[0]['priority'], candidates[1]['priority'])
             self.assertIn('ceiling', candidates[0]['priority_evidence'])
-            ceiling = sync.cached_bitrate_review(track, self.cfg)['spectral_ceiling']
+            ceiling = sync.cached_bitrate_review(track)['spectral_ceiling']
             self.assertEqual(candidates[0]['priority_bandwidth'], 19500 - ceiling['edge_hz'])
         self.assertEqual(sync.audio_digest(track), digest)
 
@@ -361,7 +367,9 @@ class NativeQualityTests(unittest.TestCase):
             report.parent.mkdir()
             sync.write_quality_csv(rows, report)
             with report.open(encoding='utf-8-sig') as stream:
-                self.assertEqual([row['status'] for row in csv.DictReader(stream)], ['PASS', 'PASS'])
+                exported = list(csv.DictReader(stream))
+                self.assertEqual([row['status'] for row in exported], ['REVIEW', 'PASS'])
+                self.assertEqual([float(row['cutoff_target_hz']) for row in exported], [19500, 19500])
             self.assertEqual(hashes, {p: sync.audio_digest(p) for p in files})
             # Same size and mtime, edited contents, different ctime.
             stat = first.stat()
@@ -408,7 +416,6 @@ class NativeQualityTests(unittest.TestCase):
 
         original = target.read_bytes()
         review = sync.Candidate(24, 'peer/Song.flac', 'Song.flac', '.flac', 'fixture')
-        self.cfg['quality_preset'] = 'Strict'
         with patch.object(sync, 'find_sockseek', return_value='mock'):
             def runner(cmd, **kwargs):
                 stage = Path(cmd[cmd.index('--output-dir') + 1])
@@ -425,7 +432,6 @@ class NativeQualityTests(unittest.TestCase):
         self.assertEqual(sync.quality_reviews(), [])
 
     def test_mixed_playlist_selects_best_and_publishes_last_resorts(self):
-        self.cfg['quality_preset'] = 'Strict'
         self.analyze('wide-128.mp3')
         options = {
             'Best': ['clipped.flac', 'wide-320.mp3', 'direct.mp3'],
@@ -480,7 +486,6 @@ class NativeQualityTests(unittest.TestCase):
 
 
     def test_previously_held_review_publishes_automatically_if_no_better_share(self):
-        self.cfg['quality_preset'] = 'Strict'
         archive = sync.DATA / 'audio-review' / 'legacy'
         archive.mkdir(parents=True)
         original = archive / 'source.flac'
