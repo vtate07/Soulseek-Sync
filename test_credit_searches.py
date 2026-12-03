@@ -72,13 +72,12 @@ class CreditSearchTests(unittest.TestCase):
             "Filename": "Music/" + name, "Length": seconds, "Bitrate": 320,
             "SampleRate": 44100}} for name in names])
 
-    def search_runner(self, outputs):
+    def search_runner(self, outputs, seconds=200):
         commands = []
 
         def runner(cmd, **kwargs):
             commands.append(cmd)
             names = outputs[len(commands) - 1] if len(commands) <= len(outputs) else []
-            seconds = 300 if "extended" in cmd[1] or "12 inch" in cmd[1] or "full length" in cmd[1] else 200
             return subprocess.CompletedProcess(cmd, 0, self.rows(names, seconds), "")
 
         return runner, commands
@@ -88,67 +87,51 @@ class CreditSearchTests(unittest.TestCase):
                 "artist": artist, "artists": artists or [artist],
                 "featured_artists": [], "title": title, "seconds": 200}
 
-    def test_normal_query_budget_uses_core_then_named_remix_and_title_only(self):
-        item = {**self.item, "artist": "Alpha & Bravo & Charlie & Delta feat. Guest",
-                "artists": ["Alpha", "Bravo", "Charlie", "Delta"],
-                "title": "Northern Lights (feat. Guest) (Named Remix)"}
-        queries = sync.artist_searches(item)
-        self.assertEqual(queries, ["alpha northern lights", "alpha northern lights named remix",
-                                   "bravo northern lights", "northern lights"])
-        self.assertEqual(len(set(queries)), 4)
-
-    def test_extended_query_budget_includes_alternate_version_and_title_only(self):
-        item = {**self.item, "artist": "Alpha & Bravo & Charlie & Delta feat. Guest",
-                "artists": ["Alpha", "Bravo", "Charlie", "Delta"],
-                "title": "Northern Lights (feat. Guest) (Named Remix)"}
-        expected = [f"{artist} northern lights extended" for artist in
-                    ["alpha", "bravo", "charlie", sync.nrm(item["artist"])]]
-        expected += ["alpha northern lights 12 inch", "northern lights"]
-        self.assertEqual(sync.artist_searches(item, extended=True), expected)
-
-    def test_extended_bravo_query_finds_bravo_only_file_after_bad_alpha_result(self):
-        runner, commands = self.search_runner([["Alpha - Unrelated Song (Extended Mix).mp3"], [], [],
-                                               ["Bravo - Northern Lights (Extended Mix).mp3"]])
-        candidates, _ = sync.search_extended_candidates(self.item, runner=runner)
-        self.assertEqual([c.filename for c in candidates], ["Bravo - Northern Lights (Extended Mix).mp3"])
-        self.assertEqual([c[1] for c in commands], ["alpha northern lights extended", "alpha northern lights extended flac",
-                                                  "northern lights",
-                                                  "bravo northern lights extended"])
-
-    def test_normal_short_queries_find_bravo_without_backend_duration_filter(self):
-        runner, commands = self.search_runner([["Alpha - Unrelated Song.mp3"], [], [],
-                                               ["Bravo - Northern Lights.mp3"]])
-        candidates = sync.search_normal_candidates(self.item, runner=runner)
-        self.assertEqual([c.filename for c in candidates], ["Bravo - Northern Lights.mp3"])
-        self.assertEqual([c[1] for c in commands], ["alpha northern lights", "alpha northern lights flac",
-                                                  "northern lights", "bravo northern lights"])
+    def test_shared_queries_are_cached_for_both_version_checks(self):
+        runner, commands = self.search_runner([["Bravo - Northern Lights (Extended Mix).mp3"]], seconds=300)
+        results = {}
+        extended, _ = sync.search_extended_candidates(self.item, runner=runner, search_cache=results)
+        normal = sync.search_normal_candidates(self.item, runner=runner, search_cache=results)
+        self.assertEqual([c.filename for c in extended], ["Bravo - Northern Lights (Extended Mix).mp3"])
+        self.assertEqual(extended[0].confidence, "STRONG")
+        self.assertEqual(normal, [])
+        queries = [cmd[1] for cmd in commands]
+        self.assertEqual(len(queries), len(set(queries)))
+        self.assertIn("alpha northern lights extended mix", queries)
+        self.assertIn("bravo northern lights", queries)
         self.assertTrue(all("--length-tol=-1" in cmd for cmd in commands))
 
-    def test_search_exhaustion_obeys_normal_and_extended_budgets(self):
-        item = {**self.item, "artists": ["Alpha", "Bravo", "Charlie", "Delta"],
-                "artist": "Alpha & Bravo & Charlie & Delta feat. Guest"}
-        for extended, budget in ((False, 4), (True, 6)):
-            with self.subTest(extended=extended):
-                runner, commands = self.search_runner([])
-                if extended:
-                    self.assertEqual(sync.search_extended_candidates(item, runner=runner)[0], [])
-                else:
-                    self.assertEqual(sync.search_normal_candidates(item, runner=runner), [])
-                self.assertEqual(len(commands), budget)
-                self.assertEqual(len({cmd[1] for cmd in commands}), budget)
-                self.assertEqual(commands[2][1], "northern lights")
+    def test_normal_query_accepts_missing_primary_and_feature_credits(self):
+        runner, commands = self.search_runner([["Alpha - Unrelated Song.mp3", "Bravo - Northern Lights.mp3"]])
+        candidates = sync.search_normal_candidates(self.item, runner=runner)
+        self.assertEqual([c.filename for c in candidates], ["Bravo - Northern Lights.mp3"])
+        self.assertEqual([cmd[1] for cmd in commands], [
+            "alpha northern lights", "bravo northern lights", "alpha northern lights feat. guest",
+            "alpha northern lights flac", "northern lights"])
 
-    def test_strong_lossless_with_unknown_queue_is_compared_and_ranked_first(self):
+    def test_confirms_embedded_edition_even_when_filename_is_unlabeled(self):
+        candidate = self.candidate('Bravo - Northern Lights.mp3')
+        for version, eligible in (('Censored', False), ('Explicit', True), ('Radio Edit', True)):
+            with self.subTest(version=version), patch.object(sync, 'tags', return_value={
+                    'artist': 'Bravo', 'title': 'Northern Lights', 'version': version}):
+                if eligible:
+                    sync.confirm_downloaded_identity(self.item, candidate, self.root / candidate.filename)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'clean or censored'):
+                        sync.confirm_downloaded_identity(self.item, candidate, self.root / candidate.filename)
+
+    def test_search_compares_flac_with_mp3(self):
         for extended in (False, True):
             with self.subTest(extended=extended):
                 suffix = " (Extended Mix)" if extended else ""
                 runner, commands = self.search_runner([
-                    ["Alpha - Northern Lights" + suffix + ".flac"],
-                    ["Bravo - Northern Lights" + suffix + ".mp3"]])
+                    ["Alpha - Northern Lights" + suffix + ".flac",
+                     "Bravo - Northern Lights" + suffix + ".mp3"]], seconds=300 if extended else 200)
                 result = (sync.search_extended_candidates(self.item, runner=runner)[0] if extended
                           else sync.search_normal_candidates(self.item, runner=runner))
                 self.assertEqual([c.extension for c in result], [".flac", ".mp3"])
                 self.assertEqual(len(commands), 3)
+                self.assertFalse(any(cmd[1].endswith(" flac") for cmd in commands))
 
     def test_reordered_primary_and_missing_feature_are_safe(self):
         for prefix in ("Bravo", "Bravo & Alpha", "Bravo, Alpha", "Alpha feat. Guest"):
@@ -228,8 +211,7 @@ class CreditSearchTests(unittest.TestCase):
             with self.subTest(artist=artist):
                 item = {**self.item, "artist": artist + " feat. Guest"}
                 item.pop("artists")
-                queries = sync.artist_searches(item)
-                self.assertEqual(queries, [sync.nrm(artist) + " northern lights", "northern lights"])
+                self.assertEqual(sync.soulseek_query(item), sync.nrm(artist) + " northern lights")
                 with patch.object(sync, "extended_first_playlist", return_value=(0, [])) as pipeline, \
                         patch.object(sync, "export_report"), patch.object(sync, "print_summary"):
                     sync.single_run(artist + " feat. Guest - Northern Lights", output_dir=self.output)

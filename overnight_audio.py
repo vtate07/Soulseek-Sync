@@ -185,7 +185,7 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
         raise ValueError('Incomplete or unexpected audio file in transfer staging')
     original = check_original(track)
     manual = track.get('manual_request', False)
-    sync.confirm_advertised_artist(track['item'], candidate, incoming)
+    sync.confirm_downloaded_identity(track['item'], candidate, incoming)
     if manual:
         confirm_manual_tags(track['item'], incoming)
     original_path = Path(track['path'])

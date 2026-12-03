@@ -33,14 +33,15 @@ import sys
 import tempfile
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from difflib import SequenceMatcher
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import time
 from urllib.parse import parse_qs, urlsplit, quote
 from spectrum_cutoff import DEFAULT_CUTOFF_HZ
 import audio_quality
 from artist_credits import normalize, credit_info, artist_variants, candidate_identity, matching_credit_keys
-from song_titles import EXTENDED_LABEL, RADIO_LABEL, VIDEO_WORDS, clean_title, _title_parts, _UNSAFE
+from artist_credits import soulseek_primary_artists
+from song_titles import EXTENDED_LABEL, RADIO_LABEL, VIDEO_WORDS, clean_title, _title_parts, _UNSAFE, soulseek_content_rating
 from song_titles import is_music_video, youtube_audio_preference, youtube_song_title
 import dj_sync_runtime as runtime
 from dj_sync_runtime import run_command
@@ -56,7 +57,8 @@ REPORT_DIR = runtime.reports_dir(Path(__file__).resolve().parent, DATA)
 REVIEW_DIR = HOME / "Music" / "DJ Sync Review"
 DEFAULT_PLAYLIST = {"name": "MN mix", "url": "https://www.youtube.com/playlist?list=PLNRZq_v9Rtos"}
 AUDIO_EXTS = {".mp3", ".flac", ".wav", ".wave", ".aif", ".aiff"}
-SOULSEEK_FORMATS = "mp3,flac,wav,wave,aif,aiff"
+SOULSEEK_LOSSLESS = ('.flac', '.wav', '.wave', '.aif', '.aiff')
+SOULSEEK_FORMATS = 'mp3,' + ','.join(ext[1:] for ext in SOULSEEK_LOSSLESS)
 BAD_NAMES = {".incomplete", ".part"}
 TAGGED_BPM = re.compile(r'\s*[\[(]?\d{2,3}(?:\.\d+)?\s*bpm[\])]?\s*$', re.I)
 MIN_CUTOFF_HZ = int(DEFAULT_CUTOFF_HZ)
@@ -1482,42 +1484,109 @@ def source_title(credits):
     return source.title if source.source == 'filename' else credits.title
 
 
-def artist_searches(item, *, extended=False):
+def soulseek_query(item):
     credits = credit_info(item)
-    title, versions = _title_parts(source_title(credits), item.get('remixers') or ())
-    if not title or not credits.primary:
-        return []
-    variants = artist_variants(item) if extended else list(credits.primary[:3])
-    suffix = ' extended' if extended else ''
-    queries = [f'{nrm(artist)} {title}{suffix}' for artist in variants]
-    if extended:
-        lead = nrm(variants[0])
-        queries += [f'{lead} {title} 12 inch', f'{lead} {title} full length']
-    elif versions:
-        # Refine a crowded core query with an explicit version credit before the title-only fallback.
-        kind, name = sorted(versions)[0]
-        queries.insert(1, f'{nrm(variants[0])} {title} {nrm(name)} {kind}')
-    queries = list(dict.fromkeys(' '.join(query.split()) for query in queries))
-    return (queries[:5] if extended else queries[:3]) + [title]
+    title, _ = soulseek_content_rating(source_title(credits))
+    title, _ = _title_parts(title, item.get('remixers') or (), raw=True)
+    artists = soulseek_primary_artists(credits)
+    if not artists or not nrm(title):
+        return ''
+    artist = nrm(artists[0])
+    return f'{artist} {title.casefold().strip(" .!?")}' if artist else ''
 
 
-def lossless_searches(item, *, extended=False):
-    queries = artist_searches(item, extended=extended)
-    if not queries:
-        return []
-    # Keep the plain search and folder-friendly title probe in the original budget.
-    lead, *alternates, title = queries
-    tagged = lead
-    if not extended:
-        _, versions = _title_parts(source_title(credit_info(item)), item.get('remixers') or ())
-        if versions and alternates:
-            tagged = alternates.pop(0)
-    return list(dict.fromkeys((lead, f'{tagged} flac', title, *alternates[:3 if extended else 1])))
+SOULSEEK_QUERY_TIMEOUT = 35
+SOULSEEK_MAX_CORE_QUERIES = 3
+
+
+def soulseek_title(item):
+    """Keep structured remix credits when the title itself omits the remix label."""
+    title = source_title(credit_info(item))
+    remixers = item.get('remixers') or ()
+    if remixers:
+        core, versions = _title_parts(title, remixers, raw=True)
+        if versions == {('remix', '')} or (not versions and core == title):
+            return f"{core} ({' & '.join(remixers)} Remix)"
+    return title
+
+
+def soulseek_search_artists(credits):
+    artists = soulseek_primary_artists(credits)
+    if len(artists) == 1:
+        # A suffix composed of dotted initials is a useful separate search credit.
+        collab = re.fullmatch(r"(.+?)\s+&\s+((?:[a-z]\.){2,}[a-z]?)", artists[0], re.I)
+        if collab:
+            return (*collab.groups(), *artists)
+    return artists
+
+
+@dataclass(frozen=True)
+class SoulseekSearchPlan:
+    core: tuple
+    lossless: str = ''
+    title_only: str = ''
+
+    def next_query(self, attempted, candidates):
+        for query in self.core:
+            if query not in attempted:
+                return query
+        practical = [candidate for candidate in candidates
+                     if candidate.score >= 0.95 and not candidate_backlogged(candidate)]
+        credible_lossless = any(candidate.extension in SOULSEEK_LOSSLESS for candidate in practical)
+        if self.lossless and self.lossless not in attempted and not credible_lossless:
+            return self.lossless
+        if self.title_only and self.title_only not in attempted and not credible_lossless:
+            if len({candidate_username(candidate).casefold() for candidate in practical}) <= 1:
+                return self.title_only
+        return ''
+
+
+def soulseek_search_plan(item, *, require_extended=False):
+    credits = credit_info(item)
+    artists = soulseek_search_artists(credits)
+    title, _ = soulseek_content_rating(soulseek_title(item))
+    title_core, versions = _title_parts(title, item.get('remixers') or (), raw=True)
+    if not artists or not nrm(title_core):
+        return SoulseekSearchPlan(())
+    title_core = title_core.strip(' .!?')
+    artist = artists[0]
+    base = f'{artist} {title_core}'
+    named = ' '.join(f'{name} {kind}' for kind, name in sorted(versions) if name)
+    version = EXTENDED_LABEL.search(title) or RADIO_LABEL.search(title) or re.search(
+        r'\b(?:original|club)\s+(?:mix|edit|version)\b', title, re.I)
+    queries = ([f'{title_core} {named}', f'{base} {named}', base] if named else [base])
+    if not named and (version or require_extended):
+        version_query = "extended mix" if require_extended else version[0]
+        queries.append(f'{base} {version_query}')
+    queries.extend(f'{name} {title_core}' for name in artists[1:])
+    if credits.featured:
+        queries.append(f'{artist} {title_core} feat. {credits.featured[0]}')
+
+    def term_key(query):
+        return frozenset(nrm(query).split())
+
+    seen = set()
+
+    def unique(values):
+        result = []
+        for value in values:
+            query = ' '.join(value.casefold().split()).strip(' .!?')
+            key = term_key(query)
+            if key and key not in seen:
+                result.append(query)
+                seen.add(key)
+        return tuple(result)
+
+    core = unique(queries)[:SOULSEEK_MAX_CORE_QUERIES]
+    lossless_query = f'{core[0]} flac'
+    lossless = '' if 'flac' in nrm(core[0]).split() else lossless_query
+    title_only = '' if any(term_key(q) == term_key(title_core) for q in core) else title_core.casefold()
+    return SoulseekSearchPlan(core, lossless, title_only)
 
 
 def tags(path: Path, *, timeout=None) -> dict:
     p = run_command(["ffprobe", "-v", "error", "-show_entries",
-                        "format_tags=title,artist:stream_tags=title,artist", "-of", "json", str(path)],
+                        "format_tags=title,artist,version,mix:stream_tags=title,artist,version,mix", "-of", "json", str(path)],
                        capture_output=True, text=True, timeout=timeout)
     if p.returncode:
         return {}
@@ -1893,6 +1962,7 @@ class Candidate:
     matched_title: str = ""
     decoded_seconds: float | None = None
     tagged_artist: str = ""
+    queries: tuple = ()
 
 
 class SockseekError(RuntimeError):
@@ -1914,6 +1984,10 @@ def candidate_username(candidate):
 def candidate_share(candidate):
     remote_path = candidate.remote_path.replace('\\', '/')
     return (candidate.share_path or remote_path.partition('/')[2]).replace('\\', '/')
+
+
+def soulseek_share_key(candidate):
+    return (candidate_username(candidate).casefold(), candidate_share(candidate))
 
 
 def user_unavailable(candidate):
@@ -2159,16 +2233,45 @@ def version_keys(labels, known):
              frozenset(matching_credit_keys((name,), known=known))) for kind, name in labels}
 
 
-def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
+SOULSEEK_ORIGINAL_LABEL = re.compile(r'\boriginal\s+(?:mix|edit|version)\b', re.I)
+
+
+def soulseek_edition_issue(original, proposed, expected, seconds, tolerance):
+    has_extended = EXTENDED_LABEL.search(proposed)
+    if SOULSEEK_ORIGINAL_LABEL.search(original) and (has_extended or RADIO_LABEL.search(proposed)):
+        return 'Candidate is a different edit from the requested original mix'
+    if RADIO_LABEL.search(original) and not RADIO_LABEL.search(proposed) and expected and seconds:
+        if seconds - expected > tolerance:
+            return 'Longer candidate does not identify the requested short edit'
+    if not EXTENDED_LABEL.search(original) and has_extended and expected and seconds and seconds - expected >= 10:
+        return 'Candidate is a longer extended version of the requested track'
+    return ''
+
+
+def soulseek_match_credits(item):
     credits = credit_info(item)
-    original = source_title(credits)
+    artists = soulseek_search_artists(credits)
+    return replace(credits, primary=artists) if len(artists) > len(credits.primary) else credits
+
+
+def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
+    credits = soulseek_match_credits(item)
+    original, _ = soulseek_content_rating(soulseek_title(item))
     if not credits.primary:
         return 'Primary artist unknown; manual verification required', 0
-    identity = candidate_identity(credits, cand.filename, candidate_share(cand), cand.tagged_artist)
+    share = candidate_share(cand)
+    folders = share.split('/')[:-1]
+    if any(nrm(folder) in {'clean', 'clean edits', 'clean versions', 'censored', 'non explicit', 'radio clean'}
+           or any(soulseek_content_rating(tag)[1] for tag in re.findall(r'\([^()]+\)|\[[^\[\]]+\]', folder))
+           for folder in folders):
+        return 'Candidate is shared under a clean or censored folder', 0
+    if (is_music_video(Path(cand.filename).stem.replace('_', ' ')) or
+            any(nrm(folder) in {'music video', 'music videos', 'official music videos', 'video edits'}
+                for folder in folders)):
+        return 'Candidate is labeled as a music-video version', 0
+    identity = candidate_identity(credits, cand.filename, share, cand.tagged_artist, partial_credits=True)
     cand.artist_evidence = identity.reason
     cand.matched_title = identity.title
-    if not identity.artist_ok:
-        return identity.reason, 0
     remixers = item.get('remixers') or ()
     orig_core, orig_versions = _title_parts(original, remixers)
     known = (*remixers, *(name for _, name in orig_versions if name))
@@ -2176,7 +2279,19 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
     # Tagged BPM values are metadata. A bare terminal number is optional
     # metadata only when removing it recovers the reference's full title.
     proposed = TAGGED_BPM.sub('', proposed)
+    proposed = proposed.replace('_', ' ')
+    tagged = re.sub(r'\s+[0-9]{1,2}[AB]\s+(?:[6-9]\d|1\d{2}|2[0-4]\d)\s*$', '', proposed, flags=re.I)
+    unrated, censored = soulseek_content_rating(tagged)
+    if censored:
+        return 'Candidate is labeled as a clean or censored edition', 0
+    proposed = unrated
     cand_core, versions = _title_parts(proposed, known)
+    if cand_core != orig_core and identity.source == 'filename':
+        # Some records are named Artist - Release - 01 - Title.
+        indexed = re.search(r'\s+[-–—]\s+\d{1,3}\s+[-–—]\s+(.+)$', proposed)
+        if indexed and _title_parts(indexed[1], known)[0] == orig_core:
+            proposed = indexed[1]
+            cand_core, versions = _title_parts(proposed, known)
     if cand_core != orig_core:
         without_bpm = re.sub(r'\s+[\[(]?(?:[6-9]\d|1\d{2}|2[0-4]\d)[\])]?\s*$', '', proposed)
         alt_core, alt_versions = _title_parts(without_bpm, known)
@@ -2188,6 +2303,8 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
         if _title_parts(tail, known)[0] and not REMIX_LABEL.search(tail):
             return 'Ambiguous explicit artist prefix; folder evidence is insufficient', 0
     if not orig_core or cand_core != orig_core:
+        if orig_core and cand_core.startswith(orig_core + ' ') and versions and orig_versions:
+            return 'Named remix, mix or edit identity differs from the reference', 0
         if identity.source == 'folder':
             return 'Folder-only artist evidence requires an exact title match', 0
         return f'Core title mismatch ({cand_core!r} vs {orig_core!r})', 0
@@ -2199,6 +2316,26 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
         return 'No explicit extended/12-inch/full-length version label', 0
     if not RADIO_LABEL.search(original) and RADIO_LABEL.search(proposed):
         return 'Candidate is labeled as a radio or short edit', 0
+    if not require_extended:
+        issue = soulseek_edition_issue(original, proposed, item.get('seconds'), cand.seconds, tolerance)
+        if issue:
+            return issue, 0
+    if not identity.artist_ok:
+        if identity.reason != 'no primary artist evidence':
+            return identity.reason, 0
+        # Exact named mixes can be catalogued under the remixer. A release
+        # folder or close advertised duration must corroborate the title.
+        named = {nrm(name) for _, name in orig_versions if name}
+        release = {label for name in named for label in
+                   (f'{name} remixes', f'the {name} remixes', f'{name} remix collection')}
+        expected = item.get('seconds')
+        close_duration = expected and cand.seconds and abs(cand.seconds - expected) <= tolerance
+        if named and any(nrm(folder) in release for folder in folders):
+            cand.artist_evidence = 'exact named version and remixer release folder'
+        elif named and close_duration:
+            cand.artist_evidence = 'exact named version and compatible duration'
+        else:
+            return identity.reason, 0
     issue, score = duration_match(item.get('seconds') or 0, cand.seconds, original, proposed,
                                   require_extended=require_extended, tolerance=tolerance)
     return issue, score - (0.02 if score and identity.source in ('folder', 'tags') else 0)
@@ -2207,26 +2344,50 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
 def search_args(item: dict, *, source: str):
     # Retrieve all reported audio candidates before applying our match and quality policy.
     return [sync.find_sockseek(), source, '--song', '--input-type', 'string',
-            '--format', SOULSEEK_FORMATS + ',ogg,m4a,opus,aac,alac,wma',
+            '--format', SOULSEEK_FORMATS,
             '--pref-format', SOULSEEK_FORMATS, '--min-bitrate', '0', '--max-bitrate', '2147483647',
             '--min-samplerate', '0', '--max-samplerate', '2147483647',
             '--min-bitdepth', '0', '--max-bitdepth', '2147483647', '--strict', 'false',
             '--length-tol=-1', '--strict-title', 'false', '--strict-artist', 'false', '--strict-album', 'false',
             '--accept-no-length', 'true', '--fast-search', 'false', '--desperate', 'false',
             '--search-timeout', '12000', '--album', 'false', '--aggregate', 'false',
-            '--no-progress', '--progress-json', 'false', '--remote', ''] + SOCKSEEK_LIMITS
+            '--no-progress', '--progress-json', 'false', '--remote', '',
+            '--no-write-index', '--interactive', 'false'] + SOCKSEEK_LIMITS
+
+
+def candidate_backlogged(candidate):
+    return (candidate.free_slot is False and (candidate.queue_length is None or candidate.queue_length > 2) or
+            candidate.upload_speed is not None and candidate.upload_speed < 0.05)
 
 
 def candidate_rank(candidate):
     availability = {True: 0, None: 1, False: 2}[candidate.free_slot]
     queue = candidate.queue_length if candidate.queue_length is not None else math.inf
+    format_rank = 0 if candidate.extension == '.flac' else 1 if candidate.extension in SOULSEEK_LOSSLESS else 2
     lower_mp3 = candidate.extension == '.mp3' and 0 < (candidate.bitrate or 0) < 315
-    format_rank = 0 if candidate.extension == '.flac' else 2 if candidate.extension == '.mp3' else 1
-    # Known long queues or very slow transfers give ready shares precedence.
-    slow = (candidate.free_slot is False and (candidate.queue_length is None or queue > 2) or
-            candidate.upload_speed is not None and candidate.upload_speed < 0.05)
-    return (lower_mp3, candidate.score < 0.95, slow, format_rank, availability, queue, -candidate.score,
-            -(candidate.upload_speed or 0), candidate.remote_path)
+    return (lower_mp3, candidate.score < 0.95, candidate_backlogged(candidate), format_rank, availability, queue,
+            -candidate.score, -(candidate.upload_speed or 0), candidate.size or math.inf, candidate.remote_path)
+
+
+def merge_soulseek_candidate(previous, candidate):
+    """Keep the best eligible observation and every query that discovered the share."""
+    if previous is None:
+        return replace(candidate, queries=candidate.queries or (candidate.query,))
+    best = min((previous, candidate), key=candidate_rank)
+    queries = tuple(dict.fromkeys((*(previous.queries or (previous.query,)),
+                                   *(candidate.queries or (candidate.query,)))))
+    return replace(best, queries=queries)
+
+
+def soulseek_selection_reason(candidate):
+    kind = ('FLAC' if candidate.extension == '.flac' else
+            'lossless' if candidate.extension in SOULSEEK_LOSSLESS else 'MP3')
+    confidence = 'strong track match' if candidate.score >= 0.95 else 'track match needs verification'
+    return f'{confidence}, {kind}; {candidate_detail(candidate)}'
+
+
+def soulseek_version_rejection(issue):
+    return any(word in issue for word in ('mix', 'edit', 'version', 'clean', 'censored', 'remaster'))
 
 
 def duration_detail(seconds):
@@ -2239,7 +2400,8 @@ def candidate_detail(candidate):
     return (f'{candidate.remote_path}, reported duration={duration_detail(candidate.seconds)}, '
             f'artist={candidate.artist_evidence or "unknown"}, title={candidate.matched_title or "unknown"!r}, '
             f'free slot={slot}, queue={queue}, upload MiB/s={candidate.upload_speed or "unknown"}, '
-            f'bitrate kbps={candidate.bitrate or "unknown"}')
+            f'bitrate kbps={candidate.bitrate or "unknown"}, size={candidate.size or "unknown"}, '
+            f'queries={", ".join(candidate.queries or (candidate.query,))}')
 
 
 def candidate_attempt_order(candidates):
@@ -2254,81 +2416,132 @@ def candidate_attempt_order(candidates):
     return candidates
 
 
-def confirm_advertised_artist(item, candidate, path):
-    if candidate is not None and candidate.artist_evidence == 'reported primary artist tag':
-        artist = tags(path, timeout=15).get('artist', '')
-        identity = candidate_identity(credit_info(item), candidate.filename, candidate_share(candidate), artist)
-        if not identity.artist_ok:
-            raise ValueError('Downloaded artist tag did not corroborate the advertised artist.')
+def confirm_downloaded_identity(item, candidate, path):
+    if candidate is None:
+        return
+    embedded = tags(path, timeout=15)
+    credits = soulseek_match_credits(item)
+    original, _ = soulseek_content_rating(soulseek_title(item))
+    remixers = item.get('remixers') or ()
+    core, versions = _title_parts(original, remixers)
+    known = (*remixers, *(name for _, name in versions if name))
+    artist = embedded.get('artist', '')
+    if nrm(artist) not in ('', 'unknown', 'unknown artist', 'various artists'):
+        tagged = candidate_identity(credits, 'Track.mp3', '', artist, partial_credits=True)
+        remixer_only = (candidate.artist_evidence != 'reported primary artist tag'
+                        and nrm(artist) in {nrm(name) for name in known})
+        if not tagged.artist_ok and not remixer_only:
+            raise ValueError('Embedded artist differs from the requested artist')
+    elif candidate.artist_evidence == 'reported primary artist tag':
+        raise ValueError('Downloaded file did not corroborate the advertised artist tag')
+    title = embedded.get('title', '')
+    for field in ('version', 'mix'):
+        label = embedded.get(field, '')
+        if is_music_video(title, label):
+            raise ValueError('Embedded metadata identifies a music-video version')
+        if soulseek_content_rating(f'({label})')[1]:
+            raise ValueError('Embedded version identifies a clean or censored edition')
+        _, tagged_versions = _title_parts(f'{core} ({label})', known)
+        if ((tagged_versions and version_keys(versions, known) != version_keys(tagged_versions, known))
+                or (versions and SOULSEEK_ORIGINAL_LABEL.search(label))
+                or (SOULSEEK_ORIGINAL_LABEL.search(original) and RADIO_LABEL.search(label))):
+            raise ValueError('Embedded version differs from the requested recording')
+    if nrm(title) in ('', 'unknown', 'unknown title', 'untitled track'):
+        return
+    proposed, censored = soulseek_content_rating(source_title(credit_info({**item, 'title': title})))
+    if censored:
+        raise ValueError('Embedded title identifies a clean or censored edition')
+    embedded_core, embedded_versions = _title_parts(proposed, known)
+    if core != embedded_core or (embedded_versions and version_keys(versions, known) != version_keys(embedded_versions, known)):
+        raise ValueError('Embedded title or named mix differs from the requested recording')
 
 
-def search_candidates(item, runner, *, require_extended, diagnostics=None):
+def search_candidates(item, runner, *, require_extended, diagnostics=None, search_cache=None):
     runner = runner or run_command
-    if diagnostics is None:
-        diagnostics = []
+    diagnostics = diagnostics if diagnostics is not None else []
+    cache = search_cache if search_cache is not None else {}
     tolerance = soulseek_setting(config_load(), 'soulseek_shorter_tolerance', allow_zero=True)
-    accepted = {}
-    queries = lossless_searches(item, extended=require_extended)
-    if not queries:
+    plan = soulseek_search_plan(item, require_extended=require_extended)
+    if not plan.core:
         reason = 'No usable artist and core title for Soulseek search'
         diagnostics.append(reason)
         return [], reason
-    total = matches = quality_matches = 0
-    for index, query in enumerate(queries):
-        cmd = search_args(item, source=query) + ['--print', 'json-all']
-        pace_search()
-        diagnostics.append(f'Query {query!r}, expected duration={duration_detail(item.get("seconds"))}')
+    attempted = {}
+    matched, quality_matched, version_rejected = set(), set(), set()
+    discovered, accepted = {}, {}
+    errors = []
+    total = 0
+    successful = False
+    while query := plan.next_query(attempted, accepted.values()):
+        attempted[query] = None
+        cached = query in cache
         try:
-            result = runner(cmd, capture_output=True, text=True, timeout=80)
-            # An empty print-results job returns WorkFailed with a valid empty array.
-            if result.returncode and not (result.returncode == 1 and (result.stdout or '').strip() == '[]'):
-                mode = 'Extended search' if require_extended else 'Soulseek search'
-                raise SockseekError(mode + ' failed: ' + (result.stderr or result.stdout or
-                                    str(result.returncode)).strip()[-350:], result.returncode)
-            candidates = parse_results(result.stdout, query)
-        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-            if not accepted or isinstance(exc, SockseekError) and exc.fatal:
+            if not cached:
+                cmd = search_args(item, source=query) + ['--print', 'json-all']
+                pace_search()
+                result = runner(cmd, capture_output=True, text=True, timeout=SOULSEEK_QUERY_TIMEOUT)
+                if result.returncode and not (result.returncode == 1 and (result.stdout or '').strip() == '[]'):
+                    mode = 'Extended search' if require_extended else 'Soulseek search'
+                    error = (result.stderr or result.stdout or str(result.returncode)).strip()[-350:]
+                    raise SockseekError(f'{mode} failed: {error}', result.returncode)
+                cache[query] = parse_results(result.stdout, query)
+            raw_candidates = cache[query]
+            if isinstance(raw_candidates, Exception):
+                raise raw_candidates
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, SockseekError) and exc.fatal:
                 raise
-            diagnostics.append(f'Additional search failed: {exc}')
-            break
-        total += len(candidates)
-        diagnostics.append(f'{len(candidates)} results received for {query!r}')
-        for candidate in candidates:
+            errors.append(exc)
+            cache[query] = exc
+            diagnostics.append(f'Query {query!r} failed{" (cached)" if cached else ""}: {exc}')
+            continue
+
+        successful = True
+        total += len(raw_candidates)
+        diagnostics.append(f'{len(raw_candidates)} results received for {query!r}'
+                           f'{" (cached)" if cached else ""}; expected duration={duration_detail(item.get("seconds"))}')
+        for raw in raw_candidates:
+            candidate = replace(raw)
+            key = soulseek_share_key(candidate)
+            discovered.setdefault(key, {}).setdefault(query)
             issue, candidate.score = assess(item, candidate, require_extended=require_extended, tolerance=tolerance)
+            if soulseek_version_rejection(issue):
+                version_rejected.add(key)
             if not issue:
-                matches += 1
+                matched.add(key)
                 quality = advertised_quality(candidate, allow_lower_mp3=True)
-                quality_matches += not quality
+                if not quality:
+                    quality_matched.add(key)
                 issue = quality or ('Peer excluded after confirmed transfer failure' if user_unavailable(candidate) else '')
             candidate.issue = issue
-            lower = candidate.extension == '.mp3' and 0 < (candidate.bitrate or 0) < 315
-            label = f'eligible ({candidate.bitrate} kbps; last-resort bitrate)' if lower else 'eligible'
-            diagnostics.append(candidate_detail(candidate) + ' → ' + (issue or label))
+            candidate.confidence = 'STRONG' if candidate.score >= 0.95 else 'VERIFY'
+            diagnostics.append(candidate_detail(candidate) + ' → ' + (issue or candidate.confidence))
             if not issue:
-                candidate.confidence = 'STRONG' if candidate.score >= 0.95 else 'VERIFY'
-                key = (candidate_username(candidate).casefold(), candidate_share(candidate))
-                previous = accepted.get(key)
-                if previous is None or candidate_rank(candidate) < candidate_rank(previous):
-                    accepted[key] = candidate
-        if accepted:
-            print(f'Soulseek collected {len(candidates)} results for {query!r}, {len(accepted)} eligible', flush=True)
-            # Always compare the plain, FLAC and title searches before stopping early.
-            if index >= 2 and any(c.free_slot is not False and c.seconds and c.score >= 0.95 and not advertised_quality(c)
-                   for c in accepted.values()):
-                break
+                accepted[key] = merge_soulseek_candidate(accepted.get(key), candidate)
+
+    if not successful and errors:
+        raise errors[0]
+    for key, candidate in accepted.items():
+        candidate.queries = tuple(discovered[key])
     ranked = sorted(accepted.values(), key=candidate_rank)
-    reason = ('No Soulseek search results' if not total else 'No matching Soulseek results' if not matches else
-              'No acceptable Soulseek quality results' if not quality_matches else 'Matching Soulseek peers excluded')
-    diagnostics.append(f'{len(ranked)} eligible shares' if ranked else reason)
+    flac = sum(c.extension == '.flac' for c in ranked)
+    diagnostics.append(f'{len(attempted)} queries, {len(discovered)} unique shares, '
+                       f'{len(version_rejected - matched)} rejected for version, {flac} eligible FLAC shares')
+    print(f'Soulseek found {len(discovered)} unique shares across {len(attempted)} queries, '
+          f'{len(ranked)} eligible ({flac} FLAC)', flush=True)
+    reason = ('No Soulseek search results' if not total else 'No matching Soulseek results' if not matched else
+              'No acceptable Soulseek quality results' if not quality_matched else 'Matching Soulseek peers excluded')
+    diagnostics.append(f'{len(ranked)} eligible shares; first ranked: {soulseek_selection_reason(ranked[0])}'
+                       if ranked else reason)
     return ranked, '' if ranked else reason
 
 
-def search_extended_candidates(item: dict, runner=None, *, diagnostics=None):
+def search_extended_candidates(item: dict, runner=None, *, diagnostics=None, search_cache=None):
     if item.get('provider') == 'soundcloud' or str(item.get('media_id') or '').startswith('soundcloud:'):
         return [], 'Extended discovery is disabled for SoundCloud sources'
     if not credit_info(item).primary or not item.get('seconds'):
         return [], 'Artist or original duration unknown; cannot safely select an extended version'
-    return search_candidates(item, runner, require_extended=True, diagnostics=diagnostics)
+    return search_candidates(item, runner, require_extended=True, diagnostics=diagnostics, search_cache=search_cache)
 
 
 def search_extended(item: dict, runner=None):
@@ -2336,8 +2549,8 @@ def search_extended(item: dict, runner=None):
     return (candidates[0], "") if candidates else (None, reason)
 
 
-def search_normal_candidates(item, runner=None, *, diagnostics=None):
-    return search_candidates(item, runner, require_extended=False, diagnostics=diagnostics)[0]
+def search_normal_candidates(item, runner=None, *, diagnostics=None, search_cache=None):
+    return search_candidates(item, runner, require_extended=False, diagnostics=diagnostics, search_cache=search_cache)[0]
 
 
 def youtube_source_for(item, runner=None):
@@ -2457,7 +2670,7 @@ def auto_upgrade(item: dict, candidate: Candidate, runner=None):
         if len(files) != 1:
             return "SKIPPED", "Downloaded filename doesn't match vetted candidate", ""
         source = files[0]
-        confirm_advertised_artist(item, candidate, source)
+        confirm_downloaded_identity(item, candidate, source)
         analysis = sync.analyze_audio(source, policy='soulseek_candidate', expected_bytes=candidate.size,
                                       expected_duration=candidate.seconds)
         if analysis['status'] == 'FAIL':
@@ -2565,6 +2778,7 @@ def extended_run(path: str | Path | None = None, *, auto=False, limit=0, runner=
                 status, why, backup = auto_upgrade(item, candidate, runner=runner)
                 diagnostics.append(f'{status}: {why}')
                 if status == "UPGRADED":
+                    diagnostics.append('Selected ' + soulseek_selection_reason(candidate))
                     break
         elif candidate:
             status, why = "FOUND_FOR_REVIEW", "Available for review"
@@ -2890,7 +3104,7 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
         if len(files) != 1:
             raise RuntimeError('Download did not produce exactly one matching audio file')
         src = files[0]
-        confirm_advertised_artist(item, candidate, src)
+        confirm_downloaded_identity(item, candidate, src)
         if progress and not extracted:
             progress('VALIDATING', 'Transfer finished; checking audio and duration')
         analysis = analyze_audio(src, policy=('extracted' if extracted else
@@ -3206,7 +3420,7 @@ def download_soulseek_candidates(playlist, item, destination, candidates, diagno
                     return result, candidate, ''
                 consider(*recovered)
         for candidate in candidate_attempt_order(candidates):
-            key = (candidate_username(candidate).casefold(), candidate_share(candidate))
+            key = soulseek_share_key(candidate)
             if key in attempted:
                 diagnostics.append('Skipped previously attempted share: ' + candidate_detail(candidate))
                 continue
@@ -3256,14 +3470,15 @@ def download_soulseek_candidates(playlist, item, destination, candidates, diagno
                 if result is None:
                     continue
                 diagnostics.append(f'Selected {candidate.remote_path} ({result[1]}), '
-                                   f'decoded duration={duration_detail(candidate.decoded_seconds)}')
+                                   f'decoded duration={duration_detail(candidate.decoded_seconds)}. ' + soulseek_selection_reason(candidate))
                 return result, candidate, ''
         if best:
             saved, audit, quality, extracted, selected = best
             result = publish_prepared_download(saved, Path(audit['output_file']), audit, quality,
                                                extracted=extracted, existing=existing, progress=progress,
                                                custom=bool(playlist.get('_custom_destination')))
-            diagnostics.append(f'Selected {selected.remote_path} ({result[1]}) after {attempts} attempts')
+            diagnostics.append(f'Selected {selected.remote_path} ({result[1]}) after {attempts} attempts. ' +
+                               soulseek_selection_reason(selected))
             return result, selected, ''
     if attempts:
         outcome = (f'Soulseek transfer failures ({failures}/{attempts} attempts); '
@@ -3277,20 +3492,22 @@ def download_soulseek_candidates(playlist, item, destination, candidates, diagno
 
 
 def download_with_fallback(playlist, item, destination, *, existing=None, progress=None, attempted=None,
-                           preferred=None):
+                           preferred=None, search_cache=None):
     publication = {'PASS_BASIC_SCREEN': 'Downloaded — Passed',
                    'REVIEW_SPECTRUM': 'Downloaded — Review suggested',
                    'LAST_RESORT': 'Downloaded — Last resort, upgrade prioritized'}
     diagnostics = []
     if attempted is None:
         attempted = set()
+    if search_cache is None:
+        search_cache = {}
     if progress:
         progress('SEARCHING', 'Searching Soulseek for the requested version')
     try:
         targets = (preferred, item) if preferred else (item,)
         for target in targets:
             try:
-                candidates = search_normal_candidates(target, diagnostics=diagnostics)
+                candidates = search_normal_candidates(target, diagnostics=diagnostics, search_cache=search_cache)
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                 diagnostics.append(f'Soulseek search failed: {exc}')
                 if isinstance(exc, SockseekError) and exc.fatal:
@@ -3415,6 +3632,7 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
             normal = from_soundcloud or not EXTENDED_LABEL.search(item['title'])
             candidates, reason, checked = [], '', False
             extended_diagnostics, attempted = [], set()
+            search_cache = {}
             cached = False
             if existing and not force:
                 if from_soundcloud or existing['selection'] == 'extended':
@@ -3446,7 +3664,8 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                         tracker.update(number - 1, 'SEARCHING', 'Looking for extended versions before downloading')
                         print('Searching extended versions BEFORE downloading audio...', flush=True)
                         try:
-                            candidates, reason = search_extended_candidates(item, diagnostics=extended_diagnostics)
+                            candidates, reason = search_extended_candidates(
+                                item, diagnostics=extended_diagnostics, search_cache=search_cache)
                             checked = True
                         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                             reason = str(exc) if str(exc).startswith('Extended search') else f'Extended search failed: {exc}'
@@ -3500,6 +3719,7 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                         path, quality, png, source_detail = download_with_fallback(
                             playlist, item, destination, existing=existing,
                             progress=lambda state, detail: tracker.update(number - 1, state, detail),
+                            **({'search_cache': search_cache} if search_cache else {}),
                             **match_options,
                             **({'attempted': attempted} if attempted else {}))
                     if not normal:

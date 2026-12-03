@@ -33,6 +33,8 @@ _JOINER = re.compile(r"\s*(?:[,;&×]|\band\b|\bx\b|\bwith\b|\bvs\b\.?|\bversus\b
 _DISPLAY_JOINER = re.compile(r"\s*[,;&×]\s*|\s+(?:and|x|\+|with|vs\.?|versus)\s+", re.I)
 _CLEAR_JOINER = re.compile(r"\s*[,;&×]\s*|\s+(?:x|\+)\s+", re.I)
 _ARTIST_SEPARATOR = re.compile(r"[\s_]+[-−:][\s_]+|\s*[–—|]\s*")
+_COMPACT_SEPARATOR = re.compile(r'(?<=\w)-(?=\w)')
+_COLLABORATION = re.compile(r'\s*;\s*|\s+(?:x|vs\.?|versus)\s+', re.I)
 _TRACK = re.compile(r"^\s*\d{1,3}(?:\s+of\s+\d{1,3}\s*[-._–—]\s*|\s*[-._–—]\s*|\s+)", re.I)
 _EXTENSION = re.compile(r"\.(?:mp3|flac|wav|wave|aiff?|m4a|aac|ogg|opus|wma|alac)$", re.I)
 _GENERIC_FOLDERS = {'download', 'downloads', 'music', 'audio', 'singles', 'album', 'albums', 'tracks', 'house',
@@ -229,7 +231,21 @@ def strip_track_prefix(text, reference=''):
     return _TRACK.sub('', text).strip()
 
 
-def candidate_identity(info, filename, share_path, tagged_artist=''):
+def soulseek_primary_artists(info):
+    if info.structured:
+        return info.primary
+    names = []
+    for credit in info.primary:
+        for group in _COLLABORATION.split(credit):
+            listed = group.split(',')
+            if len(listed) > 1 and all(len(name.split()) > 1 for name in listed):
+                names.extend(listed)
+            else:
+                names.append(group)
+    return _unique(names)
+
+
+def candidate_identity(info, filename, share_path, tagged_artist='', *, partial_credits=False):
     """Return conservative filename/folder artist evidence and a clean title.
 
     Missing feature credits are allowed. Explicit conflicting credits fail
@@ -239,8 +255,16 @@ def candidate_identity(info, filename, share_path, tagged_artist=''):
     title = _EXTENSION.sub('', basename).strip()
     primary_keys = {normalize(name) for name in info.primary}
     known = _unique(info.primary + info.featured)
+    if partial_credits and not info.structured:
+        named_collaborators = soulseek_primary_artists(info)
+        primary_keys.update(map(normalize, named_collaborators))
+        known = _unique(known + named_collaborators)
+
     def matches_artist(display):
-        return any(normalize(name) in primary_keys for name in _group_names(display, known))
+        if any(normalize(name) in primary_keys for name in _group_names(display, known)):
+            return True
+        return partial_credits and any(normalize(name) in primary_keys
+                                       for name in _JOINER.split(display.replace('_', ' ')))
 
     raw_parts = _ARTIST_SEPARATOR.split(title, maxsplit=1)
     raw_prefix, _ = _strip_features(raw_parts[0], preserve_mixes=False)
@@ -249,18 +273,21 @@ def candidate_identity(info, filename, share_path, tagged_artist=''):
 
     clean_title, title_features = _strip_features(title)
     separators = list(_ARTIST_SEPARATOR.finditer(title))
-    if separators:
-        first, last = separators[0], separators[-1]
-        for display, remainder in ((title[:first.start()], title[first.end():]),
-                                   (title[last.end():], title[:last.start()])):
-            display, features = _strip_features(display, preserve_mixes=False)
-            if matches_artist(display):
-                clean_title, song_features = _strip_features(strip_track_prefix(remainder, info.title))
-                candidate_features = _unique(features + song_features)
-                if candidate_features and info.featured and any(
-                        not _group_names(name, info.featured) for name in candidate_features):
-                    return CandidateIdentity(clean_title, False, "", "conflicting explicit featured credit")
-                return CandidateIdentity(clean_title, True, "filename", "known primary artist in filename")
+    compact = list(_COMPACT_SEPARATOR.finditer(title)) if partial_credits else []
+    for boundaries in (separators, compact):
+        if boundaries:
+            first, last = boundaries[0], boundaries[-1]
+            for display, remainder in ((title[:first.start()], title[first.end():]),
+                                       (title[last.end():], title[:last.start()])):
+                display, features = _strip_features(display.replace('_', ' ') if partial_credits else display,
+                                                    preserve_mixes=False)
+                if matches_artist(display):
+                    clean_title, song_features = _strip_features(strip_track_prefix(remainder, info.title))
+                    candidate_features = _unique(features + song_features)
+                    if candidate_features and info.featured and any(
+                            not _group_names(name, info.featured) for name in candidate_features):
+                        return CandidateIdentity(clean_title, False, "", "conflicting explicit featured credit")
+                    return CandidateIdentity(clean_title, True, "filename", "known primary artist in filename")
     if separators:
         first = separators[0]
         prefix, prefix_features = _strip_features(title[:first.start()], preserve_mixes=False)
@@ -274,7 +301,9 @@ def candidate_identity(info, filename, share_path, tagged_artist=''):
     # component when it is a filename, rather than treating it as a folder.
     if components and (components[-1] == basename or _EXTENSION.search(components[-1])):
         components.pop()
-    if any(normalize(component) not in _GENERIC_FOLDERS and matches_artist(component)
+    if any(normalize(component) not in _GENERIC_FOLDERS and (
+            matches_artist(component) or (partial_credits and
+                                          matches_artist(_ARTIST_SEPARATOR.split(component, maxsplit=1)[0])))
            for component in components if component):
         return CandidateIdentity(clean_title, True, "folder", "exact primary artist folder")
     tag_credit, _ = _strip_features(_text(tagged_artist), preserve_mixes=False)

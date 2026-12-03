@@ -18,7 +18,6 @@ import overnight_audio as audio
 from overnight_backend import AuthenticationError, DaemonError, DaemonProcess, RequestRejected, SockseekDaemon
 import overnight_library as library
 from overnight_selection import MANUAL_REQUEST
-from playlist_downloads import versioned_title
 import soulseek_dj_sync as sync
 
 
@@ -229,23 +228,12 @@ def create_session(tracks, scope, settings, endpoint, now, *, eligible_count=Non
 
 
 def candidate_key(candidate):
-    return sync.candidate_username(candidate).casefold() + '/' + sync.candidate_share(candidate)
+    return '/'.join(sync.soulseek_share_key(candidate))
 
 
 def song_key(track):
     item = track['item']
     return item.get('media_id') or item.get('uri') or (sync.nrm(item['artist']), sync.nrm(item['title']))
-
-
-def search_queries(track):
-    item = track['item']
-    queries = sync.lossless_searches(item)
-    if track.get('manual_request') and queries:
-        _, labels = versioned_title(item['title'], remixers=item.get('remixers') or ())
-        if labels:
-            versioned = ' '.join((queries[0], *labels))
-            queries = list(dict.fromkeys((queries[0], versioned + ' flac', versioned, *queries)))
-    return queries
 
 
 class Scheduler:
@@ -294,7 +282,7 @@ class Scheduler:
                     if self.awaiting_resume:
                         if track['attempts'] and track['attempts'][-1].get('result') == 'verified':
                             track['attempts'][-1].update(result='staging missing', reason=reason)
-                        track.update(candidates={}, queries_done=0)
+                        track.update(candidates={}, queries_done=0, query_history={}, search_shares={}, search_summary={})
         self.save()
 
     def resume(self):
@@ -409,7 +397,8 @@ class Scheduler:
             raise
         except RequestRejected as exc:
             track.pop('search')
-            track.update(status='pending', reason=str(exc), queries_done=track['queries_done'] + 1)
+            self._record_search(track, query, str(exc))
+            track.update(status='pending', reason=str(exc))
         else:
             if reply:
                 op['job'] = reply['jobId']
@@ -443,23 +432,47 @@ class Scheduler:
                 reason = summary.get('failureReason') or summary['terminalOutcome']
         track.pop('search')
         if op['backend'] == self.backend_identity and not stopping:
-            track['queries_done'] += 1
+            self._record_search(track, op['query'], reason)
         if not track.get('transfer') and track['status'] == 'searching':
             track.update(status='paused' if stopping else 'pending', reason=reason)
 
+    def _record_search(self, track, query, reason):
+        track['queries_done'] += 1
+        report = track.setdefault('query_history', {}).setdefault(query, {})
+        report['outcome'] = reason
+
     def _collect_results(self, track, op):
-        count = 0
+        count = total = 0
+        shares = track.setdefault('search_shares', {})
         for candidate in self.backend.results(op['job'], op['query']):
+            candidate.query = op['query']
+            total += 1
+            key = candidate_key(candidate)
             issue = audio.assess(track['item'], candidate, self.state['tolerance'],
                                  manual=track.get('manual_request', False))
+            observed = shares.setdefault(key, {'queries': [], 'version_rejected': False})
+            if op['query'] not in observed['queries']:
+                observed['queries'].append(op['query'])
             if issue:
+                observed['version_rejected'] |= sync.soulseek_version_rejection(issue)
                 if len(track['diagnostics']) < 100:
-                    track['diagnostics'].append({'share': candidate.remote_path, 'reason': issue})
+                    track['diagnostics'].append({'share': candidate.remote_path, 'query': op['query'], 'reason': issue})
                 continue
             count += 1
-            track['candidates'][candidate_key(candidate)] = {
-                'candidate': asdict(candidate), 'source_job': op['job'],
-                'workflow': op['workflow'], 'backend': self.backend_identity}
+            previous = track['candidates'].get(key)
+            prior = sync.Candidate(**previous['candidate']) if previous else None
+            best = sync.merge_soulseek_candidate(prior, candidate)
+            best.queries = tuple(observed['queries'])
+            entry = {'source_job': op['job'], 'workflow': op['workflow'], 'backend': self.backend_identity}
+            if previous and best.query == prior.query:
+                entry = previous
+            track['candidates'][key] = {**entry, 'candidate': asdict(best)}
+        track.setdefault('query_history', {})[op['query']] = {'returned': total, 'eligible': count}
+        track['search_summary'] = {
+            'unique_shares': len(shares),
+            'version_rejected': sum(e['version_rejected'] for key, e in shares.items()
+                                    if key not in track['candidates']),
+            'eligible_flac': sum(e['candidate']['extension'] == '.flac' for e in track['candidates'].values())}
         return f'{count} suitable shares found' if count else 'No Soulseek shares met the match and quality requirements'
 
     def _submit(self, track, key, entry, candidate, now):
@@ -469,7 +482,7 @@ class Scheduler:
               'peer': sync.candidate_username(candidate), 'backend': self.backend_identity,
               'submitted': now, 'bytes': 0, 'last_progress': now, 'candidate': asdict(candidate),
               'prior_jobs': [a['job'] for a in track['attempts'] if a.get('job')],
-              'stage': str(stage)}
+              'stage': str(stage), 'selection_reason': sync.soulseek_selection_reason(candidate)}
         track['attempts'].append(op)
         track.update(transfer=op, status='waiting', reason='Waiting for the first download bytes')
         self.save()
@@ -759,6 +772,8 @@ class Scheduler:
         peers = Counter(t['transfer']['peer'].casefold() for t in tracks
                         if t.get('transfer') and t['status'] != 'verifying')
         shares = {t['transfer']['key'] for t in tracks if t.get('transfer') and t['status'] != 'verifying'}
+        slow_peers = {a['peer'].casefold() for t in tracks for a in t['attempts']
+                      if a.get('reason') == 'Candidate wait expired before the first download bytes'}
         searching = any(t.get('search') for t in tracks)
         for track in tracks:
             if active >= self.settings.concurrent_songs or self.clock() >= self.state['ends']:
@@ -767,7 +782,7 @@ class Scheduler:
                 continue
             if track.get('candidate_backend') != self.backend_identity:
                 if track.get('candidate_backend') is not None:
-                    track.update(candidates={}, queries_done=0)
+                    track.update(candidates={}, queries_done=0, query_history={}, search_shares={}, search_summary={})
                 track['candidate_backend'] = self.backend_identity
             tried = {a['key'] for a in track['attempts'] if a.get('result') not in ('paused', 'staging missing')}
             choices = [(key, entry, sync.Candidate(**entry['candidate']))
@@ -775,38 +790,47 @@ class Scheduler:
                        if key not in tried and entry['backend'] == self.backend_identity]
             available = [choice for choice in choices if choice[0] not in shares and
                          peers[sync.candidate_username(choice[2]).casefold()] < PEER_LIMIT]
-            queries = search_queries(track)
-            compare_formats = (track['queries_done'] < min(3, len(queries)) and
-                               self.state['ends'] - self.clock() > 12)
-            if compare_formats and not searching and (not available or not tried):
-                self._start_search(track, queries)
-                searching = True
-            elif available and (not compare_formats or tried):
-                key, entry, candidate = min(available, key=lambda row: sync.candidate_rank(row[2]))
+            plan = sync.soulseek_search_plan(track['item'])
+            history = track.get('query_history')
+            if history is None:
+                old_query = sync.soulseek_query(track['item'])
+                history = {old_query: {'outcome': 'Earlier checkpoint'}} if track['queries_done'] else {}
+                history.update({entry['candidate']['query']: {'outcome': 'Earlier checkpoint'}
+                                for entry in track['candidates'].values()})
+                track['query_history'] = history
+            query = plan.next_query(history, (sync.Candidate(**entry['candidate'])
+                                             for entry in track['candidates'].values()))
+            if query:
+                if not searching:
+                    self._start_search(track, query)
+                    searching = bool(track.get('search'))
+            elif available and len(tried) < sync.MAX_SOURCE_ATTEMPTS:
+                key, entry, candidate = min(available, key=lambda row: (
+                    sync.candidate_username(row[2]).casefold() in slow_peers, sync.candidate_rank(row[2])))
                 self._submit(track, key, entry, candidate, self.clock())
                 if track.get('transfer'):
                     peers[sync.candidate_username(candidate).casefold()] += 1
                     shares.add(key)
-            elif not choices and not searching:
-                self._start_search(track, queries)
-                searching = True
+            elif not choices or len(tried) >= sync.MAX_SOURCE_ATTEMPTS:
+                self._finish_candidates(track, bool(plan.core), len(tried))
             if track.get('search') or track.get('transfer'):
                 active += 1
                 admitted.add(song_key(track))
 
-    def _start_search(self, track, queries):
-        if not queries:
+    def _finish_candidates(self, track, has_query, attempts):
+        if not has_query:
             track.update(status='failed', reason='No usable artist and song title')
-            return
-        if track['queries_done'] >= len(queries) and track.get('compared'):
+        elif track.get('compared'):
             comparison = track.pop('compared')
             track.update(status='review', reason=comparison['alignment'], verified=comparison)
             self.save()
-            return
-        if track['queries_done'] >= len(queries):
+        else:
             last_attempt = track['attempts'][-1].get('reason', track['reason']) if track['attempts'] else track['reason']
-            track.update(status='deferred', reason=f'No untried matching shares. {last_attempt}'.strip())
-            return
+            reason = ('Candidate attempt limit reached.' if attempts >= sync.MAX_SOURCE_ATTEMPTS
+                      else 'No untried matching shares.')
+            track.update(status='deferred', reason=f'{reason} {last_attempt}'.strip())
+
+    def _start_search(self, track, query):
         if not track.get('original'):
             try:
                 with sync.runtime.use_tools(self.cfg.get('tools', {})):
@@ -817,7 +841,7 @@ class Scheduler:
             track['item']['seconds'] = track['original']['duration']
         now = self.clock()
         if now < self.state['ends']:
-            self._search(track, queries[track['queries_done']], now)
+            self._search(track, query, now)
 
     def snapshot(self):
         state = {k: v for k, v in self.state.items() if k != 'tracks'}

@@ -136,7 +136,7 @@ class ExtendedFirstTests(unittest.TestCase):
         candidates, _ = sync.search_extended_candidates(self.item, runner=runner)
         self.assertEqual([c.extension for c in candidates], [".flac", ".mp3"])
         self.assertTrue(all(c.confidence == "STRONG" for c in candidates))
-        self.assertEqual(len(commands), 3)
+        self.assertEqual([cmd[1] for cmd in commands], ["artist song", "artist song extended mix"])
         for flag in ("--concurrent-jobs", "--concurrent-searches", "--concurrent-extractors"):
             self.assertEqual(commands[0][commands[0].index(flag) + 1], "1")
         self.assertIn("flac", commands[0][commands[0].index("--pref-format") + 1].split(','))
@@ -157,7 +157,8 @@ class ExtendedFirstTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
 
         candidates, _ = sync.search_extended_candidates(self.item, runner=runner)
-        self.assertEqual(len(commands), 3)
+        self.assertEqual([cmd[1] for cmd in commands],
+                         ["artist song", "artist song extended mix", "artist song flac", "song"])
         self.assertEqual(candidates[0].extension, ".mp3")
 
     def test_structured_results_expose_quality_and_pin_encoded_exact_share(self):

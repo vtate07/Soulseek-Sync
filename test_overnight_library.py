@@ -38,7 +38,7 @@ class OvernightLibraryTests(unittest.TestCase):
                             *inputs, '-filter_complex', graph, '-map', '[out]', '-t', '6', *args, str(path)],
                            check=True, timeout=20)
         subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(cls.original),
-                        '-c:a', 'flac', str(cls.transcode)], check=True, timeout=20)
+                        '-map_metadata', '-1', '-c:a', 'flac', str(cls.transcode)], check=True, timeout=20)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

@@ -172,11 +172,39 @@ class OvernightTests(unittest.TestCase):
         self.assertEqual(calls, ['artist title', 'artist title flac', 'title'])
         self.assertEqual(track['transfer']['peer'], 'lossless')
 
+    @patch.object(audio, 'check_original', return_value={'duration': 249})
+    def test_aggregates_core_queries_before_submitting_exact_selected_share(self, _):
+        from test_soulseek_multi_query import BADMAN, BADMAN_QUERIES, PREFERRED
+        self.track['item'] = BADMAN.copy()
+        first, full, broad = BADMAN_QUERIES
+        calls = []
+
+        def results(query):
+            calls.append(query)
+            if query == first:
+                return [candidate(peer='preferred', share=PREFERRED, seconds=249, free_slot=True, upload_speed=11)]
+            if query == full:
+                return [candidate(peer='preferred', share=PREFERRED, seconds=249, free_slot=True, upload_speed=9),
+                        candidate(peer='alternate', share=PREFERRED, seconds=249, free_slot=True)]
+            return [candidate(peer='wrong', share='Ragga Twins - Badman (Frisk Remix).flac', seconds=249),
+                    candidate(peer='direct', share='Ragga Twins - Badman (Skrillex Remix).mp3', seconds=249)]
+
+        self.daemon.result = results
+        scheduler = self.start()
+        for _ in range(3):
+            track = self.tick(scheduler)
+            self.assertNotIn('transfer', track)
+        track = self.tick(scheduler)
+        self.assertEqual(calls, [first, full, broad])
+        self.assertEqual(track['transfer']['peer'], 'preferred')
+        self.assertEqual(track['transfer']['source_job'], '1')
+        self.assertEqual(tuple(track['transfer']['candidate']['queries']), (first, full))
+        self.assertEqual(track['search_summary'], {'unique_shares': 4, 'version_rejected': 1, 'eligible_flac': 2})
+
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_reconcile_lost_submission_and_preserve_waiting_job(self, _):
         scheduler = self.start()
-        for _ in range(3):
-            self.tick(scheduler)
+        self.tick(scheduler)
         self.daemon.lose_reply = True
         track = self.tick(scheduler)
         self.assertNotIn('job', track['transfer'])
@@ -186,7 +214,7 @@ class OvernightTests(unittest.TestCase):
         self.tick(scheduler, 1700)
         self.assertEqual(track['status'], 'waiting')
         self.assertEqual(track['transfer']['job'], job)
-        self.assertEqual(self.daemon.submissions, 4)
+        self.assertEqual(self.daemon.submissions, 2)
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_wait_measures_first_bytes_and_fallback_waits_for_cancellation(self, _):
@@ -316,7 +344,7 @@ class OvernightTests(unittest.TestCase):
         scheduler = self.start(tracks=tracks)
         for _ in range(6):
             self.tick(scheduler)
-        self.assertEqual(self.daemon.submissions, 4)
+        self.assertEqual(self.daemon.submissions, 2)
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_live_concurrency_changes_only_gate_admission(self, _):

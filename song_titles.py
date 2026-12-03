@@ -37,6 +37,12 @@ _NAMED_MIX = re.compile(
     r'(.+?)\s+(?:(?:radio|short|single|extended|club|original)\s+)?(?:mix|edit|version)', re.I)
 _UNSAFE = re.compile(r'\b(?:loop|compilation|live|cover|sped|slowed|nightcore|hour|mashup|'
                      r'dj\s+(?:mix|set)|full\s+set|continuous\s+mix|megamix)\b', re.I)
+_CENSORED = r'(?:clean|censored|non[ -]explicit|radio[ -]clean)'
+_CONTENT_RATING = rf'{_CENSORED}|(?:explicit|dirty|uncensored)'
+_RATING_SUFFIX = rf'(?:{_CONTENT_RATING})(?:\s+(?:edit|version|mix))?'
+_RATING_TAIL = re.compile(rf'\s+(?:[-–—]\s*)?({_RATING_SUFFIX})\s*$', re.I)
+
+
 _VIDEO_FORMAT = r'(?:(?:official\s+)?(?:4k\s+|hd\s+)?music[\s-]+video|official\s+(?:(?:4k|hd)\s+)?(?:video|m\s*/?\s*v))'
 _VIDEO_EDIT = r'(?:mix|edit|version)'
 _VIDEO_ANNOTATION = rf'{_VIDEO_FORMAT}(?:\s+{_VIDEO_EDIT})?|video\s+{_VIDEO_EDIT}'
@@ -90,6 +96,34 @@ def youtube_song_title(title):
                            or len(parts) > 2 and _YOUTUBE_PRESENTATION.fullmatch(label)):
         title = ' - '.join(parts[:-1])
     return _YOUTUBE_PRESENTATION_TAIL.sub('', title.rstrip()).strip()
+
+
+def soulseek_content_rating(title):
+    """Strip edition labels while preserving words in the actual title."""
+    censored = False
+
+    def strip_label(label):
+        nonlocal censored
+        label = label.strip(' .!')
+        if re.fullmatch(_RATING_SUFFIX, label, re.I):
+            censored |= bool(re.match(rf'{_CENSORED}\b', label, re.I))
+            return ''
+        tail = _RATING_TAIL.search(label)
+        if tail:
+            strip_label(tail[1])
+            return label[:tail.start()].strip(' -–—')
+        return label
+
+    def keep_brackets(match):
+        label = strip_label(match[1])
+        return match[0][0] + label + match[0][-1] if label else ''
+
+    title = _BRACKETS.sub(keep_brackets, title)
+    tail = _RATING_TAIL.search(title.rstrip())
+    if tail and title[:tail.start()].strip(' -_'):
+        strip_label(tail[1])
+        title = title[:tail.start()]
+    return title.strip(), censored
 
 
 def clean_title(text: str) -> str:
@@ -150,7 +184,7 @@ def _has_original_mix(title):
             or bool(re.search(rf'\s+{_ORIGINAL_MIX.pattern}\s*$', _release_title(title), re.I)))
 
 
-def _title_parts(title, remixers=()):
+def _title_parts(title, remixers=(), *, raw=False):
     versions = set()
 
     def remove_version(text):
@@ -185,7 +219,7 @@ def _title_parts(title, remixers=()):
         if match:
             versions.add((match[1].lower(), ''))
             core = core[:match.start()]
-    return normalize(re.sub(r"['’]", '', core)), versions
+    return (' '.join(core.split()) if raw else normalize(re.sub(r"['’]", '', core))), versions
 
 
 def _song_key(title, remixers=()):

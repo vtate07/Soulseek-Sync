@@ -415,7 +415,8 @@ class PlaylistWorkflowTests(unittest.TestCase):
         with patch.object(sync, "find_sockseek", return_value="sockseek"), patch.object(sync, "pace_search"), \
                 self.assertRaisesRegex(RuntimeError, "connection failed"):
             sync.search_extended(item, runner=runner)
-        self.assertIn("artist song extended", commands[0])
+        self.assertEqual([cmd[1] for cmd in commands],
+                         ["artist song", "artist song extended mix", "artist song flac", "song"])
 
     def test_result_parsing_and_direct_link_pin_same_user_and_share_without_research(self):
         output = "[300s/mp3/320k/44.1kHz] (1.5MB/s) djuser\\Artist\\Song (Extended Mix).mp3 (nec:True, prf:True)"

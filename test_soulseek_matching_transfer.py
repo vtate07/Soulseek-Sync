@@ -42,7 +42,7 @@ class MatchingTests(unittest.TestCase):
         with patch.object(sync, 'find_sockseek', return_value='mock-sockseek'), \
                 patch.object(sync, 'pace_search'):
             candidates = sync.search_normal_candidates(RIORDAN, runner=search)
-        self.assertEqual(calls, ['riordan wgtf', 'riordan wgtf flac', 'wgtf'])
+        self.assertEqual(calls, ['riordan wgtf', 'riordan wgtf extended mix', 'riordan wgtf flac', 'wgtf'])
         self.assertEqual([candidate.username for candidate in candidates], ['lossless', 'mp3', 'slow'])
 
     def test_compilation_folders_are_weak_and_numbered_underscores_are_normalized(self):
@@ -51,7 +51,7 @@ class MatchingTests(unittest.TestCase):
         self.assertTrue(self.assess(generic_artist, 'Music/Compilation/WGTF.flac', 319)[0])
 
     def test_riordan_requested_version(self):
-        self.assertEqual(sync.artist_searches(RIORDAN), ['riordan wgtf', 'wgtf'])
+        self.assertEqual(sync.soulseek_query(RIORDAN), 'riordan wgtf')
         for name in ('Riordan - WGTF? (Original Mix) [Hot Creations].aiff', 'riordan - wgtf.mp3',
                      'Riordan - WGTF (Original Mix) 133.mp3', 'WGTF (Full Length) — Riordan.flac',
                      r'Music\Riordan\Release\WGTF (Extended Edit).flac',
@@ -67,7 +67,7 @@ class MatchingTests(unittest.TestCase):
         self.assertFalse(self.assess(RIORDAN, 'Riordan - WGTF.mp3', 315, tolerance=4)[0])
 
     def test_charlie_requested_version(self):
-        self.assertEqual(sync.artist_searches(CHARLIE)[0], 'charlie shell hitz 4 the hood')
+        self.assertEqual(sync.soulseek_query(CHARLIE), 'charlie shell hitz 4 the hood')
         for name in ('Charlie Shell - HITZ 4 THE HOOD (Original Mix).flac',
                      'Charlie Shell - HITZ 4 THE HOOD.mp3',
                      '31. Charlie Shell - HITZ 4 THE HOOD (Original Mix).mp3'):
@@ -103,7 +103,7 @@ class MatchingTests(unittest.TestCase):
         self.assertIsNone(candidates[-2].seconds)
         self.assertLess(candidates[-1].bitrate, 315)
         self.assertTrue(any('126 results received' in line for line in diagnostics))
-        self.assertTrue(any('128 kbps' in line for line in diagnostics))
+        self.assertTrue(any('bitrate kbps=128' in line for line in diagnostics))
 
     def test_title_only_fallback_finds_artist_in_share_folder(self):
         diagnostics, commands = [], []
@@ -118,7 +118,7 @@ class MatchingTests(unittest.TestCase):
         with patch.object(sync, 'find_sockseek', return_value='mock-sockseek'), patch.object(
                 sync, 'pace_search'), patch.object(sync, 'config_load', return_value=sync.default_config()):
             candidate, = sync.search_normal_candidates(RIORDAN, runner=search, diagnostics=diagnostics)
-        self.assertEqual(commands, ['riordan wgtf', 'riordan wgtf flac', 'wgtf'])
+        self.assertEqual(commands, ['riordan wgtf', 'riordan wgtf extended mix', 'riordan wgtf flac', 'wgtf'])
         self.assertEqual(candidate.artist_evidence, 'exact primary artist folder')
 
     def test_empty_query_falls_back_and_reports_distinct_outcomes(self):
@@ -134,7 +134,7 @@ class MatchingTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, int(not rows), json.dumps(rows), '')
 
                 self.assertEqual(sync.search_normal_candidates(RIORDAN, runner=search, diagnostics=diagnostics), [])
-                self.assertEqual(commands, ['riordan wgtf', 'riordan wgtf flac', 'wgtf'])
+                self.assertEqual(commands, ['riordan wgtf', 'riordan wgtf extended mix', 'riordan wgtf flac', 'wgtf'])
                 self.assertEqual(diagnostics[-1], expected)
 
 

@@ -193,7 +193,7 @@ class ManualOvernightTests(unittest.TestCase):
         scheduler, track = self.scheduler(manual, daemon)
         for _ in range(4):
             scheduler.tick()
-        self.assertEqual(queries, ['artist title', 'artist title extended mix flac', 'artist title extended mix'])
+        self.assertEqual(queries, ['artist title', 'artist title extended mix', 'artist title flac'])
         self.assertEqual(track['transfer']['peer'], 'lossless')
         self.assertIn('Mix or edit label differs', track['diagnostics'][0]['reason'])
 
