@@ -170,7 +170,7 @@ class ExtendedFirstTests(unittest.TestCase):
                 {"User": {"Username": "other"}, "File": {"Filename": "hires.flac", "Length": 300, "SampleRate": 96000}}]
         candidates = sync.parse_results(json.dumps(rows), "query")
         self.assertEqual(len(candidates), 4)
-        self.assertEqual([bool(sync.advertised_quality(c)) for c in candidates], [False, True, False, True])
+        self.assertEqual([bool(sync.advertised_quality(c)) for c in candidates], [False, False, False, True])
         link = sync.get_direct_link(self.item, candidates[0])
         self.assertEqual(link, 'slsk://DJ%2Buser/Music/100%25%20%2B%20Song%20%28Extended%20Mix%29.mp3')
         self.assertEqual(unquote_plus(link), 'slsk://DJ+user/Music/100% + Song (Extended Mix).mp3')
@@ -362,7 +362,7 @@ class ExtendedFirstTests(unittest.TestCase):
         self.assertIsNone(sync.existing_playlist_track(self.playlist, self.item))
         path = self.local()
         sync.remember_selection(self.playlist, self.item, path, "extended", True)
-        with patch.object(sync, "probe", return_value={**self.metadata, "kbps": 128}):
+        with patch.object(sync, "probe", return_value={**self.metadata, "kbps": 400}):
             self.assertIsNone(sync.existing_playlist_track(self.playlist, self.item))
 
     def staged_runner(self, cmd, **kwargs):

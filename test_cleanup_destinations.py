@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 
 import overnight_audio
 import soulseek_dj_sync as sync
-from quality_test_support import stub_media
+from quality_test_support import fake_mp3_encoder, stub_media
 
 
 class CleanupDestinationTests(unittest.TestCase):
@@ -54,6 +54,7 @@ class CleanupDestinationTests(unittest.TestCase):
         self.mock("find_sockseek", return_value="offline-sockseek")
         self.probe = self.mock("probe", side_effect=self.metadata)
         stub_media(self.stack)
+        self.mock("measured_audio_bitrate", return_value=320)
         self.external = self.stack.enter_context(patch.object(subprocess, "run",
             side_effect=AssertionError("Unexpected real subprocess or picker")))
         for name in ("create_connection", "getaddrinfo"):
@@ -151,6 +152,7 @@ class CleanupDestinationTests(unittest.TestCase):
         return exit_code.exception.code
 
     def test_imports_use_one_exact_destination_and_retain_provider_history(self):
+        self.mock('encode_mp3', side_effect=fake_mp3_encoder(b'Fallback MP3'))
         custom = self.library / 'Unmanaged export'
         custom.mkdir()
         collision = custom / 'Artist - Song.mp3'
@@ -179,7 +181,8 @@ class CleanupDestinationTests(unittest.TestCase):
             stage = Path(cmd[cmd.index('-o') + 1]).parent
             if 'youtube.com' in cmd[-1]:
                 (stage / 'Song.opus').write_bytes(b'YouTube audio')
-            (stage / 'Song.mp3').write_bytes(b'Fallback MP3')
+            else:
+                (stage / 'Song.mp3').write_bytes(b'Fallback MP3')
             return subprocess.CompletedProcess(cmd, 0)
 
         self.mock('run_command', side_effect=extractor)
@@ -239,13 +242,13 @@ class CleanupDestinationTests(unittest.TestCase):
 
     def test_custom_folder_removed_during_transfer_is_not_recreated(self):
         sync.ensure_tables()
+        self.mock('encode_mp3', side_effect=fake_mp3_encoder(b'Fallback MP3'))
         playlist = sync.destination_playlist({'name': 'Set', 'url': 'test', '_custom_destination': True}, self.custom)
         destination = self.custom / 'Song.mp3'
 
         def transfer(cmd, **kwargs):
             stage = Path(cmd[cmd.index('-o') + 1]).parent
             (stage / 'Song.opus').write_bytes(b'opus')
-            (stage / 'Song.mp3').write_bytes(b'mp3')
             self.custom.rmdir()
             return subprocess.CompletedProcess(cmd, 0)
 
@@ -276,7 +279,7 @@ class CleanupDestinationTests(unittest.TestCase):
     def test_rejected_input_stays_intact_without_rendering(self):
         sync.ensure_tables()
         self.mock("spectrogram", side_effect=self.image_writer)
-        self.probe.side_effect = lambda path: {**self.metadata(path), "kbps": 128}
+        self.probe.side_effect = lambda path: {**self.metadata(path), "kbps": 400}
         source = self.root / "bad.mp3"
         source.write_bytes(b"bad quality audio")
         self.assertEqual(sync.handle_audio(source)[0], "failed")
@@ -286,10 +289,10 @@ class CleanupDestinationTests(unittest.TestCase):
 
     def test_youtube_verification_does_not_render_images(self):
         sync.ensure_tables()
+        self.mock('encode_mp3', side_effect=fake_mp3_encoder(b'Fallback MP3'))
         def transfer(cmd, **kwargs):
             stage = Path(cmd[cmd.index('-o') + 1]).parent
             (stage / 'audio.opus').write_bytes(b'retained opus')
-            (stage / 'audio.mp3').write_bytes(b'q0 mp3')
             return subprocess.CompletedProcess(cmd, 0, '', '')
 
         destination = self.custom / 'selected.mp3'
@@ -369,7 +372,7 @@ class CleanupDestinationTests(unittest.TestCase):
         right.unlink()
         self.assertIsNone(sync.existing_playlist_track(playlist, self.item))
 
-    def test_scoped_external_vbr_cache_requires_youtube_provenance(self):
+    def test_scoped_external_mp3_cache_can_be_reused_without_youtube_provenance(self):
         sync.ensure_tables()
         playlist = {"name": "Single Downloads", "url": "single:test", "output_dir": str(self.custom)}
         path = self.custom / "q0.mp3"
@@ -381,7 +384,7 @@ class CleanupDestinationTests(unittest.TestCase):
         self.assertEqual(sync.existing_playlist_track(playlist, self.item)["path"], path)
         with sync.db() as cx:
             cx.execute("UPDATE events SET audio_source=NULL")
-        self.assertIsNone(sync.existing_playlist_track(playlist, self.item))
+        self.assertEqual(sync.existing_playlist_track(playlist, self.item)["path"], path)
 
     def test_cancel_has_no_metadata_database_or_download_side_effects(self):
         with patch.object(sync, "select_download_folder", return_value=None), patch.object(

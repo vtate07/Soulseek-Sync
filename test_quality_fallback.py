@@ -79,6 +79,7 @@ class QualityFallbackTests(unittest.TestCase):
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     def fake_encoding(self):
+        self.mock("measured_audio_bitrate", return_value=320)
         return self.stack.enter_context(patch.object(sync.subprocess, "run", side_effect=self.encode))
 
     def transfer_runner(self, suffix=".mp3", commands=None):
@@ -87,10 +88,8 @@ class QualityFallbackTests(unittest.TestCase):
                 commands.append(cmd)
             stage = (Path(cmd[cmd.index("-o") + 1]).parent if cmd[0] == "yt-dlp" else
                      Path(cmd[cmd.index("--output-dir") + 1]))
-            name = "youtube" + suffix if cmd[0] == "yt-dlp" else "Artist - Song" + suffix
+            name = "youtube.opus" if cmd[0] == "yt-dlp" else "Artist - Song" + suffix
             (stage / name).write_bytes(b"downloaded staged audio")
-            if cmd[0] == 'yt-dlp':
-                (stage / 'youtube.mp3').write_bytes(b'encoded MP3')
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return runner
 
@@ -129,9 +128,9 @@ class QualityFallbackTests(unittest.TestCase):
         self.assertEqual(result, "success")
         self.assertEqual(out.suffix, ".mp3")
         self.assertEqual(out.read_bytes(), b"encoded MP3")
-        self.assertFalse(src.exists())
+        self.assertTrue(src.exists())
         self.assertEqual([Path(c.args[0]).suffix for c in self.cutoff.call_args_list], [".opus", ".mp3"])
-        self.assertEqual([Path(c.args[0]).suffix for c in self.probe.call_args_list], [".opus", ".mp3"])
+        self.assertEqual({Path(c.args[0]).suffix for c in self.probe.call_args_list}, {".opus", ".mp3"})
         cmd = encoder.call_args.args[0]
         self.assertEqual(cmd[cmd.index("-c:a") + 1], "libmp3lame")
         self.assertEqual(cmd[cmd.index("-b:a") + 1], "320k")
@@ -149,10 +148,8 @@ class QualityFallbackTests(unittest.TestCase):
         self.assertNotIn("/", cmd[cmd.index("-f") + 1])
         self.assertIn("--ignore-config", cmd)
         self.assertIn("--no-playlist", cmd)
-        self.assertIn('-x', cmd)
-        self.assertEqual(cmd[cmd.index('--audio-format') + 1], 'mp3')
-        self.assertEqual(cmd[cmd.index('--audio-quality') + 1], '0')
-        self.assertIn('--keep-video', cmd)
+        self.assertNotIn('-x', cmd)
+        self.assertNotIn('--audio-format', cmd)
         self.assertEqual(Path(cmd[cmd.index('-o') + 1]).name, '%(title)s.%(ext)s')
         self.assertEqual(cmd[-1], self.item["uri"])
         self.assertTrue(any(Path(c.args[0]).name.startswith(".dj-selected-")
@@ -247,7 +244,7 @@ class QualityFallbackTests(unittest.TestCase):
         def metadata(path):
             result = self.metadata(path)
             if Path(path).name.startswith(".dj-selected-"):
-                result["kbps"] = 128
+                result["kbps"] = 400
             return result
 
         self.probe.side_effect = metadata
@@ -418,9 +415,10 @@ class QualityFallbackTests(unittest.TestCase):
             result, out = sync.handle_audio(src, allow_opus=True)
             self.assertEqual(result, "success")
             meta = REAL_PROBE(out)
+            measured = sync.measured_audio_bitrate(src)
         self.assertEqual(meta["codec"], "mp3")
-        self.assertGreaterEqual(meta["kbps"], 315)
-        self.assertFalse(src.exists())
+        self.assertLessEqual(meta["kbps"], float(measured))
+        self.assertTrue(src.exists())
         self.assertEqual([Path(c.args[0]).suffix for c in self.cutoff.call_args_list], [".opus", ".mp3"])
 
 
@@ -474,7 +472,7 @@ class RealCutoffIntegrationTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     status, output = sync.handle_audio(source, cfg={'output_dir': str(root),
                         'keep_lossless_sources': False}, allow_opus=True)
-                    self.assertEqual(source.exists(), cutoff < sync.MIN_CUTOFF_HZ)
+                    self.assertTrue(source.exists())
                     with sync.db() as db:
                         audit = db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 1').fetchone()
                     self.assertIsNone(audit['spectrum_png'])

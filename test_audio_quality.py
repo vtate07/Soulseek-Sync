@@ -286,6 +286,16 @@ class NativeQualityTests(unittest.TestCase):
         self.assertIn('128 kbps MP3', matched['upconversion'])
         self.assertEqual(matched['status'], 'REVIEW')
         self.assertNotIn('upconversion', self.analyze('master.flac'))
+        recoded_path = self.file('wide-320.mp3')
+        recoded = self.analyze('wide-320.mp3')
+        self.assertNotIn('upconversion', recoded)
+        # Previously stored reproduced-encode evidence remains readable.
+        with sync.db() as cx:
+            meta = recoded['metadata']
+            digest = sync.pcm_sha256(recoded_path, 24)
+            cx.execute('INSERT INTO pcm_quality_references VALUES (?, ?, ?, ?, ?)',
+                       (meta['sample_rate'], meta['channels'], recoded['decoded_samples_per_channel'],
+                        f'mp3-320:{digest}', 128))
         recoded = self.analyze('wide-320.mp3')
         self.assertEqual(recoded['status'], 'REVIEW')
         self.assertIn('128 kbps MP3', recoded['upconversion'])
@@ -475,11 +485,11 @@ class NativeQualityTests(unittest.TestCase):
         outlier = next(Path(row['local_file']) for row in rows if row['track'].endswith('Outlier'))
         self.assertEqual(outlier.read_bytes(), self.file('limited-320.mp3').read_bytes())
         self.assertIn('ceiling', sync.published_audio_quality(outlier)['reason'])
-        self.assertEqual(len(calls), 10)
+        self.assertEqual(len(calls), 9)
         self.assertEqual(sync.quality_reviews(), [])
         self.assertFalse(list(sync.DATA.glob('ranked-*')))
         with sync.db() as cx:
-            self.assertEqual(cx.execute("SELECT COUNT(*) FROM events WHERE status='FAKE_QUALITY_SKIPPED'").fetchone()[0], 1)
+            self.assertEqual(cx.execute("SELECT COUNT(*) FROM events WHERE status='FAKE_QUALITY_SKIPPED'").fetchone()[0], 0)
             self.assertEqual(cx.execute('SELECT COUNT(*) FROM published_audio_quality').fetchone()[0], 6)
         priorities = overnight_audio.eligible_tracks(self.cfg)
         self.assertEqual({track['item']['title'] for track in priorities}, {'Lower native', 'Only clipped', 'Outlier', 'Warning'})

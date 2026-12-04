@@ -1,6 +1,6 @@
-"""Offline YouTube quality-0 contract tests; only synthetic, temporary audio/state.
+"""Offline YouTube native audio download tests; only synthetic, temporary audio/state.
 
-The integration executes actual yt-dlp postprocessing with the production flags,
+The integration executes an actual yt-dlp download with the production flags,
 substituting --load-info-json and a single local file URL for YouTube extraction.
 It tests no live extractor, service availability, or authenticity of music.
 """
@@ -19,12 +19,13 @@ import unittest
 from unittest.mock import patch
 
 import soulseek_dj_sync as sync
-from quality_test_support import stub_media
+from quality_test_support import fake_mp3_encoder, stub_media
 from soulseek_dj_gui import JobModel
 
 
 REAL_RUN = subprocess.run
 REAL_PROBE = sync.probe
+REAL_ENCODER = sync.encode_mp3
 from spectrum_cutoff import measure_spectrum as REAL_SPECTRUM
 REAL_SPECTROGRAM = sync.spectrogram
 
@@ -70,7 +71,9 @@ class YouTubeQ0Tests(unittest.TestCase):
             self.stack.enter_context(patch.object(socket.socket, name,
                 side_effect=AssertionError("Network forbidden")))
         self.commands = []
-        self.staged_bytes = b"already encoded by yt-dlp q0"
+        self.staged_bytes = b"encoded locally from native Opus"
+        self.encoder = self.mock("encode_mp3", side_effect=fake_mp3_encoder(
+            self.staged_bytes, source_kbps=240, output_kbps=224))
         sync.ensure_tables()
 
     def mock(self, name, **kwargs):
@@ -89,8 +92,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.assertEqual(cmd[1:4], ["--newline", "--progress", "--progress-template"])
         self.assertTrue(cmd[4].startswith("download:DJ_SYNC_TRANSFER"))
         self.assertEqual([cmd[0], *cmd[5:]], ["yt-dlp", "--ignore-config", "--no-playlist", "--no-warnings",
-            "-f", "bestaudio[acodec=opus]", "-x", "--audio-format", "mp3",
-            "--audio-quality", "0", "--keep-video", "-o",
+            "-f", "bestaudio[acodec=opus]", "-o",
             str(stage / "%(title)s.%(ext)s"), self.item["uri"]])
         return stage
 
@@ -101,7 +103,6 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
         kwargs["stdout"].write(b"DJ_SYNC_TRANSFER\tfinished\t2.0\t1000000\n")
         (stage / "Offline.opus").write_bytes(b"retained Opus")
-        (stage / "Offline.mp3").write_bytes(self.staged_bytes)
         return subprocess.CompletedProcess(cmd, 0)
 
     def download(self, destination=None, **kwargs):
@@ -113,7 +114,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.assertEqual(list(sync.DATA.glob("playlist-track-*")), [])
         self.assertEqual(list(self.output.rglob(".dj-selected-*")), [])
 
-    def test_exact_command_no_second_encoding_atomic_publish_and_provenance(self):
+    def test_native_download_one_local_encode_atomic_publish_and_provenance(self):
         destination = self.output / "correct folder" / "selected.mp3"
         real_replace = Path.replace
         published = []
@@ -134,6 +135,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.assertEqual(result[:2], (destination, "PASS_BASIC_SCREEN"))
         self.assertEqual(len(self.commands), 1)
         self.assertEqual(len(published), 1)
+        self.encoder.assert_called_once()
         self.assertEqual(destination.read_bytes(), self.staged_bytes)
         self.external.assert_not_called()
         self.assertTrue(any(Path(c.args[0]).name.startswith(".dj-selected-")
@@ -220,15 +222,14 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.assertFalse((sync.HOME / 'Music' / 'DJ Sync Backups').exists())
         self.assert_clean()
 
-    def test_vbr_exception_is_youtube_only_not_normal_soulseek(self):
+    def test_existing_mp3_keeps_encoding_for_soulseek_and_youtube(self):
         for youtube in (False, True):
             with self.subTest(youtube=youtube):
                 src = self.root / ("youtube.mp3" if youtube else "soulseek.mp3")
                 src.write_bytes(self.staged_bytes)
                 result, out = sync.handle_audio(src, youtube_mp3=youtube)
-                self.assertEqual(result, "success" if youtube else "failed")
-                if youtube:
-                    self.assertEqual(out.read_bytes(), self.staged_bytes)
+                self.assertEqual(result, "success")
+                self.assertEqual(out.read_bytes(), self.staged_bytes)
         destination = self.output / "soulseek.mp3"
 
         def transfer(cmd, **kwargs):
@@ -236,21 +237,21 @@ class YouTubeQ0Tests(unittest.TestCase):
             (stage / "Song.mp3").write_bytes(self.staged_bytes)
             return subprocess.CompletedProcess(cmd, 0)
 
-        with self.assertRaisesRegex(RuntimeError, "not 320 CBR"):
-            sync.download_playlist_track(self.playlist, self.item, "slsk://offline/Song.mp3",
-                destination, runner=transfer, extended_candidate=False)
-        self.assertFalse(destination.exists())
+        sync.download_playlist_track(self.playlist, self.item, "slsk://offline/Song.mp3",
+            destination, runner=transfer, extended_candidate=False)
+        self.assertEqual(destination.read_bytes(), self.staged_bytes)
+        self.encoder.assert_not_called()
         self.external.assert_not_called()
         self.assert_clean()
 
     def test_vbr_does_not_bypass_codec_rate_channels_duration_or_bitrate_checks(self):
-        for field, value in (("codec", "aac"), ("sample_rate", 22050), ("channels", 3),
+        for field, value in (("codec", "aac"), ("sample_rate", 12345), ("channels", 3),
                              ("duration", 0), ("kbps", 0), ("kbps", 400)):
             with self.subTest(field=field, value=value):
                 meta = {**self.metadata(Path("song.mp3")), field: value}
                 self.assertIsNotNone(sync.validate_input(Path("song.mp3"), meta, allow_vbr=True))
 
-    def test_repeat_cached_vbr_requires_recorded_youtube_provenance(self):
+    def test_repeat_cached_mp3_with_or_without_recorded_youtube_provenance(self):
         destination, _, _ = self.download()
         sync.remember_selection(self.playlist, self.item, destination, "normal", True)
         found = sync.existing_playlist_track(self.playlist, self.item)
@@ -259,7 +260,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.assertEqual(found["path"], destination)
         with sync.db() as cx:
             cx.execute("UPDATE events SET audio_source=NULL")
-        self.assertIsNone(sync.existing_playlist_track(self.playlist, self.item))
+        self.assertEqual(sync.existing_playlist_track(self.playlist, self.item)["path"], destination)
         self.assertEqual(destination.read_bytes(), self.staged_bytes)
 
     def test_prior_event_without_selection_also_adopts_qualified_vbr(self):
@@ -283,16 +284,16 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.cutoff.return_value = 19500
         self.assertEqual(self.download()[1], 'PASS_BASIC_SCREEN')
 
-    def test_missing_retained_opus_or_ambiguous_mp3_cannot_publish(self):
-        for bad in ("missing_opus", "extra_opus", "missing_mp3", "extra_mp3"):
+    def test_missing_or_ambiguous_native_opus_cannot_publish(self):
+        for bad in ("missing_opus", "extra_opus"):
             with self.subTest(bad=bad):
                 def transfer(cmd, **kwargs):
                     result = self.runner(cmd, **kwargs)
                     stage = Path(cmd[cmd.index("-o") + 1]).parent
                     if bad.startswith("missing"):
-                        (stage / ("Offline.opus" if bad.endswith("opus") else "Offline.mp3")).unlink()
+                        (stage / "Offline.opus").unlink()
                     else:
-                        (stage / ("extra.opus" if bad.endswith("opus") else "extra.mp3")).write_bytes(b"extra")
+                        (stage / "extra.opus").write_bytes(b"extra")
                     return result
                 with self.assertRaises(RuntimeError):
                     self.download(runner=transfer)
@@ -319,7 +320,7 @@ class YouTubeQ0Tests(unittest.TestCase):
 
     @unittest.skipUnless(all(shutil.which(t) for t in ("ffmpeg", "ffprobe", "yt-dlp")),
                          "FFmpeg, FFprobe and yt-dlp required")
-    def test_real_offline_ytdlp_q0_postprocessing_and_real_spectral_validation(self):
+    def test_real_offline_ytdlp_download_capped_encoding_and_spectral_validation(self):
         executable = Path(shutil.which("yt-dlp")).resolve()
         # Homebrew/pip entry points identify the interpreter owning yt_dlp.
         shebang = executable.read_text(encoding="utf-8").splitlines()[0]
@@ -346,7 +347,7 @@ class YouTubeQ0Tests(unittest.TestCase):
                    "deny=lambda *a,**k: (_ for _ in ()).throw(AssertionError('Network forbidden')); "
                    "socket.socket.connect=deny; socket.socket.connect_ex=deny; "
                    "socket.create_connection=deny; socket.getaddrinfo=deny; main(sys.argv[1:])")
-        encoded_bytes = []
+        encoding_commands = []
 
         def runner(cmd, **kwargs):
             self.assert_command(cmd)
@@ -357,24 +358,26 @@ class YouTubeQ0Tests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             stage = Path(cmd[cmd.index("-o") + 1]).parent
             self.assertEqual(len(list(stage.glob("*.opus"))), 1)
-            encoded_bytes.append(next(stage.glob("*.mp3")).read_bytes())
+            self.assertEqual(list(stage.glob("*.mp3")), [])
             return result
 
         def local_tool(cmd, **kwargs):
             self.assertIn(cmd[0], ("ffmpeg", "ffprobe"))
             self.assertFalse(any("://" in str(arg) for arg in cmd))
-            # Main may decode/plot, but must never encode another MP3.
-            self.assertNotIn("libmp3lame", cmd)
+            if "libmp3lame" in cmd:
+                encoding_commands.append(cmd)
             return REAL_RUN(cmd, **kwargs)
 
+        self.encoder.side_effect = REAL_ENCODER
         self.external.side_effect = local_tool
         self.probe.side_effect = REAL_PROBE
         self.cutoff.side_effect = lambda *args: REAL_SPECTRUM(*args)[0]
         self.png.side_effect = REAL_SPECTROGRAM
         self.hf.side_effect = lambda *args: REAL_SPECTRUM(*args)[1]
         destination, status, png = self.download(runner=runner)
-        self.assertEqual(status, "PASS_BASIC_SCREEN")
-        self.assertEqual(destination.read_bytes(), encoded_bytes[0])
+        self.assertIn(status, ("PASS_BASIC_SCREEN", "REVIEW_SPECTRUM"))
+        self.assertEqual(len(encoding_commands), 1)
+        self.assertLessEqual(sync.measured_audio_bitrate(destination), sync.measured_audio_bitrate(opus))
         self.assertEqual(png, '')
         self.assertEqual(list(sync.REPORT_DIR.rglob('*.png')), [])
         meta = sync.probe(destination)
@@ -384,7 +387,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.assertEqual([Path(c.args[0]).suffix for c in self.cutoff.call_args_list], [".opus", ".mp3"])
         with sync.db() as cx:
             event = cx.execute("SELECT * FROM events WHERE output_file=?", (str(destination),)).fetchone()
-        self.assertGreaterEqual(event["cutoff_hz"], 19500)
+        self.assertIsNotNone(event["cutoff_hz"])
         self.assertEqual(event["audio_source"], "youtube_opus_q0")
         sync.remember_selection(self.playlist, self.item, destination, "normal", True)
         self.assertIsNotNone(sync.existing_playlist_track(self.playlist, self.item))

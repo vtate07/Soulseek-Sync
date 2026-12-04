@@ -1,8 +1,19 @@
 """Media doubles for orchestration tests that supply placeholder audio bytes."""
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import audio_quality
 import soulseek_dj_sync
+
+
+def fake_mp3_encoder(payload, *, source_kbps=320, output_kbps=320):
+    """Stand in for the shared encoder in orchestration tests using fake bytes."""
+    def encode(source, destination, **kwargs):
+        codec = soulseek_dj_sync.probe(source)['codec']
+        Path(destination).write_bytes(payload)
+        return dict(source_codec=codec, source_kbps=source_kbps, mp3_kbps=output_kbps,
+                    mode='lossless source' if soulseek_dj_sync.is_lossless_codec(codec) else 'lossy source')
+    return encode
 
 
 def stub_media(stack, *, cutoff=20000, high_band=-10):

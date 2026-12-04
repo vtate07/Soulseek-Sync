@@ -433,7 +433,7 @@ class Application:
         artwork.configure(menu=library_menu)
         artwork.pack(side='left', padx=(10, 0))
         self.controls.append(artwork)
-        convert = ttk.Button(table_actions, text='Convert All FLAC to MP3', command=self.convert_all_flac)
+        convert = ttk.Button(table_actions, text='Convert FLAC and M4A to MP3', command=self.convert_all_flac)
         convert.pack(side='left', padx=(10, 0))
         self.controls.append(convert)
         self.log = tk.Text(frame, height=9, state="disabled", wrap="word")
@@ -865,12 +865,12 @@ class Application:
             return
         tk, ttk = self.tk, self.ttk
         window = self.flac_window = tk.Toplevel(self.root)
-        window.title('Convert All FLAC to MP3')
+        window.title('Convert FLAC and M4A to MP3')
         window.geometry('900x480')
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill='both', expand=True)
         ttk.Label(frame, text=folder, wraplength=850).pack(anchor='w')
-        ttk.Label(frame, text='Saves 320 kbps MP3s beside the FLACs in this folder and its subfolders.',
+        ttk.Label(frame, text='Saves verified MP3s beside FLAC and M4A sources. Lossy sources keep their bitrate limit.',
                   wraplength=850).pack(anchor='w', pady=4)
         delete_sources = tk.BooleanVar(value=False)
         delete_option = ttk.Checkbutton(frame, text='Permanently delete each FLAC after successful conversion',
@@ -881,7 +881,7 @@ class Application:
         table = ttk.Frame(frame)
         table.pack(fill='both', expand=True)
         tree = ttk.Treeview(table, columns=('file', 'status', 'detail'), show='headings')
-        for key, heading, width in (('file', 'FLAC file', 340), ('status', 'Status', 80),
+        for key, heading, width in (('file', 'Source file', 340), ('status', 'Status', 80),
                                     ('detail', 'Details', 440)):
             tree.heading(key, text=heading)
             tree.column(key, width=width, stretch=key == 'detail')

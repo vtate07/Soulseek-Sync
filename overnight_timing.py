@@ -174,4 +174,4 @@ def encode_corrected(source, target, original, source_meta, timing):
     elif offset_samples < 0:
         filters.append(f'adelay={-offset_samples}S:all=1')
     filters += [f'apad=whole_len={frames}', f'atrim=end_sample={frames}']
-    sync.encode_mp3(source, target, sample_rate=original['sample_rate'], audio_filter=','.join(filters))
+    return sync.encode_mp3(source, target, sample_rate=original['sample_rate'], audio_filter=','.join(filters))

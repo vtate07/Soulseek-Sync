@@ -428,6 +428,11 @@ def assess(evidence, *, policy_error=None, expected_duration=None, preset=None):
     return result('PASS', [], [f'Decoded {decoded:.2f}s cleanly. Encoding history unverified.'], evidence)
 
 
+def is_lossless_codec(codec):
+    return codec in ('flac', 'alac', 'ape') or bool(
+        re.fullmatch(r'pcm_[suf](?:8|16|24|32|64)(?:le|be)?(?:_planar)?', codec))
+
+
 def compare_quality(original, candidate, *, source=None):
     """Assess improvement using the deliverable and, when known, its source."""
     source = candidate if source is None else source
@@ -457,7 +462,7 @@ def compare_quality(original, candidate, *, source=None):
     source_extent = source.get('cutoff_hz') or 0
     source_band = source.get('high_band_db')
     credible_lossless = (
-        (source_meta.get('codec') == 'flac' or source_meta.get('codec', '').startswith('pcm_'))
+        is_lossless_codec(source_meta.get('codec') or '')
         and not source.get('spectral_ceiling') and source_extent >= DEFAULT_CUTOFF_HZ
         and source_band is not None and source_band > WEAK_HIGH_BAND_DB
     )

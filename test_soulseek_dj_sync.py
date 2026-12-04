@@ -78,18 +78,24 @@ class BulkFlacConversionTests(unittest.TestCase):
 
             def probe(path):
                 if path in (first, bad):
-                    return {'codec': 'flac', 'sample_rate': 96000, 'duration': 10}
-                return {'codec': 'mp3', 'kbps': 320, 'duration': 10.05}
+                    return {'codec': 'flac', 'sample_rate': 96000, 'duration': 10, 'kbps': 900, 'channels': 2}
+                return {'codec': 'mp3', 'kbps': 320, 'duration': 10.05, 'sample_rate': 48000, 'channels': 2}
 
-            def encode(source, destination, *, sample_rate):
+            def encode(source, destination):
                 if source == bad:
                     destination.write_bytes(b'incomplete')
                     raise RuntimeError('Encoding failed')
-                self.assertEqual((source, sample_rate), (first, 48000))
+                self.assertEqual(source, first)
                 destination.write_bytes(b'converted')
 
+            def analyze(source):
+                return dict(status='PASS', decoded_duration=10, metadata=probe(source))
+
             with patch.object(sync, 'need_tools'), patch.object(sync, 'probe', side_effect=probe), \
-                    patch.object(sync, 'encode_mp3', side_effect=encode):
+                    patch.object(sync, 'encode_mp3', side_effect=encode), patch.object(sync, 'record'), \
+                    patch.object(sync, 'analyze_audio', side_effect=analyze), \
+                    patch.object(sync.audio_quality, 'decode', return_value={
+                        'decode_completed': True, 'decode_error': '', 'decoded_duration': 10}):
                 outcomes = {path: state for path, state, _ in sync.convert_library_flac(root)}
             self.assertEqual(outcomes, {bad: 'Failed', conflict: 'Skipped', first: 'Converted'})
             self.assertEqual(first.with_suffix('.mp3').read_bytes(), b'converted')
@@ -109,8 +115,8 @@ class BulkFlacConversionTests(unittest.TestCase):
 
             def probe(path):
                 if path.suffix == '.flac':
-                    return {'codec': 'flac', 'sample_rate': 44100, 'duration': 10}
-                return {'codec': 'mp3', 'kbps': 320, 'duration': 10.05}
+                    return {'codec': 'flac', 'sample_rate': 44100, 'duration': 10, 'kbps': 900, 'channels': 2}
+                return {'codec': 'mp3', 'kbps': 320, 'duration': 10.05, 'sample_rate': 48000, 'channels': 2}
 
             def encode(source, destination, **_):
                 destination.write_bytes(source.stem.encode())
@@ -122,8 +128,12 @@ class BulkFlacConversionTests(unittest.TestCase):
                 return {'decode_completed': not failed, 'decode_error': 'Corrupt' if failed else '',
                         'decoded_duration': 10}
 
+            def analyze(source):
+                return dict(status='PASS', decoded_duration=10, metadata=probe(source))
+
             with patch.object(sync, 'need_tools'), patch.object(sync, 'probe', side_effect=probe), \
-                    patch.object(sync, 'encode_mp3', side_effect=encode), \
+                    patch.object(sync, 'encode_mp3', side_effect=encode), patch.object(sync, 'record'), \
+                    patch.object(sync, 'analyze_audio', side_effect=analyze), \
                     patch.object(sync.audio_quality, 'decode', side_effect=decode):
                 outcomes = {path: (state, detail) for path, state, detail in
                             sync.convert_library_flac(root, delete_sources=True)}
@@ -149,7 +159,7 @@ class MemorySafetyTests(unittest.TestCase):
     def test_playlist_limits_all_worker_pools(self):
         with patch.object(sync, "need_tools"), patch.object(sync, "find_sockseek", return_value="sockseek"), \
                 patch.object(sync, "config_load", return_value={"output_dir": str(self.root)}), \
-                patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
+                patch.object(sync, "run_command", return_value=subprocess.CompletedProcess([], 0)) as run, \
                 contextlib.redirect_stdout(io.StringIO()):
             sync.sockseek_run("Artist - Title", single=True, defer_reports=True)
         cmd = run.call_args.args[0]
@@ -345,16 +355,16 @@ class PlaylistWorkflowTests(unittest.TestCase):
     def test_legacy_download_and_shared_search_use_separate_format_filters(self):
         with patch.object(sync, "need_tools"), patch.object(sync, "find_sockseek", return_value="sockseek"), \
                 patch.object(sync, "config_load", return_value=self.cfg), \
-                patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
+                patch.object(sync, "run_command", return_value=subprocess.CompletedProcess([], 0)) as run, \
                 contextlib.redirect_stdout(io.StringIO()):
             sync.sockseek_run("Artist - Title", single=True, defer_reports=True)
             search = sync.search_args({}, source="Artist - Title Extended")
         cmd = run.call_args.args[0]
-        self.assertEqual(cmd[cmd.index("--pref-format") + 1], "mp3")
+        self.assertEqual(cmd[cmd.index("--pref-format") + 1], "flac,mp3,m4a")
         self.assertEqual(search[search.index("--pref-format") + 1], sync.SOULSEEK_FORMATS)
-        self.assertEqual(cmd[cmd.index("--format") + 1], "mp3,flac,wav")
-        self.assertEqual(cmd[cmd.index("--min-bitrate") + 1], "320")
-        self.assertIn("aiff", search[search.index("--format") + 1].split(","))
+        self.assertEqual(cmd[cmd.index("--format") + 1], sync.SOULSEEK_FORMATS)
+        self.assertEqual(cmd[cmd.index("--min-bitrate") + 1], "0")
+        self.assertEqual(search[search.index("--format") + 1], sync.SOULSEEK_FORMATS)
         self.assertEqual(search[search.index("--min-bitrate") + 1], "0")
 
     def test_preview_and_transient_failures_do_not_block_real_upgrade(self):

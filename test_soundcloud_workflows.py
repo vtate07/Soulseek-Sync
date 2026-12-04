@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import soulseek_dj_sync as sync
-from quality_test_support import stub_media
+from quality_test_support import fake_mp3_encoder, stub_media
 
 
 class SoundCloudWorkflowTests(unittest.TestCase):
@@ -78,7 +78,9 @@ class SoundCloudWorkflowTests(unittest.TestCase):
                 side_effect=AssertionError("Network forbidden")))
         self.commands = []
         self.images = []
-        self.audio_bytes = b"synthetic yt-dlp q0 output, already encoded"
+        self.audio_bytes = b"synthetic prepared MP3"
+        self.encoder = self.mock("encode_mp3", side_effect=fake_mp3_encoder(
+            self.audio_bytes, source_kbps=240, output_kbps=224))
         sync.ensure_tables()
 
     def mock(self, name, **kwargs):
@@ -88,7 +90,7 @@ class SoundCloudWorkflowTests(unittest.TestCase):
     def metadata(path):
         codec = {".opus": "opus", ".ogg": "opus", ".m4a": "aac", ".aac": "aac",
                  ".flac": "flac", ".wav": "pcm_s16le"}.get(Path(path).suffix.lower(), "mp3")
-        return {"codec": codec, "kbps": 240, "sample_rate": 48000,
+        return {"codec": codec, "kbps": 240, "container": "mov,mp4,m4a", "sample_rate": 48000,
                 "bit_depth": 16, "channels": 2, "duration": 200}
 
     def image_writer(self, path, label, *, output_dir=None):
@@ -109,16 +111,15 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         self.assertEqual(kwargs["timeout"], 900)
         self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
         kwargs["stdout"].write(b"DJ_SYNC_TRANSFER\tfinished\t2.5\t1000000\n")
-        for flag in ("--ignore-config", "--no-playlist", "-x", "--keep-video", "--progress-template"):
+        for flag in ("--ignore-config", "--no-playlist", "--progress-template"):
             self.assertIn(flag, cmd)
-        self.assertEqual(cmd[cmd.index("--audio-format") + 1], "mp3")
-        self.assertEqual(cmd[cmd.index("--audio-quality") + 1], "0")
-        self.assertEqual(cmd[cmd.index("-f") + 1], "bestaudio/best")
+        self.assertNotIn("-x", cmd)
+        self.assertNotIn("--audio-format", cmd)
+        self.assertEqual(cmd[cmd.index("-f") + 1], sync.SOUNDCLOUD_AUDIO_FORMAT)
         self.assertNotIn("bestaudio[acodec=opus]", cmd)
         stage = Path(cmd[cmd.index("-o") + 1]).parent
         self.assertEqual(stage.parent, sync.DATA)
         (stage / "Offline.m4a").write_bytes(b"retained AAC input")
-        (stage / "Offline.mp3").write_bytes(self.audio_bytes)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     def download(self, *, runner=None, destination=None):
@@ -222,7 +223,7 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         other = sync.destination_playlist({**self.playlist, "url": self.youtube["url"]}, self.target_b)
         self.assertNotEqual(b["_selection_key"], other["_selection_key"])
 
-    def test_soundcloud_best_q0_checks_retained_aac_and_mp3_without_reencoding(self):
+    def test_soundcloud_checks_aac_and_prepares_mp3_with_one_encode(self):
         events = self.mock("emit_event")
         destination, status, png = self.download()
         self.assertEqual(status, "PASS_BASIC_SCREEN")
@@ -260,7 +261,6 @@ class SoundCloudWorkflowTests(unittest.TestCase):
                 def runner(cmd, **kwargs):
                     stage = Path(cmd[cmd.index("-o") + 1]).parent
                     (stage / ("Original" + suffix)).write_bytes(b"retained source")
-                    (stage / "Original.mp3").write_bytes(self.audio_bytes)
                     return subprocess.CompletedProcess(cmd, 0)
 
                 destination, status, _ = self.download(runner=runner)
@@ -304,21 +304,20 @@ class SoundCloudWorkflowTests(unittest.TestCase):
                 self.assertEqual(list(self.target_b.iterdir()), [])
                 self.assert_clean()
 
-    def test_vbr_exception_requires_explicit_fallback_provenance_socket_stays_strict(self):
+    def test_native_mp3_without_fallback_provenance_is_preserved(self):
         for provenance in (None, "soundcloud_best_q0"):
             with self.subTest(provenance=provenance):
                 src = self.root / "vbr.mp3"
                 src.write_bytes(self.audio_bytes)
                 status, output = sync.handle_audio(src, fallback_source=provenance)
-                self.assertEqual(status, "success" if provenance else "failed")
-                if provenance:
-                    self.assertEqual(output.read_bytes(), self.audio_bytes)
-                    with sync.db() as cx:
-                        event = cx.execute("SELECT audio_source FROM events ORDER BY id DESC LIMIT 1").fetchone()
-                    self.assertEqual(event[0], provenance)
+                self.assertEqual(status, "success")
+                self.assertEqual(output.read_bytes(), self.audio_bytes)
+                with sync.db() as cx:
+                    event = cx.execute("SELECT audio_source FROM events ORDER BY id DESC LIMIT 1").fetchone()
+                self.assertEqual(event[0], provenance)
         self.external.assert_not_called()
 
-    def test_cached_vbr_requires_soundcloud_or_youtube_provenance(self):
+    def test_valid_cached_mp3_is_reused_without_fallback_provenance(self):
         playlist = sync.destination_playlist(self.playlist, self.target_b)
         path = self.verified_file(playlist)
         sync.remember_selection(playlist, self.item, path, "normal", True)
@@ -332,7 +331,8 @@ class SoundCloudWorkflowTests(unittest.TestCase):
                     self.assertEqual(found["path"], path)
                     self.assertEqual(found["quality"], "PASS_BASIC_SCREEN")
                 else:
-                    self.assertIsNone(found)
+                    self.assertEqual(found["path"], path)
+                    self.assertEqual(found["quality"], "REVIEW_SPECTRUM")
 
     def test_history_matches_media_id_and_exact_destination_not_youtube_collision(self):
         playlist = sync.destination_playlist(self.playlist, self.target_b)

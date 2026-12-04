@@ -63,7 +63,7 @@ class SoundCloudLocalConversionTests(unittest.TestCase):
                     info.write_text(json.dumps(metadata), encoding='utf-8')
                     retained = []
                     def local_runner(cmd, **kwargs):
-                        self.assertEqual(cmd[cmd.index('-f') + 1], 'bestaudio/best')
+                        self.assertEqual(cmd[cmd.index('-f') + 1], sync.SOUNDCLOUD_AUDIO_FORMAT)
                         args = cmd[1:-1] + ['--no-cache-dir', '--enable-file-urls', '--load-info-json', str(info)]
                         result = REAL_RUN([interpreter, '-B', '-c', guard] + args,
                                           capture_output=True, text=True, timeout=60)

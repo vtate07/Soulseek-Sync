@@ -209,7 +209,8 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
     source.with_suffix('.mp3').unlink(missing_ok=True)
     shutil.copy2(incoming, source)
     item = track['item']
-    result, staged = sync.handle_audio(source, cfg={**cfg, 'keep_lossless_sources': True},
+    measurements = [quality]
+    result, staged = sync.handle_audio(source, measurements=measurements, cfg={**cfg, 'keep_lossless_sources': True},
                                       item_name='Overnight staging', artist=item['artist'],
                                       title=item['title'], uri=item['uri'],
                                       credits_json=sync.credits_payload(item), media_id=item.get('media_id'), analysis=quality)
@@ -224,6 +225,8 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
         raise ValueError(replacement['reason'])
     original_meta = {**original, 'duration': baseline.get('decoded_duration') or original['duration'],
                      'cutoff_hz': baseline.get('cutoff_hz')}
+    if measurements[-1].get('encoding'):
+        replacement['encoding'] = measurements[-1]['encoding']
     replacement_meta = measured_metadata(replacement)
     quality_level, quality_reason = sync.audio_quality.compare_quality(baseline, replacement, source=quality)
     improved_quality = quality_level in ('Strong improvement', 'Likely improvement')
@@ -289,7 +292,7 @@ def measured_metadata(analysis):
 def quality_evidence(analysis):
     fields = ('status', 'reason', 'codes', 'severity', 'preset', 'cutoff_hz', 'spectral_ceiling', 'ceiling_segments',
               'high_band_db', 'channel_peaks', 'decode_error', 'decoded_duration', 'upconversion',
-              'transfer_size_verified')
+              'transfer_size_verified', 'encoding')
     return {key: analysis[key] for key in fields if key in analysis}
 
 
@@ -311,10 +314,10 @@ def verify_correction(original, original_meta, source, quality, baseline, staged
     corrected = work / 'candidate-timing.mp3'
     try:
         if correction.get('correction_possible'):
-            timing.encode_corrected(source, corrected, original_meta, source_meta, correction)
+            encoding = timing.encode_corrected(source, corrected, original_meta, source_meta, correction)
         else:
-            sync.encode_mp3(source, corrected, sample_rate=original_meta['sample_rate'])
-        analysis = sync.analyze_audio(corrected, policy='soulseek_candidate', preset=preset,
+            encoding = sync.encode_mp3(source, corrected, sample_rate=original_meta['sample_rate'])
+        analysis = sync.analyze_audio(corrected, policy='extracted', preset=preset,
                                       expected_duration=original_meta['duration'])
         assessment, reason = sync.audio_quality.compare_quality(baseline, analysis, source=quality)
         if assessment not in ('Strong improvement', 'Likely improvement'):
@@ -322,6 +325,8 @@ def verify_correction(original, original_meta, source, quality, baseline, staged
         verified = timing.compare(original, corrected, original_meta, measured_metadata(analysis), search_offset=False)
         if verified['status'] != 'Verified compatible':
             raise ValueError(verified['reason'])
+        if encoding:
+            analysis['encoding'] = encoding
         return corrected, analysis, {**verified, 'applied_offset': correction['offset'],
                                      'original_staged': str(staged)}
     except (OSError, ValueError, RuntimeError, TimeoutExpired) as exc:

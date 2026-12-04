@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import soulseek_dj_sync as sync
-from quality_test_support import stub_media
+from quality_test_support import fake_mp3_encoder, stub_media
 
 
 class PeerReviewTests(unittest.TestCase):
@@ -45,6 +45,7 @@ class PeerReviewTests(unittest.TestCase):
         self.mock("need_tools")
         self.mock("pace_search")
         self.probe = self.mock("probe", side_effect=self.metadata)
+        self.mock("encode_mp3", side_effect=fake_mp3_encoder(b"prepared fallback mp3"))
         self.cutoff, self.hf = stub_media(self.stack, cutoff=19500)
         self.external = self.stack.enter_context(patch.object(subprocess, "run",
             side_effect=AssertionError("Real subprocess forbidden")))
@@ -93,7 +94,6 @@ class PeerReviewTests(unittest.TestCase):
         if cmd[0] == "yt-dlp":
             stage = Path(cmd[cmd.index("-o") + 1]).parent
             (stage / "youtube.opus").write_bytes(b"retained opus")
-            (stage / "youtube.mp3").write_bytes(b"quality zero mp3")
         else:
             stage = Path(cmd[cmd.index("--output-dir") + 1])
             (stage / self.candidate().filename).write_bytes(b"peer audio")

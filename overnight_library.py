@@ -74,12 +74,15 @@ def preserve_tags(original, replacement, prepared, *, allow_vbr=False):
     old_start, old_end = tag_bounds(original)
     new_start, new_end = tag_bounds(replacement)
     with original.open('rb') as old, replacement.open('rb') as new, prepared.open('wb') as out:
-        copy_range(old, out, 0, old_start)
+        if old_start:
+            copy_range(old, out, 0, old_start)
+        else:
+            copy_range(new, out, 0, new_start)
         copy_range(new, out, new_start, new_end)
         copy_range(old, out, old_end, original.stat().st_size)
         out.flush()
         os.fsync(out.fileno())
-    error = sync.validate_input(prepared, sync.probe(prepared), allow_vbr=allow_vbr)
+    error = sync.validate_input(prepared, sync.probe(prepared), allow_vbr=True)
     if error:
         raise ValueError(error)
 
@@ -107,6 +110,20 @@ def atomic_copy(source, target, *, mode_source=None, expected=None):
         pending.unlink(missing_ok=True)
 
 
+def verify_legacy_encoding(verified, staged):
+    evidence = verified.get('quality_comparison', {}).get('replacement', {})
+    candidate = verified.get('candidate', {})
+    codec = candidate.get('codec')
+    if evidence.get('encoding') or not codec or sync.is_lossless_codec(codec):
+        return
+    if codec == 'mp3' and staged.name == 'candidate.mp3':
+        return
+    sources = [path for path in staged.parent.glob('candidate.*') if path != staged and not path.is_symlink()]
+    if len(sources) != 1 or digest(staged) != verified['staged_hash']:
+        raise ValueError('Cannot verify the original lossy source for this staged upgrade')
+    sync.verify_retained_conversion(sources[0], staged)
+
+
 def apply(track, checkpoint):
     original = Path(track['path'])
     verified = track['verified']
@@ -120,10 +137,12 @@ def apply(track, checkpoint):
     backup = staged.parent / 'original-backup.mp3'
     if original.resolve() != original:
         raise ValueError('Library path changed since verification')
-    if 'after_hash' not in action:
+    resuming = 'after_hash' in action
+    if not resuming:
         sync.check_review_destination(original, track['fingerprint'])
         if digest(original) != verified['original_hash'] or digest(staged) != verified['staged_hash']:
             raise ValueError('Original or staged audio changed since verification')
+        verify_legacy_encoding(verified, staged)
         preserve_tags(original, staged, prepared)
         if action.get('automatic') or track.get('manual_request'):
             safe, reason = alignment(original, prepared, verified['original'], sync.probe(prepared), prepared.parent)
@@ -147,6 +166,8 @@ def apply(track, checkpoint):
             raise ValueError('Library file or prepared replacement changed since approval')
         if digest(backup) != verified['original_hash']:
             raise ValueError('Original backup is missing or changed')
+        if resuming:
+            verify_legacy_encoding(verified, staged)
         atomic_copy(prepared, original, mode_source=original, expected=current)
     _record(track, action, replacing=True)
     track.update(status='upgraded', reason='Applied verified same-path MP3; original backup retained',
@@ -180,12 +201,15 @@ def _record(track, action, *, replacing):
     current = sync.fingerprint(original)
     item, verified = track['item'], track['verified']
     reason = ('Overnight quality upgrade' if replacing else 'Overnight rollback') + ' ' + action['token']
+    encoding = verified.get('quality_comparison', {}).get('replacement', {}).get('encoding')
+    if replacing and encoding:
+        reason += '. ' + sync.encoding_description(encoding)
     sync.ensure_tables()
     with sync.db() as db:
         db.execute('BEGIN IMMEDIATE')
         if not db.execute('SELECT 1 FROM events WHERE output_file=? AND reason=?',
                           (str(original), reason)).fetchone():
-            meta = verified['replacement' if replacing else 'original']
+            meta = verified.get('candidate', verified['replacement']) if replacing else verified['original']
             from overnight_audio import UPGRADE, YOUTUBE
             status = 'PASS_BASIC_SCREEN'
             source = UPGRADE if replacing else YOUTUBE
@@ -200,7 +224,8 @@ def _record(track, action, *, replacing):
                         source_artist=item['artist'], source_title=item['title'], source_ref=item['uri'],
                         media_id=item.get('media_id'), credits_json=sync.credits_payload(item),
                         status=status, reason=reason, input_codec=meta['codec'],
-                        input_bitrate=round(meta['kbps']), cutoff_hz=meta['cutoff_hz'],
+                        input_bitrate=round(encoding['source_kbps'] if replacing and encoding else meta['kbps']),
+                        cutoff_hz=verified['replacement' if replacing else 'original']['cutoff_hz'],
                         audio_source=source,
                         **(verified.get('timing', {}) if replacing else {}))
             db.execute('UPDATE playlist_selections SET fingerprint=? WHERE output_file=? AND fingerprint=?',

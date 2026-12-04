@@ -394,7 +394,7 @@ class CreditSearchTests(unittest.TestCase):
             with sync.db() as db:
                 self.assertEqual(db.execute("SELECT checked_at FROM playlist_selections WHERE selection='normal'").fetchone()[0], 'new')
 
-    def test_library_credit_recovery_supports_only_provenance_verified_youtube_vbr(self):
+    def test_library_credit_recovery_keeps_playable_mp3_and_uses_available_provenance(self):
         path = self.output / 'vbr.mp3'
         path.write_bytes(b'previously accepted YouTube audio')
         self.stack.enter_context(patch.object(sync, 'probe', return_value={**self.metadata, 'kbps': 240}))
@@ -406,9 +406,11 @@ class CreditSearchTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]['artists'], self.item['artists'])
         self.assertEqual(entries[0]['featured_artists'], self.item['featured_artists'])
-        # A later quality record without provenance must not inherit an old exception.
         sync.record(output_file=str(path), status='PASS_BASIC_SCREEN')
-        self.assertEqual(sync.library_entries(self.output), [])
+        entry, = sync.library_entries(self.output)
+        self.assertEqual(entry['path'], path)
+        self.assertEqual(entry['title'], 'vbr')
+        self.assertNotIn('artists', entry)
 
 
 if __name__ == "__main__":
