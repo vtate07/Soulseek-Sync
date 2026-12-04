@@ -114,17 +114,69 @@ def verify_legacy_encoding(verified, staged):
     evidence = verified.get('quality_comparison', {}).get('replacement', {})
     candidate = verified.get('candidate', {})
     codec = candidate.get('codec')
-    if evidence.get('encoding') or not codec or sync.is_lossless_codec(codec):
+    if not codec or sync.is_lossless_codec(codec):
+        return
+    if evidence.get('encoding'):
+        if evidence['encoding']['source_kbps'] < 319.9:
+            raise ValueError('The staged lossy source is below the 320 kbps Soulseek minimum.')
         return
     if codec == 'mp3' and staged.name == 'candidate.mp3':
+        sync.verify_soulseek_source(staged, {'metadata': sync.probe(staged)})
         return
     sources = [path for path in staged.parent.glob('candidate.*') if path != staged and not path.is_symlink()]
     if len(sources) != 1 or digest(staged) != verified['staged_hash']:
         raise ValueError('Cannot verify the original lossy source for this staged upgrade')
-    sync.verify_retained_conversion(sources[0], staged)
+    source = sources[0]
+    sync.verify_soulseek_source(source, {'metadata': sync.probe(source)})
+    sync.verify_retained_conversion(source, staged)
+
+
+def approval_blocker(track):
+    verified = track.get('verified') or {}
+    if track.get('status') != 'review':
+        return 'Select a staged candidate in Review.'
+    candidate = verified.get('candidate', {})
+    rate = candidate.get('kbps')
+    if rate and candidate.get('codec') in ('mp3', 'aac') and rate < 319.9:
+        return 'The staged source is below the 320 kbps Soulseek minimum.'
+    if verified.get('applicable') is not True or verified.get('aligned') is not True:
+        return (verified.get('approval_blocker') or verified.get('alignment') or
+                'Search again to verify the quality and timing of this candidate.')
+    staged = verified.get('staged')
+    if not staged or not Path(staged).is_file():
+        return 'The staged MP3 is missing. Search again to refresh the comparison.'
+    return ''
+
+
+def save_alternate(track, destination):
+    verified = track['verified']
+    if not verified.get('alternate'):
+        raise ValueError('A credible, intact alternate is required.')
+    if not destination:
+        raise ValueError('Choose a destination for the alternate.')
+    target = Path(destination).expanduser()
+    if target.suffix.casefold() != '.mp3' or target.parent.resolve() != target.parent:
+        raise ValueError('Choose an MP3 destination in an existing folder.')
+    staged = Path(verified['staged'])
+    with tempfile.NamedTemporaryFile(prefix='.dj-alternate-', suffix='.mp3', dir=target.parent, delete=False) as f:
+        pending = Path(f.name)
+    try:
+        shutil.copyfile(staged, pending)
+        if digest(pending) != verified['staged_hash'] or staged.is_symlink():
+            raise ValueError('The staged alternate changed. Search again.')
+        verify_legacy_encoding(verified, staged)
+        sync.publish_new_download(pending, target)
+    finally:
+        pending.unlink(missing_ok=True)
+    return target
 
 
 def apply(track, checkpoint):
+    action = track.get('action') or {}
+    if action.get('manual_approval') is not True or action.get('automatic'):
+        raise ValueError('Apply Upgrade requires explicit manual approval.')
+    if blocker := approval_blocker(track):
+        raise ValueError(blocker)
     original = Path(track['path'])
     verified = track['verified']
     if verified.get('improved') is False:
@@ -132,7 +184,6 @@ def apply(track, checkpoint):
     if original.suffix.lower() != '.mp3' or verified.get('applicable') is False:
         raise ValueError(verified.get('alignment') or 'A compatible same-path MP3 replacement is unavailable')
     staged = Path(verified['staged'])
-    action = track['action']
     prepared = staged.parent / 'publication.mp3'
     backup = staged.parent / 'original-backup.mp3'
     if original.resolve() != original:
@@ -144,16 +195,14 @@ def apply(track, checkpoint):
             raise ValueError('Original or staged audio changed since verification')
         verify_legacy_encoding(verified, staged)
         preserve_tags(original, staged, prepared)
-        if action.get('automatic') or track.get('manual_request'):
-            safe, reason = alignment(original, prepared, verified['original'], sync.probe(prepared), prepared.parent)
-            if not safe:
-                track.update(reason=reason)
-                if track.get('manual_request'):
-                    verified.update(applicable=False, alignment=reason)
-                track.pop('action')
-                checkpoint()
-                prepared.unlink(missing_ok=True)
-                return
+        safe, reason = alignment(original, prepared, verified['original'], sync.probe(prepared), prepared.parent)
+        if not safe:
+            track.update(reason=reason)
+            verified.update(applicable=False, alignment=reason, approval_blocker=reason)
+            track.pop('action')
+            checkpoint()
+            prepared.unlink(missing_ok=True)
+            return
         if not backup.exists():
             atomic_copy(original, backup)
         if digest(backup) != verified['original_hash']:

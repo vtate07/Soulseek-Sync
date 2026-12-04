@@ -279,7 +279,9 @@ class OvernightTests(unittest.TestCase):
         def verifier(track, share, *args):
             if share.username == 'peer':
                 raise sync.AudioIntegrityFailure('Truncated audio')
-            return {'quality': 'Passed', 'staged': str(self.root / 'verified.mp3')}
+            return {'quality': 'Passed', 'staged': str(self.root / 'verified.mp3'), 'applicable': True,
+                    'aligned': True, 'candidate': {'codec': 'flac'},
+                    'alignment': 'Better quality found — ready for approval'}
 
         scheduler = self.start(verifier=verifier)
         track, _ = self.transfer(scheduler)
@@ -298,6 +300,35 @@ class OvernightTests(unittest.TestCase):
             self.tick(scheduler)
         self.assertEqual(track['status'], 'review')
         self.assertEqual([a['result'] for a in track['attempts']], ['rejected', 'verified'])
+        self.assertEqual(self.original.read_bytes(), b'original')
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_playable_suspicious_mp3_does_not_end_candidate_evaluation(self, _):
+        self.daemon.result = [candidate(peer='ready', share='Artist - Title.mp3', bitrate=320, free_slot=True),
+                              candidate(peer='lossless', free_slot=False, upload_speed=0.03)]
+
+        def verifier(track, share, incoming, stage, work, cfg, tolerance):
+            lossless = share.extension == '.flac'
+            return {'quality': 'Measured audio', 'staged': str(incoming), 'applicable': lossless,
+                    'aligned': lossless, 'candidate': {'codec': 'flac' if lossless else 'mp3'},
+                    'quality_comparison': {'assessment': 'Likely improvement' if lossless else 'Uncertain'},
+                    'alignment': 'Compatible' if lossless else 'Suspected low-bitrate source'}
+
+        scheduler = self.start(verifier=verifier)
+        track, _ = self.transfer(scheduler)
+        source_job = track['transfer']['source_job']
+        for peer in ('ready', 'lossless'):
+            self.assertEqual(track['transfer']['peer'], peer)
+            self.assertEqual(track['transfer']['source_job'], source_job)
+            self.completed(track)
+            self.tick(scheduler)
+            self.tick(scheduler)
+            scheduler.verifying[1].result(timeout=1)
+            self.tick(scheduler)
+        self.assertEqual(track['status'], 'review')
+        self.assertEqual(track['verified']['candidate']['codec'], 'flac')
+        self.assertEqual([a['result'] for a in track['attempts']], ['compared', 'verified'])
+        self.assertNotIn('action', track)
         self.assertEqual(self.original.read_bytes(), b'original')
 
     def test_ranking_uses_match_quality_slot_and_speed(self):
@@ -534,7 +565,7 @@ class OvernightTests(unittest.TestCase):
         restored = self.store.latest()
         self.assertEqual(restored['settings'], {'candidate_wait': 1800, 'concurrent_songs': 17,
                                                 'hours': 10, 'inactivity': 99})
-        self.assertTrue(restored['automatic'])
+        self.assertFalse(restored['automatic'])
         self.assertEqual(restored['tolerance'], 4)
         self.assertEqual(restored['tracks'][0]['status'], 'waiting')
         self.assertEqual(restored['tracks'][0]['transfer']['job'], 'job-id')

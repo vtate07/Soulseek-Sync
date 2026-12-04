@@ -170,7 +170,7 @@ class ExtendedFirstTests(unittest.TestCase):
                 {"User": {"Username": "other"}, "File": {"Filename": "hires.flac", "Length": 300, "SampleRate": 96000}}]
         candidates = sync.parse_results(json.dumps(rows), "query")
         self.assertEqual(len(candidates), 4)
-        self.assertEqual([bool(sync.advertised_quality(c)) for c in candidates], [False, False, False, True])
+        self.assertEqual([bool(sync.advertised_quality(c)) for c in candidates], [False, True, False, True])
         link = sync.get_direct_link(self.item, candidates[0])
         self.assertEqual(link, 'slsk://DJ%2Buser/Music/100%25%20%2B%20Song%20%28Extended%20Mix%29.mp3')
         self.assertEqual(unquote_plus(link), 'slsk://DJ+user/Music/100% + Song (Extended Mix).mp3')
@@ -442,16 +442,15 @@ class ExtendedFirstTests(unittest.TestCase):
         self.assertNotIn('Extended search failed: Extended search failed:', rows[0]['details'])
         self.assertEqual(sync.existing_playlist_track(self.playlist, self.item)['checked_at'], '')
 
-    def test_atomic_download_success_preserves_original_backup_and_cleans_staging(self):
+    def test_atomic_download_saves_separate_candidate_and_cleans_staging(self):
         destination = self.local()
         with patch.object(sync, "handle_audio", side_effect=self.verified_handle):
             path, status, _ = self.download(destination, existing={"path": destination})
-        self.assertEqual(path, destination)
-        self.assertEqual(status, "PASS_BASIC_SCREEN")
-        self.assertEqual(destination.read_bytes(), b"verified extended audio")
-        backups = list((self.root / "Music" / "DJ Sync Backups").rglob("*.mp3"))
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_bytes(), b"original audio")
+        self.assertNotEqual(path, destination)
+        self.assertEqual(status, "REVIEW_SPECTRUM")
+        self.assertEqual(path.read_bytes(), b"verified extended audio")
+        self.assertEqual(destination.read_bytes(), b"original audio")
+        self.assertFalse(list((self.root / "Music" / "DJ Sync Backups").rglob("*.mp3")))
         self.assertFalse(self.stage.exists())
         self.assertEqual(list(self.output.glob(".dj-selected-*")), [])
         for flag in ("--concurrent-jobs", "--concurrent-searches", "--concurrent-extractors"):
@@ -479,21 +478,21 @@ class ExtendedFirstTests(unittest.TestCase):
         self.assertFalse(self.stage.exists())
         self.assertEqual(list(self.output.glob(".dj-selected-*")), [])
 
-    def test_atomic_replace_failure_keeps_original_and_new_backup(self):
+    def test_atomic_alternate_publication_failure_keeps_original(self):
         destination = self.local()
-        replace = Path.replace
+        publish = sync.publish_new_download
 
-        def fail_replace(source, target):
+        def fail_publish(source, target):
             if source.name.startswith(".dj-selected-"):
                 raise OSError("Simulated atomic replace failure")
-            return replace(source, target)
+            return publish(source, target)
 
         with patch.object(sync, "handle_audio", side_effect=self.verified_handle), \
-                patch.object(Path, "replace", fail_replace), self.assertRaises(OSError):
+                patch.object(sync, "publish_new_download", side_effect=fail_publish), self.assertRaises(OSError):
             self.download(destination, existing={"path": destination})
         self.assertEqual(destination.read_bytes(), b"original audio")
         backups = list((self.root / "Music" / "DJ Sync Backups").rglob("*.mp3"))
-        self.assertEqual([p.read_bytes() for p in backups], [b"original audio"])
+        self.assertFalse(backups)
         self.assertEqual(list(self.output.glob(".dj-selected-*")), [])
 
     def test_download_rejects_untracked_destination_without_running_tool(self):

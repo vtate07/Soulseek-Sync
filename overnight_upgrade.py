@@ -100,6 +100,15 @@ def migrate(state):
     if state['version'] != 2:
         raise ValueError('Unsupported checkpoint version')
     Settings(**state['settings'])
+    state['automatic'] = False
+    for track in state['tracks']:
+        action = track.get('action')
+        if action and action.get('kind') == 'apply':
+            if action.get('automatic'):
+                track.pop('action')
+                track['reason'] = 'Previous automatic action canceled. Review and approve any replacement manually.'
+            else:
+                action['error'] = 'Previous approval was interrupted. Apply Upgrade again to continue.'
     return state
 
 
@@ -219,7 +228,7 @@ def create_session(tracks, scope, settings, endpoint, now, *, eligible_count=Non
     if not tracks:
         raise ValueError('Select at least one eligible track')
     return {'version': 2, 'id': str(uuid4()), 'scope': list(scope), 'settings': asdict(settings),
-            'automatic': automatic, 'tolerance': tolerance, 'order': order,
+            'automatic': False, 'tolerance': tolerance, 'order': order,
             'endpoint': endpoint, 'started': now, 'window_start': now, 'ends': now + settings.hours * 3600,
             'mode': 'running', 'eligible_count': len(tracks) if eligible_count is None else eligible_count,
             'tracks': [
@@ -241,7 +250,10 @@ def review_priority(verified):
     level = verified.get('quality_comparison', {}).get('assessment')
     grade = {'Strong improvement': 3, 'Likely improvement': 2, 'Uncertain': 1,
              'Worse candidate': -1}.get(level, 0)
-    return (bool(verified), grade, bool(verified.get('aligned')))
+    codec = verified.get('candidate', {}).get('codec', '')
+    lossless = sync.audio_quality.is_lossless_codec(codec) and grade >= 2
+    return (bool(verified), bool(verified.get('applicable')), lossless, grade,
+            bool(verified.get('aligned')))
 
 
 class Scheduler:
@@ -334,7 +346,7 @@ class Scheduler:
         finally:
             self.pool.shutdown(wait=True, cancel_futures=True)
 
-    def command(self, name, track_id):
+    def command(self, name, track_id, destination=None):
         track = next((t for t in self.state['tracks'] if t['id'] == track_id), None)
         if track is None:
             raise ValueError('This track is no longer in the loaded session.')
@@ -343,10 +355,32 @@ class Scheduler:
             action = track.get('action')
             if track['status'] != required or (action and not action.get('error')):
                 raise ValueError(f'Select a track marked {required}')
+            if name == 'apply':
+                blocker = library.approval_blocker(track)
+                if blocker:
+                    raise ValueError(blocker)
             if action:
                 action.pop('error', None)
+                action['manual_approval'] = True
             else:
                 self._prepare_action(track, name)
+        elif name == 'save_alternate':
+            if track['status'] != 'review':
+                raise ValueError('Select a reviewed alternate')
+            with sync.runtime.use_tools(self.cfg.get('tools', {})):
+                target = library.save_alternate(track, destination)
+            track.update(alternate_path=str(target), reason=f'Alternate saved to {target.name}. Existing file retained.')
+            self.state.pop('report', None)
+        elif name == 'search_again':
+            if track['status'] not in ('review', 'deferred') or track.get('action'):
+                raise ValueError('Select a completed review')
+            if track.get('verified'):
+                track['compared'] = track.pop('verified')
+            track.update(status='pending', retry_start=len(track['attempts']), query_history={}, queries_done=0,
+                         reason='Looking for additional shares')
+            track.pop('cancel_requested', None)
+            if self.state['mode'] == 'ended':
+                self.resume()
         elif name == 'retain':
             if track['status'] != 'review' or track.get('action'):
                 raise ValueError('Select a verified comparison in Review')
@@ -360,8 +394,8 @@ class Scheduler:
             raise ValueError('Unknown overnight action')
         self.save()
 
-    def _prepare_action(self, track, name, *, automatic=False):
-        track['action'] = {'kind': name, 'token': str(uuid4()), 'automatic': automatic,
+    def _prepare_action(self, track, name):
+        track['action'] = {'kind': name, 'token': str(uuid4()), 'manual_approval': True,
                            'previous': sync.fingerprint(Path(track['path'])) if name == 'rollback'
                            else track['fingerprint']}
 
@@ -495,6 +529,7 @@ class Scheduler:
               'peer': sync.candidate_username(candidate), 'backend': self.backend_identity,
               'submitted': now, 'bytes': 0, 'last_progress': now, 'candidate': asdict(candidate),
               'prior_jobs': [a['job'] for a in track['attempts'] if a.get('job')],
+              'number': len(track['attempts']) + 1, 'candidate_count': len(track['candidates']),
               'stage': str(stage), 'selection_reason': sync.soulseek_selection_reason(candidate)}
         track['attempts'].append(op)
         track.update(transfer=op, status='waiting', reason='Waiting for the first download bytes')
@@ -623,6 +658,7 @@ class Scheduler:
             status = 'failed'
             reason = f'{reason}. Could not clean up transfer staging: {exc}'
         op.update(result=result, ended=now, reason=reason)
+        reason = f"Candidate {op.get('number', len(track['attempts']))} — {reason}"
         track['attempts'][-1] = op
         track.pop('transfer')
         track.pop('incoming', None)
@@ -670,25 +706,20 @@ class Scheduler:
         measured_quality = verified.get('quality_comparison', {}).get('original', {}).get('status')
         if measured_quality:
             track['current_quality'] = measured_quality
-        manual = track.get('manual_request')
-        review_only = verified.get('improved') is False or (
-            manual and Path(track['path']).suffix.lower() == '.mp3' and verified.get('applicable') is False)
-        op.update(result=('compared' if manual else 'rejected') if review_only else 'verified',
-                  reason=verified.get('alignment', verified['quality']))
+        op.update(result='verified' if verified.get('applicable') else 'compared',
+                  reason=verified.get('alignment', verified['quality']), ended=now,
+                  verification={key: value for key, value in verified.items()
+                                if key not in ('original_hash', 'staged_hash')})
         track['attempts'][-1] = op
-        if review_only:
-            track.update(status='pending', reason=verified['alignment'])
-            previous = track.get('compared', {})
-            if review_priority(verified) >= review_priority(previous):
-                track['compared'] = verified
-        else:
-            track.pop('compared', None)
-            track.update(status='review', reason=verified.get('alignment', verified['quality']), verified=verified)
-            auto_apply = self.state['automatic'] and verified.get('safe') and self.state['mode'] != 'stopping'
-            if auto_apply:
-                self._prepare_action(track, 'apply', automatic=True)
-            elif verified.get('applicable') and 'decision' in verified:
-                verified['decision'] = 'Ready for manual approval'
+        previous = track.get('compared', {})
+        if review_priority(verified) > review_priority(previous):
+            track['compared'] = verified
+        number = op.get('number', len(track['attempts']))
+        total = max(number, op.get('candidate_count', 0))
+        track.update(status='pending', reason=f"Candidate {number}/{total} — {op['reason']}")
+        codec = verified.get('candidate', {}).get('codec', '')
+        if verified.get('applicable') and sync.audio_quality.is_lossless_codec(codec):
+            self._finish_candidates(track, True, len(track['attempts']))
         self.save()
         try:
             stage = self._stage(track, op)
@@ -806,10 +837,14 @@ class Scheduler:
                 if track.get('candidate_backend') is not None:
                     track.update(candidates={}, queries_done=0, query_history={}, search_shares={}, search_summary={})
                 track['candidate_backend'] = self.backend_identity
+            retry_start = track.get('retry_start', 0)
+            active_attempts = [a for a in track['attempts'][retry_start:]
+                               if a.get('result') not in ('paused', 'staging missing')]
             tried = {a['key'] for a in track['attempts'] if a.get('result') not in ('paused', 'staging missing')}
             choices = [(key, entry, sync.Candidate(**entry['candidate']))
                        for key, entry in track['candidates'].items()
                        if key not in tried and entry['backend'] == self.backend_identity]
+            choices = [choice for choice in choices if not sync.advertised_quality(choice[2])]
             available = [choice for choice in choices if choice[0] not in shares and
                          peers[sync.candidate_username(choice[2]).casefold()] < PEER_LIMIT]
             plan = sync.soulseek_search_plan(track['item'])
@@ -820,21 +855,20 @@ class Scheduler:
                 history.update({entry['candidate']['query']: {'outcome': 'Earlier checkpoint'}
                                 for entry in track['candidates'].values()})
                 track['query_history'] = history
-            query = plan.next_query(history, (sync.Candidate(**entry['candidate'])
-                                             for entry in track['candidates'].values()))
-            if query:
+            query = plan.next_query(history, (choice[2] for choice in choices))
+            if query and len(active_attempts) < sync.MAX_SOURCE_ATTEMPTS and (not active_attempts or query in plan.core or not available):
                 if not searching:
                     self._start_search(track, query)
                     searching = bool(track.get('search'))
-            elif available and len(tried) < sync.MAX_SOURCE_ATTEMPTS:
+            elif available and len(active_attempts) < sync.MAX_SOURCE_ATTEMPTS:
                 key, entry, candidate = min(available, key=lambda row: (
                     sync.candidate_username(row[2]).casefold() in slow_peers, sync.candidate_rank(row[2])))
                 self._submit(track, key, entry, candidate, self.clock())
                 if track.get('transfer'):
                     peers[sync.candidate_username(candidate).casefold()] += 1
                     shares.add(key)
-            elif not choices or len(tried) >= sync.MAX_SOURCE_ATTEMPTS:
-                self._finish_candidates(track, bool(plan.core), len(tried))
+            elif not choices or len(active_attempts) >= sync.MAX_SOURCE_ATTEMPTS:
+                self._finish_candidates(track, bool(plan.core), len(active_attempts))
             if track.get('search') or track.get('transfer'):
                 active += 1
                 admitted.add(song_key(track))
@@ -848,8 +882,8 @@ class Scheduler:
             self.save()
         else:
             last_attempt = track['attempts'][-1].get('reason', track['reason']) if track['attempts'] else track['reason']
-            reason = ('Candidate attempt limit reached.' if attempts >= sync.MAX_SOURCE_ATTEMPTS
-                      else 'No untried matching shares.')
+            reason = ('Candidate attempt limit reached.' if attempts >= sync.MAX_SOURCE_ATTEMPTS else
+                      'Search exhausted — no improvement found.' if attempts else 'No eligible Soulseek source.')
             summary = track.get('search_summary', {})
             if not attempts and summary.get('version_rejected'):
                 count = summary['version_rejected']
@@ -876,7 +910,7 @@ class Scheduler:
         for track in self.state['tracks']:
             row = {k: track[k] for k in ('id', 'item', 'path', 'status', 'reason', 'verified', 'action',
                                         'manual_request', 'automatic_request', 'current_format', 'current_kbps',
-                                        'current_quality') if k in track}
+                                        'current_quality', 'alternate_path') if k in track}
             if track.get('compared'):
                 row['compared'] = track['compared']
             row['attempt_count'] = len(track['attempts'])
@@ -894,7 +928,7 @@ class Scheduler:
         report = {
             'session': self.state['id'], 'scope': self.state['scope'], 'configuration': self.state['settings'],
             'queue_order': self.state.get('order', QUEUE_AUTO),
-            'automatically_apply_safe_upgrades': self.state['automatic'],
+            'replacement_approval': 'manual only',
             'eligible': self.state.get('eligible_count', len(tracks)), 'selected': len(tracks),
             'counts': dict(counts), 'total_bytes': sum(a['bytes'] for t in tracks for a in t['attempts']),
             'duration_seconds': self.state.get('ended', self.clock()) - self.state['window_start'],
@@ -912,7 +946,7 @@ class Scheduler:
             writer = csv.writer(stream)
             writer.writerow(('Artist', 'Title', 'Playlists', 'State', 'Reason', 'Original quality',
                              'Replacement quality', 'Quality assessment', 'Alignment status',
-                             'Replacement decision', 'Duration difference (ms)', 'Audio offset (ms)', 'Attempts', 'Local file', 'Request type', 'Current quality',
+                             'Replacement decision', 'Approval blocker', 'Candidate history', 'Duration difference (ms)', 'Audio offset (ms)', 'Attempts', 'Local file', 'Request type', 'Current quality',
                              'Source', *sync.DOWNLOAD_TIMING,
                              'Playlist elapsed seconds'))
             for track in tracks:
@@ -927,7 +961,8 @@ class Scheduler:
                                  verified.get('replacement', ''),
                                  verified.get('quality_comparison', {}).get('assessment', ''),
                                  verified.get('timing_alignment', {}).get('status', ''),
-                                 verified.get('decision', ''), milliseconds('duration_delta'),
+                                 verified.get('decision', ''), verified.get('approval_blocker', ''),
+                                 json.dumps(track['attempts'], ensure_ascii=False), milliseconds('duration_delta'),
                                  milliseconds('offset'), len(track['attempts']), track['path'],
                                  MANUAL_REQUEST if track.get('manual_request') else 'Automatic',
                                  track.get('current_quality', ''), 'Soulseek' if timing else '',

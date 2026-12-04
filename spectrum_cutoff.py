@@ -112,6 +112,16 @@ def _ceiling(bands):
         if before >= -24 and after <= -50 and drop >= 40 and suppressed >= .88:
             supported.append((drop, i, after))
     if not supported:
+        # A gradual but deep transition can miss the sharp-edge test. Require
+        # populated bands below it and broad suppression through the top band.
+        for i in range(72, 99):
+            before = statistics.median(power_db[i - 9:i - 3])
+            tail = power_db[i + 5:112]
+            after = statistics.median(tail)
+            drop = before - after
+            if before >= -28 and after <= -55 and drop >= 38 and max(tail) <= before - 25:
+                supported.append((drop, i, after))
+    if not supported:
         return None
     drop, _, after = max(supported)
     # Adjacent bins can be equally plausible within the transition width.

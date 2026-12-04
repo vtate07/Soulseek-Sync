@@ -116,10 +116,12 @@ class YouTubeQ0Tests(unittest.TestCase):
 
     def test_native_download_one_local_encode_atomic_publish_and_provenance(self):
         destination = self.output / "correct folder" / "selected.mp3"
-        real_replace = Path.replace
+        real_publish = sync.publish_new_download
         published = []
 
-        def replace(path, target):
+        def publish(path, target):
+            if not path.name.startswith('.dj-selected-'):
+                return real_publish(path, target)
             self.assertEqual(Path(target), destination)
             self.assertEqual(path.parent, destination.parent)
             self.assertTrue(path.name.startswith(".dj-selected-"))
@@ -128,9 +130,9 @@ class YouTubeQ0Tests(unittest.TestCase):
             self.assertEqual([Path(c.args[0]).suffix for c in self.cutoff.call_args_list],
                              [".opus", ".mp3"])
             published.append(path)
-            return real_replace(path, target)
+            return real_publish(path, target)
 
-        with patch.object(Path, "replace", new=replace):
+        with patch.object(sync, "publish_new_download", side_effect=publish):
             result = self.download(destination)
         self.assertEqual(result[:2], (destination, "PASS_BASIC_SCREEN"))
         self.assertEqual(len(self.commands), 1)
@@ -231,6 +233,7 @@ class YouTubeQ0Tests(unittest.TestCase):
                 self.assertEqual(result, "success")
                 self.assertEqual(out.read_bytes(), self.staged_bytes)
         destination = self.output / "soulseek.mp3"
+        self.probe.side_effect = lambda path: {**self.metadata(path), "kbps": 320}
 
         def transfer(cmd, **kwargs):
             stage = Path(cmd[cmd.index("--output-dir") + 1])

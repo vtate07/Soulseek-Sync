@@ -42,7 +42,7 @@ from spectrum_cutoff import DEFAULT_CUTOFF_HZ
 import audio_quality
 from artist_credits import normalize, credit_info, artist_variants, candidate_identity, matching_credit_keys
 from artist_credits import soulseek_primary_artists
-from song_titles import EXTENDED_LABEL, RADIO_LABEL, VIDEO_WORDS, clean_title, _title_parts, _UNSAFE, soulseek_content_rating
+from song_titles import release_form, EXTENDED_LABEL, RADIO_LABEL, VIDEO_WORDS, clean_title, _title_parts, _UNSAFE, soulseek_content_rating
 from song_titles import is_music_video, youtube_audio_preference, youtube_song_title
 import dj_sync_runtime as runtime
 from dj_sync_runtime import run_command
@@ -776,6 +776,13 @@ def hook(args):
                           status='FAKE_QUALITY_SKIPPED')
             print('failed', flush=True)
             return
+        if analysis['status'] != 'FAIL':
+            try:
+                verify_soulseek_source(source, analysis)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                failure_event(args.uri, args.item, args.artist, args.title, str(exc), status='BAD_QUALITY')
+                print('failed', flush=True)
+                return
         result, file = handle_audio(source, item_name=args.item, artist=args.artist,
                                     title=args.title, uri=args.uri, analysis=analysis, hook=True)
         # stdout is an API to Sockseek update-index; do not print status text there.
@@ -1379,7 +1386,7 @@ def menu():
         print("6. Preview playlist tracks (no download)")
         print("7. List/remove saved playlists")
         print("8. Check for extended DJ mixes (preview, no downloads)")
-        print("9. Auto-upgrade strong extended matches (backups kept)")
+        print("9. Download strong extended matches separately for review")
         print("0. Quit")
         action = input("Choose: ").strip()
         try:
@@ -1459,10 +1466,10 @@ def parse_args():
     scan.add_argument("path", nargs="?", default=str(DEST))
     scan.add_argument("--csv", help="Write a new companion CSV report for Mixxx → Rekordbox")
     sub.add_parser("report", help="Show recent events + export CSV")
-    upgrade = sub.add_parser("extended", help="Check for extended versions or auto-upgrade local MP3s")
+    upgrade = sub.add_parser("extended", help="Check for extended versions or download separate candidates")
     upgrade.add_argument("--path", help="Local music folder or single MP3 (default: Updated Mixxx)")
     upgrade.add_argument("--limit", type=int, default=5, help="First N eligible files (default: 5, 0 means all)")
-    upgrade.add_argument("--auto", action="store_true", help="Upgrade only high-confidence candidates with backup")
+    upgrade.add_argument("--auto", action="store_true", help="Download high-confidence candidates as separate MP3s")
     smart = sub.add_parser("smart", help="Select one saved playlist; YouTube extended-first, SoundCloud requested versions")
     smart.add_argument("--limit", type=int, help="First N playlist tracks")
     smart.add_argument("--last", action="store_true", help="Apply the limit to the end of the playlist")
@@ -1675,6 +1682,21 @@ class SoulseekSearchPlan:
         return ''
 
 
+def title_aliases(title):
+    for pattern in (r'^\s*9\s*pm\s*["“(]+\s*(till i come)\s*["”)]*\s*$',
+                    r'^\s*(still)\s+getting\s+(it)\s*$'):
+        m = re.fullmatch(pattern, title, re.I)
+        if m:
+            return (' '.join(m.groups()) if len(m.groups()) == 1 else f"{m[1]} gettin {m[2]}",)
+    return ()
+
+
+def equivalent_title(core, requested, original):
+    return (core == requested or core in {nrm(title) for title in title_aliases(original)}
+            or {core, requested} == {'still gettin it', 'still getting it'}
+            or {core, requested} == {'9pm till i come', 'till i come'})
+
+
 def soulseek_search_plan(item, *, require_extended=False):
     credits = credit_info(item)
     artists = soulseek_search_artists(credits)
@@ -1689,6 +1711,10 @@ def soulseek_search_plan(item, *, require_extended=False):
     version = EXTENDED_LABEL.search(title) or RADIO_LABEL.search(title) or re.search(
         r'\b(?:original|club)\s+(?:mix|edit|version)\b', title, re.I)
     queries = ([f'{title_core} {named}', f'{base} {named}', base] if named else [base])
+    aliases = title_aliases(title_core)
+    queries.extend(f'{artist} {alias}' for alias in aliases)
+    if aliases:
+        queries.extend(f'{name} {aliases[0]}' for name in credits.featured)
     if not named and (version or require_extended):
         version_query = "extended mix" if require_extended else version[0]
         queries.append(f'{base} {version_query}')
@@ -2326,6 +2352,10 @@ def advertised_quality(cand):
         return 'Soulseek audio must be supported lossless, MP3 or AAC/ALAC M4A'
     if cand.extension == '.mp3' and cand.bitrate and not 8 <= cand.bitrate <= 325:
         return f'Reported MP3 bitrate {cand.bitrate} kbps is invalid'
+    codec = str(cand.codec or '').casefold()
+    if (cand.bitrate and cand.bitrate < 320 and
+            (cand.extension == '.mp3' or (cand.extension == '.m4a' and codec == 'aac'))):
+        return f'Reported {cand.bitrate} kbps is below the 320 kbps Soulseek source minimum'
     rates = (*MP3_LOW_SAMPLE_RATES, *MP3_HIGH_SAMPLE_RATES) if cand.extension == '.mp3' else (44100, 48000)
     if cand.sample_rate and not (8000 <= cand.sample_rate <= 192000 if cand.extension == '.m4a'
                                  else cand.sample_rate in rates):
@@ -2398,7 +2428,7 @@ def soulseek_match_credits(item):
     return replace(credits, primary=artists) if len(artists) > len(credits.primary) else credits
 
 
-def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
+def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3, compare_release=False):
     credits = soulseek_match_credits(item)
     original, _ = soulseek_content_rating(soulseek_title(item))
     if not credits.primary:
@@ -2446,7 +2476,7 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
         tail = proposed.split(' - ', 1)[1]
         if _title_parts(tail, known)[0] and not REMIX_LABEL.search(tail):
             return 'Ambiguous explicit artist prefix; folder evidence is insufficient', 0
-    if not orig_core or cand_core != orig_core:
+    if not orig_core or not equivalent_title(cand_core, orig_core, original):
         if orig_core and cand_core.startswith(orig_core + ' ') and versions and orig_versions:
             return 'Named remix, mix or edit identity differs from the reference', 0
         if identity.source == 'folder':
@@ -2458,9 +2488,10 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
         return 'Candidate appears to be a different remix or edit', 0
     if require_extended and not EXTENDED_LABEL.search(proposed):
         return 'No explicit extended/12-inch/full-length version label', 0
-    if not RADIO_LABEL.search(original) and RADIO_LABEL.search(proposed):
+    release_variant = compare_release and release_form(proposed) and release_form(original) and not orig_versions
+    if not release_variant and not RADIO_LABEL.search(original) and RADIO_LABEL.search(proposed):
         return 'Candidate is labeled as a radio or short edit', 0
-    if not require_extended:
+    if not require_extended and not release_variant:
         issue = soulseek_edition_issue(original, proposed, item.get('seconds'), cand.seconds, tolerance)
         if issue:
             return issue, 0
@@ -2480,6 +2511,11 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3):
             cand.artist_evidence = 'exact named version and compatible duration'
         else:
             return identity.reason, 0
+    before, offered = release_form(original), release_form(proposed)
+    if before and offered and {before, offered} & {'7-inch', '12-inch'} and before != offered and not compare_release:
+        return 'Release version differs from the requested inch mix', 0
+    if compare_release and offered and offered != before and not orig_versions:
+        return '', 0.94 if identity.source == 'filename' else 0.92
     issue, score = duration_match(item.get('seconds') or 0, cand.seconds, original, proposed,
                                   require_extended=require_extended, tolerance=tolerance)
     return issue, score - (0.02 if score and identity.source in ('folder', 'tags') else 0)
@@ -2574,7 +2610,7 @@ def candidate_attempt_order(candidates):
     return candidates
 
 
-def confirm_downloaded_identity(item, candidate, path):
+def confirm_downloaded_identity(item, candidate, path, *, compare_release=False):
     if candidate is None:
         return
     embedded = tags(path, timeout=15)
@@ -2602,16 +2638,17 @@ def confirm_downloaded_identity(item, candidate, path):
         _, tagged_versions = _title_parts(f'{core} ({label})', known)
         if ((tagged_versions and version_keys(versions, known) != version_keys(tagged_versions, known))
                 or (versions and SOULSEEK_ORIGINAL_LABEL.search(label))
-                or (SOULSEEK_ORIGINAL_LABEL.search(original) and RADIO_LABEL.search(label))):
+                or (not compare_release and SOULSEEK_ORIGINAL_LABEL.search(original) and RADIO_LABEL.search(label))):
             raise ValueError('Embedded version differs from the requested recording')
     if nrm(title) in ('', 'unknown', 'unknown title', 'untitled track'):
-        return
+        return embedded
     proposed, censored = soulseek_content_rating(source_title(credit_info({**item, 'title': title})))
     if censored:
         raise ValueError('Embedded title identifies a clean or censored edition')
     embedded_core, embedded_versions = _title_parts(proposed, known)
-    if core != embedded_core or (embedded_versions and version_keys(versions, known) != version_keys(embedded_versions, known)):
+    if not equivalent_title(embedded_core, core, original) or (embedded_versions and version_keys(versions, known) != version_keys(embedded_versions, known)):
         raise ValueError('Embedded title or named mix differs from the requested recording')
+    return embedded
 
 
 def search_candidates(item, runner, *, require_extended, diagnostics=None, search_cache=None):
@@ -2837,6 +2874,7 @@ def auto_upgrade(item: dict, candidate: Candidate, runner=None):
             return 'FAKE_QUALITY_SKIPPED', analysis['upconversion'], ''
         if not analysis.get('decoded_duration'):
             return 'PROCESSING_FAILED', analysis['reason'], ''
+        verify_soulseek_source(source, analysis)
         meta = {**analysis['metadata'], 'duration': analysis['decoded_duration']}
         diff = meta["duration"] - float(item["seconds"])
         if not (MIN_EXTENDED_SECONDS <= meta["duration"] <= MAX_EXTENDED_SECONDS and
@@ -2858,51 +2896,21 @@ def auto_upgrade(item: dict, candidate: Candidate, runner=None):
             return 'BAD_QUALITY', 'Candidate did not complete audio verification', ''
         if original.is_symlink() or fingerprint(original) != baseline:
             return 'CONFLICT', 'Original changed during verification', ''
-        converted_source = measurements[-1].get('encoding')
-        keep_original = converted_source and not replacement_improves_quality(original, measurements)
-        if evt['status'] == 'REVIEW_SPECTRUM' or keep_original:
-            sync.ensure_tables()
-            title = candidate.matched_title or Path(candidate.filename).stem
-            destination = sync.new_download_path(original.parent, f"{item['artist']} - {title}", link)
-            audit = dict(source_ref=link, item_name='Extended versions', source_artist=item['artist'],
-                         source_title=title, output_file=str(destination), audio_source='soulseek_native',
-                         status='REVIEW_SPECTRUM', reason=(('Existing audio retained. Converted candidate showed no '
-                                                             'verified quality improvement. ' if keep_original else '')
-                                                          + evt['reason']), spectrum_png=None,
-                         cutoff_hz=evt['cutoff_hz'], credits_json=credits_payload(item), **timing)
-            rank = max(1, max(sync.quality_rank(value) for value in measurements))
-            quality = dict(rank=rank, last_resort=rank >= 2, reason=evt['reason'], measurements=measurements)
-            path, _, _ = sync.publish_prepared_download(converted, destination, audit, quality, extracted=rank == 3)
-            return 'REVIEW', f'Downloaded separate extended version {path.name}. {evt["reason"]}', ''
-        backup_dir = sync.HOME / "Music" / "DJ Sync Backups" / "Extended Mixes"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        backup = backup_dir / (sync.slug(original.stem) + "-" + stamp + ".mp3")
-        shutil.copy2(original, backup)
-        # atomic replacement on same filesystem; original preserved in backup
-        fd, tmpname = tempfile.mkstemp(prefix=".dj-upgrade-", suffix=".mp3", dir=original.parent)
-        os.close(fd)
-        temp = Path(tmpname)
-        try:
-            shutil.copy2(converted, temp)
-            if sync.validate_input(temp, sync.probe(temp), allow_vbr=True):
-                return "BAD_QUALITY", "Encoded extended MP3 failed final check", str(backup)
-            runtime.check_cancelled()
-            if original.is_symlink() or fingerprint(original) != baseline:
-                return 'CONFLICT', 'Original changed during verification', str(backup)
-            os.replace(temp, original)
-        finally:
-            temp.unlink(missing_ok=True)
-        sync.record(source_ref=link, item_name="extended auto-upgrade", source_artist=item["artist"],
-                    source_title=item["title"], source_file=str(converted), output_file=str(original),
-                    credits_json=credits_payload(item), audio_source='soulseek_native', **timing,
-                    input_codec=meta['codec'], input_bitrate=round(converted_source['source_kbps']
-                                                                 if converted_source else meta['kbps']),
-                    status="EXTENDED_UPGRADED", reason=(f"{item['seconds']:.0f}s -> {meta['duration']:.0f}s; "
-                    f"backup: {backup}; Soulseek: {candidate.remote_path}. {evt['reason']}"))
-        return "UPGRADED", f"{item['seconds']:.0f}s -> {meta['duration']:.0f}s", str(backup)
-    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-        return "FAILED", str(exc)[:260], ""
+        sync.ensure_tables()
+        title = candidate.matched_title or Path(candidate.filename).stem
+        destination = sync.new_download_path(original.parent, f"{item['artist']} - {title}", link)
+        reason = 'Existing file retained. Extended version saved separately. ' + evt['reason']
+        audit = dict(source_ref=link, item_name='Extended versions', source_artist=item['artist'],
+                     source_title=title, output_file=str(destination), audio_source='soulseek_native',
+                     status='REVIEW_SPECTRUM', reason=reason, spectrum_png=None,
+                     cutoff_hz=evt['cutoff_hz'], credits_json=credits_payload(item), **timing)
+        rank = max(1, max(sync.quality_rank(value) for value in measurements))
+        quality = dict(rank=rank, last_resort=rank >= 2, reason=reason, measurements=measurements)
+        path, _, _ = sync.publish_prepared_download(converted, destination, audit, quality, extracted=rank == 3)
+        return 'REVIEW', f'Saved {path.name} separately for review. {evt["reason"]}', ''
+
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return 'FAILED', str(exc)[:260], ''
     finally:
         if stage is not None:
             shutil.rmtree(stage, ignore_errors=True)
@@ -2962,8 +2970,7 @@ def extended_run(path: str | Path | None = None, *, auto=False, limit=0, runner=
         writer.writerows(rows)
     print("\nExtended mix report:", report)
     if auto:
-        print("Original backups:", sync.HOME / "Music" / "DJ Sync Backups" / "Extended Mixes")
-        print("Updated MP3s keep their original paths; reanalyze tracks in Mixxx/Serato/Rekordbox.")
+        print('Extended candidates are saved separately for review.')
     return report
 
 # == One-click Smart Sync / reporting ==
@@ -3099,6 +3106,24 @@ class AudioIntegrityFailure(RuntimeError):
 
 class ConfirmedUpconversion(RuntimeError):
     pass
+
+
+def verify_soulseek_source(path, analysis):
+    """Admit downloaded sources independently of share metadata and output encoding."""
+    if analysis.get('decode_error'):
+        raise AudioIntegrityFailure(analysis['reason'])
+    meta = analysis.get('metadata') or {}
+    codec = meta.get('codec')
+    if not codec or audio_quality.is_lossless_codec(codec):
+        return
+    # FFprobe derives a near-320 MP3 stream rate from its MPEG frames. Allow
+    # frame-padding variation around nominal 320; lower VBR averages do not qualify.
+    bitrate = (meta.get('kbps', 0) if codec == 'mp3' and meta.get('container') != 'mp3'
+               else float(measured_audio_bitrate(path)))
+    minimum = 319.9 if codec == 'mp3' else 320
+    if bitrate < minimum:
+        raise ValueError(f'{codec.upper()} source measures {bitrate:g} kbps, below the 320 kbps Soulseek source minimum')
+    return bitrate
 
 
 def quality_reviews():
@@ -3285,6 +3310,8 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
             raise ConfirmedUpconversion(analysis['upconversion'])
         if not analysis.get('decoded_duration'):
             raise RuntimeError('Audio verification could not finish: ' + analysis['reason'])
+        if not extracted:
+            verify_soulseek_source(src, analysis)
         md = {**analysis['metadata'], 'duration': analysis['decoded_duration']}
         if item.get('matched_platform') and abs(md['duration'] - item['seconds']) > 3:
             raise RuntimeError('Decoded audio duration differs from the approved platform match')
@@ -3354,15 +3381,10 @@ def publish_prepared_download(converted, destination, audit, quality, *, extract
     if progress:
         progress('SAVING', 'Audio verified; publishing final MP3')
     if existing and destination.exists() and not review_replacement:
-        measurements = quality['measurements']
-        if measurements[-1].get('encoding') and not replacement_improves_quality(destination, measurements):
-            reason = 'Existing audio retained. Converted candidate showed no verified quality improvement. ' + audit['reason']
-            audit = {**audit, 'status': 'REVIEW_SPECTRUM', 'reason': reason}
-            quality = {**quality, 'rank': max(1, quality['rank']), 'reason': reason}
-    if existing and destination.exists() and audit['status'] == 'REVIEW_SPECTRUM' and not review_replacement:
-        ensure_tables()
         destination = new_download_path(destination.parent, destination.stem, audit['source_ref'])
-        audit = {**audit, 'output_file': str(destination)}
+        reason = 'Existing file retained. Candidate saved separately. ' + audit['reason']
+        audit = {**audit, 'output_file': str(destination), 'status': 'REVIEW_SPECTRUM', 'reason': reason}
+        quality = {**quality, 'rank': max(1, quality['rank']), 'reason': reason}
         existing = None
     with tempfile.NamedTemporaryFile(prefix='.dj-selected-', suffix='.mp3', dir=destination.parent, delete=False) as temp:
         pending = Path(temp.name)
@@ -3375,23 +3397,8 @@ def publish_prepared_download(converted, destination, audit, quality, *, extract
             check_review_destination(destination, existing['fingerprint'])
             verify_same_path_gain(destination, pending, quality)
             publish_review_replacement(destination, pending, existing['fingerprint'], audit)
-        elif existing and destination.exists():
-            if destination.is_symlink() or (existing.get('fingerprint') and existing['fingerprint'] != fingerprint(destination)):
-                raise RuntimeError('Destination changed during sync; refusing to replace it')
-            backup_dir = HOME / 'Music' / 'DJ Sync Backups' / 'Extended Mixes'
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            backup = backup_dir / (slug(destination.stem) + '-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '.mp3')
-            shutil.copy2(destination, backup)
-            print('Original backed up:', backup)
-            pending.replace(destination)
-            record(**audit)
         else:
-            if custom:
-                publish_new_download(pending, destination)
-            else:
-                if destination.exists() or destination.is_symlink():
-                    raise RuntimeError('Destination changed during sync; refusing to replace it')
-                pending.replace(destination)
+            publish_new_download(pending, destination)
             record(**audit)
     finally:
         pending.unlink(missing_ok=True)
@@ -3541,6 +3548,11 @@ def recover_review_candidate(destination, item, extended):
         measurements[-1]['encoding'] = encoding
         audit.update(input_codec=encoding['source_codec'], input_bitrate=round(encoding['source_kbps']))
         measurements.insert(0, analyze_audio(source, policy='source' if extracted else 'soulseek_candidate'))
+    if not extracted:
+        try:
+            verify_soulseek_source(source, measurements[0])
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            return None
     if any(value['status'] == 'FAIL' or value.get('upconversion') or not value.get('decoded_duration')
            for value in measurements):
         return None
@@ -3909,7 +3921,9 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                         reason = 'Playlist entry already requests an extended version'
                     if source_detail:
                         reason = (reason + '; ' if reason else '') + source_detail
-                remember_selection(playlist, item, path, 'normal' if normal else 'extended', checked or not normal)
+                selected_path = existing['path'] if existing else path
+                selection = existing['selection'] if existing else 'normal' if normal else 'extended'
+                remember_selection(playlist, item, selected_path, selection, checked or not normal)
             status = (('SOURCE_EXISTING' if cached else 'SOURCE_DOWNLOADED') if from_soundcloud else
                       'NORMAL_FALLBACK' if normal else ('EXTENDED_EXISTING' if cached else 'EXTENDED_DOWNLOADED'))
             print(f'{status}: {path.name} - {reason}', flush=True)

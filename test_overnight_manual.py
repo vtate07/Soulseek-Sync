@@ -184,7 +184,7 @@ class ManualOvernightTests(unittest.TestCase):
 
         def results(query):
             queries.append(query)
-            wrong = candidate(peer='wrong', share='Artist - Title.flac', free_slot=True)
+            wrong = candidate(peer='wrong', share='Artist - Title (Wrong Name Remix).flac', free_slot=True)
             mp3 = candidate(peer='direct', share='Artist - Title (Extended Mix).mp3', bitrate=320, free_slot=True)
             flac = candidate(peer='lossless', share='Artist - Title (Extended Mix).flac', free_slot=True)
             return [wrong, flac] if 'flac' in query else [wrong, mp3]
@@ -195,7 +195,7 @@ class ManualOvernightTests(unittest.TestCase):
             scheduler.tick()
         self.assertEqual(queries, ['artist title', 'artist title extended mix', 'artist title flac'])
         self.assertEqual(track['transfer']['peer'], 'lossless')
-        self.assertIn('Mix or edit label differs', track['diagnostics'][0]['reason'])
+        self.assertIn('Named remix', track['diagnostics'][0]['reason'])
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_failed_manual_search_preserves_existing_file(self, _):

@@ -299,6 +299,27 @@ class QualityFallbackTests(unittest.TestCase):
         self.assertEqual(backup.read_bytes(), b"prior backup")
         self.assert_no_staging()
 
+    def test_nonqualifying_soulseek_sources_trigger_capped_youtube_fallback(self):
+        self.fake_encoding()
+        destination = self.output / 'missing.mp3'
+        original_probe = self.metadata
+        self.probe.side_effect = lambda path: {**original_probe(path), 'kbps': 128} if (
+            Path(path).name == 'Artist - Song.mp3') else original_probe(path)
+        self.mock("search_normal_candidates", return_value=[self.candidate(1), self.candidate(2)])
+        self.mock("youtube_source_for", return_value=self.item)
+        real_download = sync.download_playlist_track
+        calls = []
+
+        def download(*args, **kwargs):
+            calls.append(kwargs.get('provider', 'soulseek'))
+            return real_download(*args, runner=self.transfer_runner(), **kwargs)
+
+        self.mock("download_playlist_track", side_effect=download)
+        path, _, _, _ = sync.download_with_fallback(self.playlist, self.item, destination)
+        self.assertEqual(path, destination)
+        self.assertEqual(calls, ['soulseek', 'soulseek', 'youtube'])
+        self.assertEqual(sync.published_audio_quality(destination)['provider'], 'youtube_opus_q0')
+
     def test_youtube_original_url_needs_no_metadata_search(self):
         runner = unittest.mock.Mock(side_effect=AssertionError("Known original audio must be reused"))
         item = {**self.item, 'youtube_title': 'Artist - Song (Official Audio)'}

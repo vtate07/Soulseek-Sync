@@ -4,6 +4,7 @@ import re
 
 from artist_credits import normalize
 
+INCH_MIX = re.compile(r"""(?<![\w.])(7|12)\s*[- ]?\s*(?:inch(?:es)?\b|in\b|["″”])(?:\s+(?:mix|edit|version))?""", re.I)
 EXTENDED_LABEL = re.compile(r"\b(?:extended(?:\s+(?:club|original|radio))?\s+(?:mix|edit|version)|extended|12[\s\-]*(?:inch|in)(?:\s+mix)?|full[\s-]*length|long\s+(?:version|mix))\b", re.I)
 RADIO_LABEL = re.compile(r"\b(?:radio\s+(?:mix|edit|version)|short\s+(?:edit|version)|single\s+(?:edit|version)|video\s+(?:edit|version))\b", re.I)
 VIDEO_WORDS = re.compile(r"[\(\[]\s*(?:official|lyrics?|music video|audio|visualizer)\b[^\)\]]*[\)\]]", re.I)
@@ -184,6 +185,21 @@ def _has_original_mix(title):
             or bool(re.search(rf'\s+{_ORIGINAL_MIX.pattern}\s*$', _release_title(title), re.I)))
 
 
+def release_form(title):
+    inch = INCH_MIX.search(title)
+    if inch:
+        return inch[1] + '-inch'
+    if RADIO_LABEL.search(title):
+        return 'radio edit'
+    if _has_original_mix(title):
+        return 'original mix'
+    if EXTENDED_LABEL.search(title):
+        return 'extended mix'
+    if re.search(r'\bclub\s+mix\b', title, re.I):
+        return 'club mix'
+    return ''
+
+
 def _title_parts(title, remixers=(), *, raw=False):
     versions = set()
 
@@ -196,6 +212,8 @@ def _title_parts(title, remixers=(), *, raw=False):
             versions.add((kind, name))
         return True
 
+    # Preserve inch labels for release comparison, but keep them out of the title key.
+    title = INCH_MIX.sub(lambda m: 'extended mix' if m[1] == '12' else 'single edit', title)
     core = _BRACKETS.sub(lambda m: ' ' if remove_version(m[1]) else m[0], _release_title(title))
     while True:
         parts = _TITLE_SEPARATOR.split(core)

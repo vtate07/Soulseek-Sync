@@ -14,7 +14,7 @@ import threading
 from dj_sync_runtime import run_command
 from spectrum_cutoff import DEFAULT_CUTOFF_HZ, measure_spectrum, sustained_ceiling
 
-VERSION = 6
+VERSION = 7
 SCAN_EXTENSIONS = frozenset({
     '.mp3', '.flac', '.wav', '.wave', '.aif', '.aiff', '.aifc',
     '.m4a', '.aac', '.ogg', '.opus', '.alac', '.wma', '.mp2', '.wv',
@@ -103,6 +103,23 @@ def clipping_matches(peak, limits):
     rail, flat, events, sections = limits
     return (peak['near_full_scale_percent'] >= rail and peak.get('flat_top_percent', 0) >= flat
             and peak.get('flat_top_events', 0) >= events and peak.get('flat_top_sections', 0) >= sections)
+
+
+def source_quality(evidence):
+    """Label measured bandwidth without guessing an encoder or source bitrate."""
+    if evidence.get('upconversion'):
+        return 'Confirmed lower-quality transcode'
+    ceiling = evidence.get('spectral_ceiling')
+    band = evidence.get('high_band_db')
+    if ceiling and ceiling['edge_hz'] <= 17000:
+        if band is not None and band <= -40:
+            return 'Suspected lower-bitrate source or substantial filtering'
+        return 'Persistent bandwidth limitation'
+    if ceiling:
+        return 'Persistent bandwidth limitation'
+    if (evidence.get('cutoff_hz') or 0) >= DEFAULT_CUTOFF_HZ or band is not None and band > -35:
+        return 'Broad high-frequency support'
+    return 'Source quality inconclusive'
 
 
 def quality_indicators(evidence, *, preset=DEFAULT_PRESET):
@@ -326,7 +343,8 @@ def measure(path, metadata):
 
 
 def result(status, codes, reasons, evidence):
-    return {**evidence, 'status': status, 'codes': codes, 'reason': '; '.join(reasons)}
+    return {**evidence, 'status': status, 'codes': codes, 'reason': '; '.join(reasons),
+            'source_quality': source_quality(evidence)}
 
 
 def mp3_recovery(evidence, expected_duration):
@@ -449,8 +467,9 @@ def compare_quality(original, candidate, *, source=None):
                    for value in (source, candidate) for peak in value.get('channel_peaks', ()))
     if new_clip:
         return 'Worse candidate', 'Candidate has repeated flat-topping'
-    if candidate.get('native_low_bitrate') or (before and after and after < before - 750):
-        return 'Worse candidate', 'Candidate has low bitrate or reduced bandwidth'
+    if (candidate.get('native_low_bitrate') or (before and after and after < before - 750)
+            or (old_band is not None and new_band is not None and new_band < old_band - 18)):
+        return 'Worse candidate', 'Candidate has substantially reduced bandwidth or high-band energy'
     if source.get('spectral_ceiling') or candidate.get('spectral_ceiling'):
         return 'Uncertain', 'Candidate shows a sustained ceiling that may reflect filtering or a transcode'
     broader = (after is not None and after >= DEFAULT_CUTOFF_HZ and
@@ -459,19 +478,19 @@ def compare_quality(original, candidate, *, source=None):
         return 'Strong improvement', 'Broader audio bandwidth with substantially stronger high-band support'
     original_meta = original.get('metadata', {})
     source_meta = source.get('metadata', {})
-    source_extent = source.get('cutoff_hz') or 0
+    source_extent = source.get('cutoff_hz')
     source_band = source.get('high_band_db')
     credible_lossless = (
         is_lossless_codec(source_meta.get('codec') or '')
-        and not source.get('spectral_ceiling') and source_extent >= DEFAULT_CUTOFF_HZ
-        and source_band is not None and source_band > WEAK_HIGH_BAND_DB
+        and source_band is not None and source_band > -35
+        and (source_extent is None or source_extent >= DEFAULT_CUTOFF_HZ)
+        and (after is None or after >= DEFAULT_CUTOFF_HZ)
+        and new_band is not None and new_band > -35
+        and (old_band is None or min(source_band, new_band) >= old_band - 6)
     )
-    if (broader and not before and credible_lossless and original_meta.get('codec') == 'mp3'
-            and 0 < (original_meta.get('kbps') or 0) <= 160 and old_band <= -55
-            and min(new_band, source_band) - old_band >= 25 and new_band > WEAK_HIGH_BAND_DB):
-        return ('Likely improvement',
-                'Clean lossless source and staged MP3 restore severely suppressed high-band energy '
-                'in a low-bitrate original with inconclusive spectral extent')
+    if credible_lossless and original_meta.get('codec') in ('mp3', 'aac', 'opus'):
+        return ('Likely improvement', 'Credible lossless source and prepared MP3 show high-band support '
+                'without evidence of bandwidth loss. Confirm the recording and timing separately.')
     if ('decode_recovered' in original.get('codes', ())
             and (before is None or after is not None and after >= before - 500)
             and (old_band is None or new_band is not None and new_band >= old_band - 6)):
@@ -480,11 +499,9 @@ def compare_quality(original, candidate, *, source=None):
     if (severe_before and before and after and after >= before - 500
             and old_band is not None and new_band is not None and new_band >= old_band - 6):
         return 'Strong improvement', 'Repeated severe flat-topping cleared with comparable bandwidth'
-    if before is None and (old_band is None or new_band is None):
-        return 'Uncertain', 'Baseline spectral evidence is incomplete'
-    reason = ('Baseline extent is inconclusive and the other measurements are insufficient'
-              if before is None else 'Bandwidth, decoding, and clipping measurements show no material gain')
-    return 'No demonstrated improvement', reason
+    if before is None or after is None:
+        return 'Uncertain', 'Spectral extent is inconclusive and the available evidence does not establish a gain'
+    return 'No demonstrated improvement', 'Bandwidth, decoding, and clipping measurements show no material gain'
 
 
 def quality_gain(original, candidate):
@@ -507,6 +524,7 @@ def csv_row(path, result):
                 decoded_duration=result.get('decoded_duration'),
                 decoded_samples_per_channel=result.get('decoded_samples_per_channel'),
                 cutoff_hz=result.get('cutoff_hz'), high_band_db=result.get('high_band_db'),
+                source_quality=result.get('source_quality'),
                 spectral_ceiling=json.dumps(result.get('spectral_ceiling')),
                 ceiling_segments=json.dumps(result.get('ceiling_segments', [])),
                 decode_error=result.get('decode_error'), strict_decoded_duration=result.get('strict_decoded_duration'),

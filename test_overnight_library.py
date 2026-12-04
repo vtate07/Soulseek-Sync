@@ -69,9 +69,19 @@ class OvernightLibraryTests(unittest.TestCase):
         self.assertEqual(verified['quality_comparison']['assessment'], 'No demonstrated improvement')
         self.assertTrue(Path(verified['staged']).is_file())
         self.track['verified'] = verified
-        self.track['action'] = {'kind': 'apply', 'token': 'uncertain', 'previous': self.track['fingerprint']}
-        with self.assertRaisesRegex(ValueError, 'compatible improvement'):
+        self.track['action'] = {'kind': 'apply', 'manual_approval': True, 'token': 'uncertain', 'previous': self.track['fingerprint']}
+        with self.assertRaisesRegex(ValueError, 'identical|ceiling|bandwidth|evidence'):
             library.apply(self.track, lambda: None)
+        self.assertEqual(library.digest(self.path), library.digest(self.original))
+
+    def test_known_duplicate_decoded_audio_is_rejected_before_reencoding(self):
+        digest = sync.pcm_sha256(self.good, 24)
+        self.assertTrue(digest)
+        self.track['attempts'] = [{'verification': {'source_pcm': digest}}]
+        with patch.object(sync, 'handle_audio') as convert:
+            with self.assertRaisesRegex(ValueError, 'Duplicate audio'):
+                self.verify(self.good)
+            convert.assert_not_called()
         self.assertEqual(library.digest(self.path), library.digest(self.original))
 
     def test_corrected_candidate_can_be_applied_and_rolled_back_at_the_same_path(self):
@@ -85,7 +95,7 @@ class OvernightLibraryTests(unittest.TestCase):
         self.assertLessEqual(abs(verified['timing_alignment']['waveform_duration_delta']), .010)
         self.assertEqual(library.digest(self.path), library.digest(self.original))
         self.track.update(verified=verified, manual_request=True,
-                          action={'kind': 'apply', 'token': 'timing-apply', 'previous': self.track['fingerprint']})
+                          action={'kind': 'apply', 'manual_approval': True, 'token': 'timing-apply', 'previous': self.track['fingerprint']})
         library.apply(self.track, lambda: None)
         self.assertEqual(self.track['status'], 'upgraded')
         self.assertTrue(self.path.is_file())
@@ -100,7 +110,7 @@ class OvernightLibraryTests(unittest.TestCase):
         self.assertGreater(verified['replacement']['cutoff_hz'], verified['original']['cutoff_hz'])
         self.assertEqual(library.digest(self.path), library.digest(self.original))
         self.track['verified'] = verified
-        self.track['action'] = {'kind': 'apply', 'token': 'apply-1', 'previous': self.track['fingerprint']}
+        self.track['action'] = {'kind': 'apply', 'manual_approval': True, 'token': 'apply-1', 'previous': self.track['fingerprint']}
         start, _ = library.tag_bounds(self.path)
         original_tags = self.path.read_bytes()[:start]
         self.assertIn(b'APIC', original_tags)
@@ -129,13 +139,13 @@ class OvernightLibraryTests(unittest.TestCase):
     def test_changed_original_refuses_publication(self):
         verified = self.verify(self.good)
         self.track['verified'] = verified
-        self.track['action'] = {'kind': 'apply', 'token': 'apply-2', 'previous': self.track['fingerprint']}
+        self.track['action'] = {'kind': 'apply', 'manual_approval': True, 'token': 'apply-2', 'previous': self.track['fingerprint']}
         self.path.write_bytes(b'edited by DJ')
         with self.assertRaisesRegex(RuntimeError, 'changed'):
             library.apply(self.track, lambda: None)
         self.assertEqual(self.path.read_bytes(), b'edited by DJ')
 
-    def test_automatic_session_applies_only_after_verification(self):
+    def test_verified_session_waits_for_explicit_manual_approval(self):
         candidate_file = candidate(seconds=6, size=self.good.stat().st_size)
         daemon = Daemon()
         daemon.result = [candidate_file]
@@ -159,6 +169,11 @@ class OvernightLibraryTests(unittest.TestCase):
         _, work = scheduler.verifying
         work.result(timeout=30)
         scheduler.tick()
+        self.assertEqual(track['status'], 'review')
+        self.assertEqual(library.digest(self.path), library.digest(self.original))
+        self.assertNotIn('action', track)
+        scheduler.command('apply', track['id'])
+        scheduler.tick()
         self.assertEqual(track['status'], 'upgraded')
         self.assertNotEqual(library.digest(self.path), library.digest(self.original))
         self.assertEqual(library.digest(track['publication']['backup']), library.digest(self.original))
@@ -170,7 +185,7 @@ class OvernightLibraryTests(unittest.TestCase):
         start, _ = library.tag_bounds(self.path)
         tags = self.path.read_bytes()[:start]
         self.track['verified'] = verified
-        self.track['action'] = {'kind': 'apply', 'token': 'manual-apply', 'previous': self.track['fingerprint']}
+        self.track['action'] = {'kind': 'apply', 'manual_approval': True, 'token': 'manual-apply', 'previous': self.track['fingerprint']}
         library.apply(self.track, lambda: None)
         self.assertTrue(self.path.is_file())
         self.assertEqual(self.path.read_bytes()[:start], tags)
@@ -203,7 +218,10 @@ class OvernightLibraryTests(unittest.TestCase):
         scheduler.tick()
         scheduler.tick()
         scheduler.verifying[1].result(timeout=30)
-        scheduler.tick()
+        for _ in range(6):
+            scheduler.tick()
+            if track['status'] == 'review':
+                break
         self.assertEqual(track['status'], 'review')
         self.assertFalse(track['verified']['applicable'])
         self.assertTrue(Path(track['verified']['staged']).is_file())

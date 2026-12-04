@@ -99,9 +99,8 @@ class MatchingTests(unittest.TestCase):
                 sync, 'pace_search'), patch.object(sync, 'config_load', return_value=sync.default_config()):
             candidates = sync.search_normal_candidates(RIORDAN, runner=lambda *_a, **_k: result,
                                                        diagnostics=diagnostics)
-        self.assertEqual([c.username for c in candidates], ['fast', 'slower', 'larger queue', 'queued', 'no duration', 'low bitrate'])
-        self.assertIsNone(candidates[-2].seconds)
-        self.assertLess(candidates[-1].bitrate, 315)
+        self.assertEqual([c.username for c in candidates], ['fast', 'slower', 'larger queue', 'queued', 'no duration'])
+        self.assertIsNone(candidates[-1].seconds)
         self.assertTrue(any('126 results received' in line for line in diagnostics))
         self.assertTrue(any('bitrate kbps=128' in line for line in diagnostics))
 

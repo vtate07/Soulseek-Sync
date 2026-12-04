@@ -67,7 +67,8 @@ class BitratePolicyTests(unittest.TestCase):
         self.assertTrue(all(sync.candidate_is_lossless(c) for c in ranked[:2]))
         self.assertEqual([(c.extension, c.bitrate) for c in ranked[2:]],
                          [('.mp3', 320), ('.m4a', 256), ('.mp3', 128)])
-        self.assertTrue(all(not sync.advertised_quality(c) for c in ranked))
+        self.assertTrue(all(not sync.advertised_quality(c) for c in ranked[:-1]))
+        self.assertIn('320 kbps', sync.advertised_quality(ranked[-1]))
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'Requires FFmpeg and FFprobe')
@@ -184,8 +185,8 @@ class ConversionWorkflowTests(unittest.TestCase):
                 self.assertEqual(encoding['source_codec'], sync.probe(src)['codec'])
                 self.assertIn('lossy format conversion', saved['reason'])
 
-    def test_soulseek_m4a_download_publishes_a_verified_mp3(self):
-        source = self.fixtures/'aac-256.m4a'
+    def test_soulseek_alac_m4a_download_publishes_a_verified_mp3(self):
+        source = self.fixtures/'Artist - Song.m4a'
         candidate = sync.Candidate(4, 'peer/Artist - Song.m4a', 'Artist - Song.m4a',
                                    '.m4a', 'artist song', size=source.stat().st_size)
         item = {'artist': 'Artist', 'title': 'Song', 'uri': 'offline:song', 'seconds': 4}
@@ -200,8 +201,8 @@ class ConversionWorkflowTests(unittest.TestCase):
             sync.download_playlist_track({'name': 'Test'}, item, 'slsk://peer/Artist%20-%20Song.m4a',
                                          output, candidate=candidate, runner=transfer, extended_candidate=False)
         self.assertEqual(sync.probe(output)['codec'], 'mp3')
-        self.assertLessEqual(sync.measured_audio_bitrate(output), sync.measured_audio_bitrate(source))
-        self.assertEqual(sync.published_audio_quality(output)['measurements'][-1]['encoding']['source_codec'], 'aac')
+        self.assertEqual(sync.probe(output)['kbps'], 320)
+        self.assertEqual(sync.published_audio_quality(output)['measurements'][-1]['encoding']['source_codec'], 'alac')
         self.assertFalse(list(self.root.rglob('*.m4a')))
 
     def test_manual_lookup_and_library_conversion_keep_m4a_source(self):
@@ -224,15 +225,16 @@ class ConversionWorkflowTests(unittest.TestCase):
         shutil.copy2(self.fixtures/'aac-128.m4a', source)
         shutil.copy2(self.fixtures/'native.mp3', staged)
         unchanged = sync.audio_digest(original)
-        track = {'path': str(original), 'fingerprint': sync.fingerprint(original), 'action': {},
-                 'verified': {'staged': str(staged), 'candidate': {'codec': 'aac'},
+        track = {'path': str(original), 'fingerprint': sync.fingerprint(original), 'status': 'review',
+                 'action': {'kind': 'apply', 'manual_approval': True},
+                 'verified': {'staged': str(staged), 'candidate': {'codec': 'aac'}, 'applicable': True, 'aligned': True,
                               'original_hash': unchanged, 'staged_hash': sync.audio_digest(staged)}}
-        with self.assertRaisesRegex(ValueError, 'exceeds the retained lossy source bitrate'):
+        with self.assertRaisesRegex(ValueError, '320 kbps Soulseek source minimum'):
             overnight_library.apply(track, self.fail)
         self.assertEqual(sync.audio_digest(original), unchanged)
         self.assertFalse((self.root/'publication.mp3').exists())
 
-    def test_overnight_keeps_source_evidence_and_declines_a_worse_conversion(self):
+    def test_overnight_rejects_low_bitrate_aac_before_conversion(self):
         original = self.root/'Song.mp3'
         shutil.copy2(self.fixtures/'native.mp3', original)
         stage = self.root/'incoming'
@@ -243,9 +245,7 @@ class ConversionWorkflowTests(unittest.TestCase):
                                    size=incoming.stat().st_size)
         track = {'path': str(original), 'fingerprint': sync.fingerprint(original), 'manual_request': True,
                  'item': {'artist': 'Artist', 'title': 'Song', 'uri': '', 'seconds': 4}}
-        verified = overnight_audio.verify(track, candidate, incoming, stage, stage/'verify', self.cfg, 3)
-        self.assertEqual(verified['candidate']['codec'], 'aac')
-        self.assertLessEqual(sync.measured_audio_bitrate(Path(verified['staged'])), sync.measured_audio_bitrate(incoming))
-        self.assertFalse(verified['applicable'])
-        self.assertFalse(verified['safe'])
+        with patch.object(sync, 'handle_audio') as convert, self.assertRaisesRegex(ValueError, '320 kbps'):
+            overnight_audio.verify(track, candidate, incoming, stage, stage/'verify', self.cfg, 3)
+        convert.assert_not_called()
         self.assertEqual(original.read_bytes(), (self.fixtures/'native.mp3').read_bytes())

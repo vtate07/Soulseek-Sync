@@ -441,7 +441,7 @@ class PlaylistWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'filename'):
             sync.get_direct_link({}, candidate)
 
-    def test_extended_mp3_download_backs_up_and_replaces_original(self):
+    def test_extended_mp3_download_saves_candidate_separately(self):
         original = self.root / "Artist - Song.mp3"
         original.write_bytes(b"original audio")
         item = {"path": original, "artist": "Artist", "title": "Song", "seconds": 200}
@@ -470,9 +470,11 @@ class PlaylistWorkflowTests(unittest.TestCase):
                 patch.object(sync, "handle_audio", side_effect=handle), \
                 patch.object(sync.audio_quality, "measure", return_value={"decoded_duration": 300, "cutoff_hz": 20000}):
             status, notes, backup = sync.auto_upgrade(item, candidate, runner=runner)
-        self.assertEqual(status, "UPGRADED", notes)
-        self.assertEqual(original.read_bytes(), b"extended audio")
-        self.assertEqual(Path(backup).read_bytes(), b"original audio")
+        self.assertEqual(status, "REVIEW", notes)
+        self.assertEqual(original.read_bytes(), b"original audio")
+        alternate, = (set(self.root.glob('*.mp3')) - {original})
+        self.assertEqual(alternate.read_bytes(), b"extended audio")
+        self.assertEqual(backup, '')
         cmd = commands[0]
         self.assertEqual(cmd[cmd.index("--pref-format") + 1], "mp3")
         self.assertFalse(Path(cmd[cmd.index("--output-dir") + 1]).exists())

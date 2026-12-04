@@ -3,12 +3,14 @@ from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+from textwrap import shorten
 from queue import Empty, Queue
 import threading
 import time
 from tkinter import filedialog
 
 import overnight_audio as audio
+from overnight_library import approval_blocker
 from overnight_backend import DEFAULT_ENDPOINT
 from overnight_selection import MANUAL_REQUEST, ManualLibrary
 from overnight_upgrade import (QUEUE_AUTO, QUEUE_ORDERS, SETTINGS_KEY, Scheduler, Settings, Store,
@@ -30,8 +32,6 @@ STATUS = {
 }
 MODE = {'running': 'Running', 'paused': 'Paused · monitoring existing jobs',
         'draining': 'Finishing active downloads', 'stopping': 'Stopping', 'ended': 'Session finished'}
-REVIEW = 'Review before replacing'
-AUTOMATIC = 'Automatically apply safe upgrades'
 
 
 def duration(seconds):
@@ -69,15 +69,24 @@ def review_details(track):
     source = verified.get('candidate', {})
     replacement = verified.get('replacement', {})
 
-    def describe(meta, verdict):
+    def describe(label, meta, verdict):
         duration = meta.get('duration')
-        text = quality(meta) + (f' · {duration:.3f} s' if duration is not None else '')
-        return text + ' · ' + (verdict.get('status') or 'Verdict unavailable')
+        length = f' · {duration:.3f} s' if duration is not None else ''
+        lines = [f'{label} · Encoded {quality(meta)}{length} · {verdict.get("status") or "Analysis unavailable"}']
+        if verdict:
+            tier = verdict.get('source_quality') or sync.audio_quality.source_quality(verdict)
+            lines.append(f'Suspected quality · {tier}')
+        if ceiling := verdict.get('spectral_ceiling'):
+            lines.append(f"Spectral ceiling · ~{ceiling['edge_hz']/1000:.2f} kHz across "
+                         f"{ceiling['matching']} of {ceiling['sampled']} excerpts")
+        if verdict.get('high_band_db') is not None:
+            lines.append(f"High-band energy · {verdict['high_band_db']:.1f} dB relative to 11–15.5 kHz")
+        return '\n'.join(lines)
 
     lines = [
-        f"Original · {describe(original, comparison.get('original', {}))}",
-        f"Source · {describe(source, comparison.get('source', {}))}",
-        f"Staged MP3 · {describe(replacement, comparison.get('replacement', {}))}",
+        describe('Original', original, comparison.get('original', {})),
+        describe('Source', source, comparison.get('source', {})),
+        describe('Staged MP3', replacement, comparison.get('replacement', {})),
     ]
     if 'duration_delta' in initial:
         delta = initial['duration_delta']
@@ -323,10 +332,7 @@ class OvernightWindow:
         safety = ttk.Frame(self.setup)
         safety.grid(row=1, column=1, sticky='w', pady=(6, 0))
         ttk.Label(safety, text='Library safety').pack(side='left', padx=(0, 6))
-        self.application = tk.StringVar(value=REVIEW)
-        self.safety_box = ttk.Combobox(safety, state='readonly', width=32, textvariable=self.application,
-                                      values=(REVIEW, AUTOMATIC))
-        self.safety_box.pack(side='left')
+        ttk.Label(safety, text='Every replacement requires approval').pack(side='left')
         ttk.Label(options, text='Queue order').grid(row=1, column=2, sticky='w', padx=6)
         self.order = tk.StringVar(value=QUEUE_AUTO)
         self.order_box = ttk.Combobox(options, state='readonly', width=23, textvariable=self.order,
@@ -454,11 +460,9 @@ class OvernightWindow:
                 elif name == 'snapshot':
                     if data and (not self.state or self.state['id'] != data['id']):
                         self.set_fields(data['settings'])
-                        self.application.set(AUTOMATIC if data['automatic'] else REVIEW)
                         self.order.set(data.get('order', QUEUE_AUTO))
                     elif not data:
                         self.set_fields(asdict(saved_settings(sync.config_load())))
-                        self.application.set(REVIEW)
                     self.starting = False
                     self.state = data
                     self.refresh()
@@ -544,7 +548,6 @@ class OvernightWindow:
         if self.state:
             self.selection.grid_remove()
             self.manual.pack_forget()
-            self.safety_box.configure(state='disabled')
             self.order_box.configure(state='disabled')
             now = time.time()
             state = self.state
@@ -566,7 +569,6 @@ class OvernightWindow:
             self.selection.grid()
             if not self.manual.winfo_manager():
                 self.manual.pack(fill='x', pady=(2, 0), before=self.session_buttons)
-            self.safety_box.configure(state='readonly')
             self.order_box.configure(state='readonly')
             tracks = self.scope_tracks()
             selected = sum(t['path'] not in self.hidden_tracks for t in tracks)
@@ -720,7 +722,7 @@ class OvernightWindow:
             self.banner.set('Preparing overnight session…')
             self.update_buttons()
             self.controller.send('start', tracks, scope, settings, len(self.scope_tracks()),
-                                 self.application.get() == AUTOMATIC, self.order.get())
+                                 False, self.order.get())
         except (OSError, ValueError) as exc:
             self.show_error(str(exc))
 
@@ -761,84 +763,133 @@ class OvernightWindow:
             self.controller.send('cancel', track['id'])
 
     def review(self):
+        from tkinter import filedialog
+
         window = self.tk.Toplevel(self.window)
         window.title('Review Overnight Upgrades')
-        window.geometry('780x470')
+        window.geometry('740x480')
+        window.minsize(560, 330)
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(0, weight=1)
+        window.rowconfigure(1, weight=2)
         rows = [t for t in self.state['tracks'] if t['status'] in ('review', 'upgraded')]
-        listing = self.tk.Listbox(window, exportselection=False)
-        listing.pack(fill='both', expand=True, padx=8, pady=8)
+        listing_frame = self.ttk.Frame(window)
+        listing_frame.grid(row=0, column=0, sticky='nsew', padx=8, pady=6)
+        listing_frame.columnconfigure(0, weight=1)
+        listing_frame.rowconfigure(0, weight=1)
+        listing = self.tk.Listbox(listing_frame, exportselection=False, height=1)
+        listing.grid(row=0, column=0, sticky='nsew')
+        bar = self.ttk.Scrollbar(listing_frame, orient='vertical', command=listing.yview)
+        bar.grid(row=0, column=1, sticky='ns')
+        listing.configure(yscrollcommand=bar.set)
         for track in rows:
             item = track['item']
             listing.insert('end', f'{item["artist"]} – {item["title"]} · {STATUS[track["status"]]} · {request_type(track)}')
-        detail = self.tk.StringVar(value='Select a track to compare it with the staged MP3.')
-        self.ttk.Label(window, textvariable=detail, wraplength=740).pack(anchor='w', padx=8, pady=8)
-        def picked():
-            index = listing.curselection()
-            return rows[index[0]] if index else None
-        def show(_event):
-            track = picked()
-            apply_button.configure(state='normal' if track and track['status'] == 'review' and
-                                   can_apply(track) else 'disabled')
-            rollback_button.configure(state='normal' if track and track['status'] == 'upgraded' else 'disabled')
-            if track:
-                detail.set(review_details(track))
-            retain_button.configure(state='normal' if track and track['status'] == 'review' else 'disabled')
-            for button in (open_original_button, open_candidate_button):
-                button.configure(state='normal' if track else 'disabled')
-        listing.bind('<<ListboxSelect>>', show)
-        def open_staging():
-            track = picked()
-            if track:
-                self.controller.send('open', Path(track['verified']['staged']).parent)
-        def open_audio(original):
-            track = picked()
-            if track:
-                path = track['path'] if original else track['verified']['staged']
-                self.controller.send('open', Path(path))
 
-        def retain():
-            track = picked()
-            if track and track['status'] == 'review':
-                self.controller.send('retain', track['id'])
-                window.destroy()
+        detail_frame = self.ttk.Frame(window)
+        detail_frame.grid(row=1, column=0, sticky='nsew', padx=8, pady=6)
+        detail_frame.columnconfigure(0, weight=1)
+        detail_frame.rowconfigure(0, weight=1)
+        detail = self.tk.Text(detail_frame, wrap='word', height=1, width=1, state='disabled')
+        detail.grid(row=0, column=0, sticky='nsew')
+        bar = self.ttk.Scrollbar(detail_frame, orient='vertical', command=detail.yview)
+        bar.grid(row=0, column=1, sticky='ns')
+        detail.configure(yscrollcommand=bar.set)
 
-        def can_apply(track):
-            verified = track['verified']
-            return verified.get('applicable', verified.get('improved') is not False)
-        def mutate(action):
-            track = picked()
-            if not track:
-                return
-            if action == 'apply' and track['status'] != 'review' or action == 'rollback' and track['status'] != 'upgraded':
-                return
-            if action == 'apply' and not can_apply(track):
-                detail.set(track['verified']['alignment'])
-                return
-            prompt = ('Replace the original at its existing path? Confirm the recording and check cues in your DJ app. '
-                      'The original will be backed up.' if action == 'apply' else
-                      'Restore the original MP3 from its rollback copy?')
-            if not self.can_run():
-                detail.set('Finish the current download before applying or rolling back an upgrade')
-                return
-            if self.messagebox.askyesno('Overnight Quality Upgrade', prompt, parent=window):
-                self.starting = True
-                self.controller.send(action, track['id'])
-                window.destroy()
         controls = self.ttk.Frame(window)
-        controls.pack(pady=8)
-        self.ttk.Button(controls, text='Open Staging Folder', command=open_staging).pack(side='left', padx=4)
-        open_original_button = self.ttk.Button(controls, text='Open Existing File',
-                                               command=lambda: open_audio(True), state='disabled')
-        open_candidate_button = self.ttk.Button(controls, text='Preview Candidate',
-                                                command=lambda: open_audio(False), state='disabled')
-        retain_button = self.ttk.Button(controls, text='Retain Existing File', command=retain, state='disabled')
-        apply_button = self.ttk.Button(controls, text='Apply Upgrade', command=lambda: mutate('apply'), state='disabled')
-        rollback_button = self.ttk.Button(controls, text='Rollback', command=lambda: mutate('rollback'), state='disabled')
-        for button in (open_original_button, open_candidate_button, apply_button, retain_button, rollback_button):
-            button.pack(side='left', padx=4)
-        track = self.selected_track()
+        controls.grid(row=2, column=0, sticky='ew', padx=8, pady=(0, 8))
+        for column in range(4):
+            controls.columnconfigure(column, weight=1)
+        status = self.tk.StringVar()
+        note = self.ttk.Label(controls, textvariable=status, justify='left')
+        note.grid(row=0, column=0, columnspan=4, sticky='ew', pady=(0, 4))
+        controls.bind('<Configure>', lambda event: note.configure(wraplength=max(1, event.width - 8)))
+
+        def picked():
+            selection = listing.curselection()
+            return rows[selection[0]] if selection else None
+
+        def show(_event=None):
+            track = picked()
+            blocker = approval_blocker(track) if track else 'Select a track to compare.'
+            if track and track.get('action') and not track['action'].get('error'):
+                blocker = 'A publication action is in progress.'
+            if track and not blocker and not self.can_run():
+                blocker = 'Finish the current download before applying the upgrade.'
+            status.set(shorten(blocker, width=150, placeholder='…') if blocker else
+                       'Verified quality gain and timing. Apply Upgrade to approve.')
+            reviewed = bool(track and track['status'] == 'review')
+            staged = bool(track and Path(track['verified']['staged']).is_file())
+            for button, enabled in ((original_button, track), (candidate_button, staged), (staging_button, staged),
+                                    (apply_button, reviewed and not blocker),
+                                    (retain_button, reviewed and not track.get('action')),
+                                    (alternate_button, reviewed and staged and track['verified'].get('alternate')),
+                                    (retry_button, reviewed and not track.get('action')),
+                                    (rollback_button, track and track['status'] == 'upgraded')):
+                button.configure(state='normal' if enabled else 'disabled')
+            detail.configure(state='normal')
+            detail.delete('1.0', 'end')
+            if track:
+                extra = f'\nCandidates attempted · {track.get("attempt_count", 0)}'
+                if track.get('alternate_path'):
+                    extra += f'\nSaved alternate · {track["alternate_path"]}'
+                explanation = f'Apply unavailable · {blocker}\n\n' if blocker else ''
+                detail.insert('1.0', explanation + review_details(track) + extra)
+            detail.configure(state='disabled')
+
+        def open_audio(kind):
+            track = picked()
+            if track:
+                candidate = Path(track['verified']['staged'])
+                path = Path(track['path']) if kind == 'original' else candidate if kind == 'candidate' else candidate.parent
+                self.controller.send('open', path)
+
+        def action(name):
+            track = picked()
+            if track is None:
+                return
+            if name in ('apply', 'rollback', 'search_again') and not self.can_run():
+                status.set('Finish the current download before continuing.')
+                return
+            args = ()
+            if name in ('apply', 'rollback'):
+                if name == 'apply' and approval_blocker(track):
+                    show()
+                    return
+                prompt = ('Replace the original at its existing path? The original will be backed up.'
+                          if name == 'apply' else 'Restore the original from its rollback copy?')
+                if not self.messagebox.askyesno('Overnight Quality Upgrade', prompt, parent=window):
+                    return
+            elif name == 'save_alternate':
+                path = Path(track['path'])
+                destination = filedialog.asksaveasfilename(parent=window, initialdir=str(path.parent),
+                    initialfile=f'{path.stem} (Alternate).mp3', defaultextension='.mp3',
+                    filetypes=[('MP3 audio', '*.mp3')])
+                if not destination:
+                    return
+                args = (destination,)
+            self.controller.send(name, track['id'], *args)
+            window.destroy()
+
+        def button(row, column, label, command):
+            widget = self.ttk.Button(controls, text=label, command=command)
+            widget.grid(row=row, column=column, sticky='ew', padx=2, pady=2)
+            return widget
+
+        original_button = button(1, 0, 'Open Existing File', lambda: open_audio('original'))
+        candidate_button = button(1, 1, 'Preview Candidate', lambda: open_audio('candidate'))
+        staging_button = button(1, 2, 'Open Staging Folder', lambda: open_audio('folder'))
+        retry_button = button(1, 3, 'Search Again', lambda: action('search_again'))
+        apply_button = button(2, 0, 'Apply Upgrade', lambda: action('apply'))
+        alternate_button = button(2, 1, 'Save Alternate', lambda: action('save_alternate'))
+        retain_button = button(2, 2, 'Retain Existing File', lambda: action('retain'))
+        rollback_button = button(2, 3, 'Rollback', lambda: action('rollback'))
+        listing.bind('<<ListboxSelect>>', show)
+        selected = self.selected_track()
         for index, row in enumerate(rows):
-            if track and row['id'] == track['id']:
+            if (selected and row['id'] == selected['id']) or (not selected and index == 0):
                 listing.selection_set(index)
-                show(None)
+                listing.see(index)
                 break
+        show()
+        return window

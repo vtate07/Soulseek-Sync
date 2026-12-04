@@ -7,11 +7,9 @@ import shutil
 from subprocess import TimeoutExpired
 
 import soulseek_dj_sync as sync
-from library_filenames import read_tags
 from overnight_library import digest
 import overnight_timing as timing
 from overnight_selection import title_with_version
-from playlist_downloads import versioned_title
 
 
 YOUTUBE = 'youtube_opus_q0'
@@ -130,37 +128,27 @@ def eligible_tracks(cfg):
 
 
 def assess(item, candidate, tolerance, *, manual=False):
-    issue, score = sync.assess(item, candidate, require_extended=False, tolerance=tolerance)
+    issue, score = sync.assess(item, candidate, require_extended=False, tolerance=tolerance,
+                               compare_release=True)
     if not issue:
         original = sync.source_title(sync.credit_info(item))
-        proposed = candidate.matched_title
-        if (sync.RADIO_LABEL.search(original) and not sync.RADIO_LABEL.search(proposed)
-                and candidate.seconds and candidate.seconds - item['seconds'] > tolerance):
-            issue = 'Longer candidate does not identify the requested short edit'
         remaster = r'\b(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?\b'
-        if re.findall(remaster, original.casefold()) != re.findall(remaster, proposed.casefold()):
+        if re.findall(remaster, original.casefold()) != re.findall(remaster, candidate.matched_title.casefold()):
             issue = 'Remaster identity differs from the reference'
-        if manual:
-            remixers = item.get('remixers') or ()
-            if versioned_title(original, remixers=remixers)[1] != versioned_title(proposed, remixers=remixers)[1]:
-                issue = 'Mix or edit label differs from the selected recording'
     candidate.score = score if not issue else 0
     return issue or sync.advertised_quality(candidate)
 
 
-def confirm_manual_tags(item, incoming):
-    tags = read_tags(incoming, with_duration=True)
-    artist, title = tags.get('artist', ''), title_with_version(tags)
-    credits = sync.credit_info(item)
-    if artist and sync.nrm(artist) not in ('unknown', 'unknown artist', 'various artists'):
-        if not sync.candidate_identity(credits, 'Track.mp3', '', artist).artist_ok:
-            raise ValueError('Embedded artist differs from the selected recording')
-    if title and sync.nrm(title) not in ('unknown', 'unknown title', 'untitled track'):
-        remixers = item.get('remixers') or ()
-        core, labels = versioned_title(sync.source_title(credits), remixers=remixers)
-        candidate_core, candidate_labels = versioned_title(title, remixers=remixers)
-        if core != candidate_core or (candidate_labels and candidate_labels != labels):
-            raise ValueError('Embedded title or version differs from the selected recording')
+def release_mismatch(original, *proposals):
+    requested = sync.release_form(original)
+    short = {'7-inch', 'radio edit'}
+    long = {'12-inch', 'extended mix', 'club mix'}
+    for title in proposals:
+        offered = sync.release_form(title)
+        if (requested in short and offered in long) or (requested in long and offered in short):
+            return f'Release labels differ: {requested} and {offered}'
+    return ''
+
 
 
 def check_original(track):
@@ -185,10 +173,10 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
             or (candidate.size and incoming.stat().st_size != candidate.size)):
         raise sync.AudioIntegrityFailure('Incomplete or unexpected audio file in transfer staging')
     original = check_original(track)
-    manual = track.get('manual_request', False)
-    sync.confirm_downloaded_identity(track['item'], candidate, incoming)
-    if manual:
-        confirm_manual_tags(track['item'], incoming)
+    embedded = sync.confirm_downloaded_identity(track['item'], candidate, incoming, compare_release=True)
+    title = sync.soulseek_title(track['item'])
+    proposed = candidate.matched_title or Path(candidate.filename).stem
+    version_issue = release_mismatch(title, proposed, title_with_version(embedded or {}))
     original_path = Path(track['path'])
     original_hash = digest(original_path)
     preset = cfg.get('quality_preset')
@@ -198,11 +186,23 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
         error = (sync.AudioIntegrityFailure if set(quality['codes']) & {'decode', 'truncation', 'transfer_size', 'probe'}
                  else ValueError)
         raise error(quality['reason'])
+    measured_kbps = sync.verify_soulseek_source(incoming, quality)
     metadata = {**quality['metadata'], 'duration': quality['decoded_duration']}
+    if measured_kbps is not None:
+        metadata['kbps'] = measured_kbps
     candidate.seconds = metadata['duration']
-    issue = assess({**track['item'], 'seconds': original['duration']}, candidate, tolerance, manual=manual)
+    issue = assess({**track['item'], 'seconds': original['duration']}, candidate, tolerance)
     if issue:
-        raise ValueError('Decoded audio: ' + issue)
+        # A trusted filename/artist may omit the older release's form. Keep a
+        # distinct arrangement eligible for alternate review, never as a replacement.
+        has_release_label = sync.release_form(title) or sync.release_form(candidate.matched_title)
+        if not has_release_label or not any(label in issue for label in ('shorter than reference', 'longer than reference')):
+            raise ValueError('Decoded audio: ' + issue)
+        version_issue = version_issue or ('Decoded duration differs from the requested release. ' + issue)
+    source_pcm = sync.pcm_sha256(incoming, 24)
+    if source_pcm and any(attempt.get('verification', {}).get('source_pcm') == source_pcm
+                          for attempt in track.get('attempts', ())):
+        raise ValueError('Duplicate audio: decoded PCM matches a previously compared candidate')
 
     work.mkdir(parents=True, exist_ok=True)
     source = work / ('candidate' + incoming.suffix.lower())
@@ -233,7 +233,22 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
     comparison = timing.compare(original_path, staged, original_meta, replacement_meta)
     final_timing = comparison
     correction = None
-    if improved_quality and comparison.get('correction_possible'):
+    original_pcm = None
+    same_audio = False
+    for compared_path, compared_meta in ((incoming, metadata), (staged, replacement_meta)):
+        if (compared_meta['sample_rate'] != original_meta['sample_rate'] or
+                compared_meta['channels'] != original_meta['channels'] or
+                abs(compared_meta['duration'] - original_meta['duration']) >= .001):
+            continue
+        original_pcm = original_pcm or sync.pcm_sha256(original_path, 24)
+        compared_pcm = source_pcm if compared_path == incoming else sync.pcm_sha256(compared_path, 24)
+        if original_pcm and original_pcm == compared_pcm:
+            same_audio = True
+            break
+    if same_audio:
+        quality_level, quality_reason = 'No demonstrated improvement', 'Decoded PCM is identical to the existing file'
+        improved_quality = False
+    if improved_quality and not version_issue and comparison.get('correction_possible'):
         corrected, corrected_analysis, correction = verify_correction(
             original_path, original_meta, source, quality, baseline, staged, work, preset)
         if corrected is not None:
@@ -245,22 +260,25 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
             final_timing = {**comparison, 'reason': correction['reason']}
 
     aligned = final_timing['status'] in ('Verified compatible', 'Compatible after verified timing correction')
-    improved = improved_quality and aligned
-    applicable = improved and original_path.suffix.lower() == '.mp3'
+    improved = improved_quality and aligned and not version_issue
     substantial = max(sync.quality_rank(quality), sync.quality_rank(replacement)) >= 2
-    if manual and substantial:
-        applicable = False
-    advisory_codes = {'spectrum', 'high_band'}
-    safe = (applicable and not substantial
-            and (set(quality['codes']) | set(replacement['codes'])) <= advisory_codes)
-    decision = ('Ready to apply under current safety settings' if safe else
-                'Ready for manual approval' if applicable else
-                'Rejected' if quality_level == 'Worse candidate' else 'Review required')
-    label = 'Better Quality Found — Timing Review Required' if improved_quality and not aligned else quality_level
-    details = [label, quality_reason, final_timing['reason']]
+    applicable = improved and original_path.suffix.lower() == '.mp3' and not substantial
+    blocked = (version_issue or (final_timing['reason'] if not aligned else '')
+               or (quality_reason if not improved_quality else '')
+               or ('Candidate has a substantial audio warning' if substantial else '')
+               or ('Same-path application requires an MP3 original' if original_path.suffix.lower() != '.mp3' else ''))
+    alternate = improved_quality and not substantial
+    decision = ('Better quality found — ready for approval' if applicable else
+                'Different mix/version — keep separately' if version_issue and alternate else
+                'Likely improvement — review required' if alternate else
+                'Candidate worse than existing — rejected' if quality_level == 'Worse candidate' else
+                'Search candidate does not qualify for approval')
+    details = [decision, quality_reason, final_timing['reason']]
+    if version_issue:
+        details.append(version_issue)
     if not aligned:
         details.append(timing_description(comparison))
-    if manual and substantial:
+    if substantial:
         details.append('Candidate has a substantial audio warning')
     if original_path.suffix.lower() != '.mp3':
         details.append('The staged MP3 is available for review. Same-path application requires an MP3 original')
@@ -273,7 +291,9 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
     return {'staged': str(staged), 'original_hash': original_hash, 'staged_hash': digest(staged),
             'original': original_meta, 'candidate': metadata, 'replacement': replacement_meta,
             'quality': event['reason'], 'replacement_status': replacement['status'],
-            'improved': improved, 'applicable': applicable, 'safe': safe,
+            'improved': improved, 'applicable': applicable, 'safe': applicable,
+            'approval_blocker': blocked, 'alternate': alternate, 'source_pcm': source_pcm,
+            'version_issue': version_issue,
             'aligned': aligned, 'alignment': alignment_note, 'share': sync.candidate_detail(candidate),
             'identity': {'score': candidate.score, 'title': candidate.matched_title,
                          'artist_evidence': candidate.artist_evidence},
@@ -292,7 +312,7 @@ def measured_metadata(analysis):
 def quality_evidence(analysis):
     fields = ('status', 'reason', 'codes', 'severity', 'preset', 'cutoff_hz', 'spectral_ceiling', 'ceiling_segments',
               'high_band_db', 'channel_peaks', 'decode_error', 'decoded_duration', 'upconversion',
-              'transfer_size_verified', 'encoding')
+              'transfer_size_verified', 'encoding', 'source_quality')
     return {key: analysis[key] for key in fields if key in analysis}
 
 

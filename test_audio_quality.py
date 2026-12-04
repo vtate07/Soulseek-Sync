@@ -195,7 +195,7 @@ class NativeQualityTests(unittest.TestCase):
         self.assertEqual(self.analyze(name, expected_duration=24)['status'], 'REVIEW')
         self.assertEqual(self.analyze(name, expected_duration=27)['status'], 'FAIL')
 
-    def test_recovered_mp3_can_publish_as_last_resort_and_queues_upgrade(self):
+    def test_recovered_existing_mp3_is_playable_but_damaged_transfer_is_rejected(self):
         target = self.library / 'selected.mp3'
         source = self.file('missing-xing-damaged.mp3')
         share = sync.Candidate(24, 'peer/Song.mp3', 'Song.mp3', '.mp3', 'fixture',
@@ -211,15 +211,11 @@ class NativeQualityTests(unittest.TestCase):
             result, _, _ = sync.download_soulseek_candidates(
                 self.playlist, self.item, target, [share], [], extended_candidate=False,
                 existing=None, progress=None, attempted=set())
-        self.assertEqual(result[:2], (target, 'LAST_RESORT'))
-        self.assertEqual(target.read_bytes(), source.read_bytes())
-        self.assertIn('MP3 packet error', sync.published_audio_quality(target)['reason'])
-        rescan = sync.analyze_audio(target)
+        self.assertIsNone(result)
+        self.assertFalse(target.exists())
+        rescan = sync.analyze_audio(source, expected_duration=24)
         self.assertEqual(rescan['status'], 'REVIEW')
         self.assertEqual(rescan['expected_duration'], 24)
-        prioritized, = overnight_audio.eligible_tracks(self.cfg)
-        self.assertEqual(prioritized['path'], str(target))
-        self.assertGreater(prioritized['priority'], 0)
 
     def test_valid_formats_and_mp3_padding(self):
         for name in ('master.flac', 'valid.aiff', 'direct.mp3', 'valid.wav', 'estimated.mp3'):
@@ -306,6 +302,7 @@ class NativeQualityTests(unittest.TestCase):
         clean = self.analyze('direct.mp3')
         self.assertEqual(clean['status'], 'PASS')
         self.assertIsNone(clean['spectral_ceiling'])
+        self.assertEqual(clean['source_quality'], 'Broad high-frequency support')
         dark = self.analyze('dark-320.mp3')
         self.assertEqual(dark['status'], 'REVIEW')
         self.assertIsNone(dark['spectral_ceiling'])
@@ -315,6 +312,8 @@ class NativeQualityTests(unittest.TestCase):
         suspected = self.analyze('limited-320.mp3')
         self.assertEqual(suspected['status'], 'REVIEW')
         self.assertIn('sustained_ceiling', suspected['codes'])
+        self.assertIn('Suspected lower-bitrate source', suspected['source_quality'])
+        self.assertGreaterEqual(suspected['metadata']['kbps'], 319.9)
         self.assertNotIn('upconversion', suspected)
         self.assertGreaterEqual(suspected['spectral_ceiling']['matching'], 5)
         self.assertAlmostEqual(suspected['spectral_ceiling']['edge_hz'], 15500, delta=600)
@@ -480,8 +479,8 @@ class NativeQualityTests(unittest.TestCase):
         states = {call.kwargs['index']: call.kwargs['state'] for call in events.call_args_list
                   if call.args == ('track',)}
         self.assertEqual(list(states.values()), ['FALLBACK', 'REVIEW', 'REVIEW', 'LAST_RESORT', 'FAILED',
-                                                 'FALLBACK', 'LAST_RESORT'])
-        self.assertEqual(len(rows), 6)
+                                                 'FALLBACK', 'FAILED'])
+        self.assertEqual(len(rows), 5)
         outlier = next(Path(row['local_file']) for row in rows if row['track'].endswith('Outlier'))
         self.assertEqual(outlier.read_bytes(), self.file('limited-320.mp3').read_bytes())
         self.assertIn('ceiling', sync.published_audio_quality(outlier)['reason'])
@@ -490,9 +489,9 @@ class NativeQualityTests(unittest.TestCase):
         self.assertFalse(list(sync.DATA.glob('ranked-*')))
         with sync.db() as cx:
             self.assertEqual(cx.execute("SELECT COUNT(*) FROM events WHERE status='FAKE_QUALITY_SKIPPED'").fetchone()[0], 0)
-            self.assertEqual(cx.execute('SELECT COUNT(*) FROM published_audio_quality').fetchone()[0], 6)
+            self.assertEqual(cx.execute('SELECT COUNT(*) FROM published_audio_quality').fetchone()[0], 5)
         priorities = overnight_audio.eligible_tracks(self.cfg)
-        self.assertEqual({track['item']['title'] for track in priorities}, {'Lower native', 'Only clipped', 'Outlier', 'Warning'})
+        self.assertEqual({track['item']['title'] for track in priorities}, {'Only clipped', 'Outlier', 'Warning'})
 
 
     def test_previously_held_review_publishes_automatically_if_no_better_share(self):
