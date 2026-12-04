@@ -24,7 +24,7 @@ def current_quality(path):
                          (sync.quality_identity(path), sync.audio_quality.VERSION)).fetchone()
     if row:
         evidence = json.loads(row['payload'])
-        status = 'FAIL' if evidence.get('probe_error') else sync.audio_quality.assess(evidence)['status']
+        status = 'FAIL' if evidence.get('probe_error') else sync.audio_quality.assess(evidence, preset=sync.config_load().get('quality_preset'))['status']
         return status, evidence.get('metadata', {})
     return 'Not analyzed', {}
 

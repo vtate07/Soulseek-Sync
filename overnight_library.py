@@ -1,15 +1,12 @@
 """Audio alignment and recoverable, same-path MP3 publication."""
-import array
 import hashlib
-import math
 import os
 from pathlib import Path
 import shutil
-import subprocess
-import sys
 import tempfile
 
 import soulseek_dj_sync as sync
+import overnight_timing as timing
 
 
 def digest(path):
@@ -21,47 +18,8 @@ def digest(path):
 
 
 def alignment(original, replacement, before, after, work):
-    if (before['channels'] != after['channels'] or before['sample_rate'] != after['sample_rate']
-            or abs(before['duration'] - after['duration']) > .05):
-        return False, 'Duration, channel count or sample rate changed; check cues and beatgrids'
-    channels = before['channels']
-    temporary = [work / 'original.pcm.tmp', work / 'replacement.pcm.tmp']
-    try:
-        for path, target in zip((original, replacement), temporary):
-            result = sync.run_command(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-y', '-i', str(path),
-                                       '-map', '0:a:0', '-ar', '4000', '-c:a', 'pcm_s16le',
-                                       '-f', 's16le', str(target)], capture_output=True, timeout=180)
-            if result.returncode:
-                return False, 'Audio alignment could not be measured'
-        if abs(temporary[0].stat().st_size - temporary[1].stat().st_size) > 80 * channels:
-            return False, 'Decoded lengths differ by more than 10 ms; check cues and beatgrids'
-        checked = 0
-        with temporary[0].open('rb') as left, temporary[1].open('rb') as right:
-            while True:
-                samples = [array.array('h', stream.read(8000 * channels)) for stream in (left, right)]
-                if sys.byteorder == 'big':
-                    for values in samples:
-                        values.byteswap()
-                count = min(map(len, samples))
-                if count < 800 * channels:
-                    break
-                for channel in range(channels):
-                    a, b = (values[channel:count:channels] for values in samples)
-                    aa, bb = sum(x * x for x in a), sum(y * y for y in b)
-                    if max(aa, bb) < len(a) * 30 ** 2:
-                        continue
-                    similarity = sum(x * y for x, y in zip(a, b)) / math.sqrt(aa * bb) if aa and bb else 0
-                    if similarity < .995:
-                        return False, 'Waveform alignment differs; check the edit, cues and beatgrids'
-                    checked += 1
-        if checked >= 3 * channels:
-            return True, 'Decoded lengths and one-second waveform blocks agree at zero offset'
-        return False, 'Insufficient audible samples to establish alignment'
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        return False, f'Audio alignment could not be measured: {exc}'
-    finally:
-        for path in temporary:
-            path.unlink(missing_ok=True)
+    measured = timing.compare(original, replacement, before, after, search_offset=False)
+    return measured['status'] == 'Verified compatible', measured['reason']
 
 
 def tag_bounds(path):

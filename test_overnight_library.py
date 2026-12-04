@@ -66,12 +66,32 @@ class OvernightLibraryTests(unittest.TestCase):
     def test_filtered_candidate_requires_quality_gain_to_replace_original(self):
         verified = self.verify(self.transcode)
         self.assertFalse(verified['safe'])
-        self.assertIn('did not demonstrate a quality gain', verified['alignment'])
+        self.assertEqual(verified['quality_comparison']['assessment'], 'No demonstrated improvement')
         self.assertTrue(Path(verified['staged']).is_file())
         self.track['verified'] = verified
         self.track['action'] = {'kind': 'apply', 'token': 'uncertain', 'previous': self.track['fingerprint']}
         with self.assertRaisesRegex(ValueError, 'compatible improvement'):
             library.apply(self.track, lambda: None)
+        self.assertEqual(library.digest(self.path), library.digest(self.original))
+
+    def test_corrected_candidate_can_be_applied_and_rolled_back_at_the_same_path(self):
+        source = self.stage / 'with-silent-intro.flac'
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(self.good),
+                        '-af', 'adelay=155:all=1', str(source)], check=True, timeout=20)
+        verified = self.verify(source)
+        self.assertTrue(verified['safe'], verified['alignment'])
+        self.assertEqual(verified['timing_alignment']['status'], 'Compatible after verified timing correction')
+        self.assertAlmostEqual(verified['initial_timing']['offset'], .155, delta=.001)
+        self.assertLessEqual(abs(verified['timing_alignment']['waveform_duration_delta']), .010)
+        self.assertEqual(library.digest(self.path), library.digest(self.original))
+        self.track.update(verified=verified, manual_request=True,
+                          action={'kind': 'apply', 'token': 'timing-apply', 'previous': self.track['fingerprint']})
+        library.apply(self.track, lambda: None)
+        self.assertEqual(self.track['status'], 'upgraded')
+        self.assertTrue(self.path.is_file())
+        self.assertEqual(library.digest(self.track['publication']['backup']), library.digest(self.original))
+        self.track['action'] = {'kind': 'rollback', 'token': 'timing-rollback', 'previous': sync.fingerprint(self.path)}
+        library.rollback(self.track, lambda: None)
         self.assertEqual(library.digest(self.path), library.digest(self.original))
 
     def test_verified_upgrade_preserves_tags_and_rollback_recovers(self):
@@ -197,6 +217,6 @@ class OvernightLibraryTests(unittest.TestCase):
         before = library.digest(self.path)
         verified = self.verify(self.good)
         self.assertFalse(verified['applicable'])
-        self.assertIn('original format and path are preserved', verified['alignment'])
+        self.assertIn('Same-path application requires an MP3 original', verified['alignment'])
         self.assertEqual(Path(verified['staged']).suffix, '.mp3')
         self.assertEqual(library.digest(self.path), before)

@@ -29,7 +29,16 @@ def show(app):
     start.pack(side='left', padx=6)
     cancel = ttk.Button(toolbar, text='Stop', command=stop.set, state='disabled')
     cancel.pack(side='left')
-    ttk.Label(toolbar, text=f'Spectral target {engine.MIN_CUTOFF_HZ:,} Hz').pack(side='left', padx=12)
+    preset = tk.StringVar(value=engine.audio_quality.preset_name(cfg.get('quality_preset')))
+    presets = ttk.Combobox(toolbar, textvariable=preset, state='readonly', width=9,
+                           values=tuple(engine.audio_quality.PRESETS))
+    presets.pack(side='left', padx=(12, 0))
+    def save_preset(_event):
+        current = engine.config_load()
+        current['quality_preset'] = preset.get()
+        engine.config_save(current)
+    presets.bind('<<ComboboxSelected>>', save_preset)
+    ttk.Label(toolbar, text=f'Spectral target {engine.MIN_CUTOFF_HZ:,} Hz').pack(side='left', padx=8)
     ttk.Label(frame, textvariable=status, wraplength=970).pack(anchor='w')
     table = ttk.Frame(frame)
     table.pack(fill='both', expand=True, pady=8)
@@ -53,6 +62,7 @@ def show(app):
         index = selected()
         start.configure(state='disabled' if busy else 'normal')
         cancel.configure(state='normal' if busy else 'disabled')
+        presets.configure(state='disabled' if busy else 'readonly')
         save.configure(state='normal' if rows and not busy else 'disabled')
         for button in (picture, listen):
             button.configure(state='normal' if index is not None and not busy else 'disabled')

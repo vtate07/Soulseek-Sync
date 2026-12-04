@@ -120,7 +120,8 @@ def config_load():
         return default_config()
     d = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     initial = default_config()
-    d.pop('quality_preset', None)
+    if 'quality_preset' in d and d['quality_preset'] != audio_quality.preset_name(d['quality_preset']):
+        d.pop('quality_preset')
     initial.update(d)
     return initial
 
@@ -128,7 +129,10 @@ def config_load():
 def config_save(cfg):
     DATA.mkdir(parents=True, exist_ok=True)
     tmp = CONFIG_FILE.with_suffix(".tmp")
-    settings = {key: value for key, value in cfg.items() if key != 'quality_preset'}
+    settings = dict(cfg)
+    if ('quality_preset' in settings and
+            settings['quality_preset'] != audio_quality.preset_name(settings['quality_preset'])):
+        settings.pop('quality_preset')
     tmp.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     tmp.replace(CONFIG_FILE)
 
@@ -294,7 +298,7 @@ def quality_identity(path):
     return ':'.join(str(v) for v in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
 
 
-def analyze_audio(path, *, policy='scan', expected_bytes=None, expected_duration=None):
+def analyze_audio(path, *, policy='scan', expected_bytes=None, expected_duration=None, preset=None):
     """Cache file measurements; evaluate transfer and format policy for each caller."""
     path = Path(path).expanduser().resolve()
     evidence = {'metadata': {}}
@@ -363,8 +367,8 @@ def analyze_audio(path, *, policy='scan', expected_bytes=None, expected_duration
             expected_duration = published['measurements'][-1].get('expected_duration')
     if not policy_error and not evidence.get('decode_error') and not evidence.get('unsupported'):
         check_pcm_provenance(path, evidence, policy)
-    return audio_quality.assess(evidence, policy_error=policy_error,
-                                expected_duration=expected_duration)
+    return audio_quality.assess(evidence, policy_error=policy_error, expected_duration=expected_duration,
+                                preset=preset or config_load().get('quality_preset'))
 
 
 def pcm_sha256(path, depth):
@@ -470,7 +474,8 @@ def published_audio_quality(path):
         return None
     quality = json.loads(row['payload'])
     if not quality['last_resort']:
-        assessments = (audio_quality.assess(item) for item in quality['measurements'])
+        preset = config_load().get('quality_preset')
+        assessments = (audio_quality.assess(item, preset=preset) for item in quality['measurements'])
         strongest = max(assessments, key=quality_rank, default=None)
         if strongest and quality_rank(strongest) > quality['rank']:
             quality.update(rank=quality_rank(strongest), reason=strongest['reason'])
@@ -541,11 +546,13 @@ def spectrogram(path, label, *, output_dir=None, duration=None):
     return str(png) if png.is_file() else None
 
 
-def encode_mp3(source, destination, *, sample_rate=None):
+def encode_mp3(source, destination, *, sample_rate=None, audio_filter=None):
     command = ['ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror',
                '-y', '-i', str(source), '-map', '0:a:0', '-map_metadata', '0',
                '-map', '0:v:disp:attached_pic?', '-c:v', 'copy', '-c:a', 'libmp3lame', '-b:a', '320k',
                '-id3v2_version', '3']
+    if audio_filter is not None:
+        command += ['-af', audio_filter]
     if sample_rate is not None:
         command += ['-ar', str(sample_rate)]
     result = run_command(command + [str(destination)], capture_output=True, text=True, timeout=180)

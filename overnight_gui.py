@@ -51,8 +51,45 @@ def quality(meta):
 def file_values(track):
     path = Path(track['path'])
     kbps = track.get('current_kbps')
+    verified = track.get('verified') or track.get('compared') or {}
+    measured = verified.get('quality_comparison', {}).get('original', {})
+    status = measured.get('status') or track.get('current_quality')
+    if status in (None, 'Not analyzed') and verified.get('original'):
+        status = 'Analysis unavailable'
     return (path.name, track.get('current_format') or path.suffix[1:].upper(),
-            f'{kbps:.0f} kbps' if kbps else '', track.get('current_quality', ''))
+            f'{kbps:.0f} kbps' if kbps else '', status or '')
+
+
+def review_details(track):
+    verified = track['verified']
+    comparison = verified.get('quality_comparison', {})
+    timing = verified.get('timing_alignment', {})
+    initial = verified.get('initial_timing', {})
+    original = verified.get('original', {})
+    source = verified.get('candidate', {})
+    replacement = verified.get('replacement', {})
+
+    def describe(meta, verdict):
+        duration = meta.get('duration')
+        text = quality(meta) + (f' · {duration:.3f} s' if duration is not None else '')
+        return text + ' · ' + (verdict.get('status') or 'Verdict unavailable')
+
+    lines = [
+        f"Original · {describe(original, comparison.get('original', {}))}",
+        f"Source · {describe(source, comparison.get('source', {}))}",
+        f"Staged MP3 · {describe(replacement, comparison.get('replacement', {}))}",
+    ]
+    if 'duration_delta' in initial:
+        delta = initial['duration_delta']
+        lines.append(f'Duration difference · {delta*1000:+.1f} ms')
+    offset = initial.get('offset')
+    if offset is not None:
+        lines.append(f'Audio offset before correction · {offset*1000:+.1f} ms')
+    if timing.get('status') == 'Compatible after verified timing correction':
+        lines.append(f"Verified residual duration difference · {timing['duration_delta']*1000:+.1f} ms")
+    lines.extend(filter(None, (comparison.get('assessment'), timing.get('status'),
+                               verified.get('decision'), verified.get('alignment'), verified.get('share'))))
+    return '\n'.join(lines)
 
 
 def request_type(track):
@@ -744,14 +781,27 @@ class OvernightWindow:
                                    can_apply(track) else 'disabled')
             rollback_button.configure(state='normal' if track and track['status'] == 'upgraded' else 'disabled')
             if track:
-                verified = track['verified']
-                detail.set(f'{quality(verified["original"])} → {quality(verified["replacement"])}\n'
-                           f'{verified["quality"]}\n{verified.get("alignment", "")}\n{track["path"]}')
+                detail.set(review_details(track))
+            retain_button.configure(state='normal' if track and track['status'] == 'review' else 'disabled')
+            for button in (open_original_button, open_candidate_button):
+                button.configure(state='normal' if track else 'disabled')
         listing.bind('<<ListboxSelect>>', show)
         def open_staging():
             track = picked()
             if track:
                 self.controller.send('open', Path(track['verified']['staged']).parent)
+        def open_audio(original):
+            track = picked()
+            if track:
+                path = track['path'] if original else track['verified']['staged']
+                self.controller.send('open', Path(path))
+
+        def retain():
+            track = picked()
+            if track and track['status'] == 'review':
+                self.controller.send('retain', track['id'])
+                window.destroy()
+
         def can_apply(track):
             verified = track['verified']
             return verified.get('applicable', verified.get('improved') is not False)
@@ -777,9 +827,14 @@ class OvernightWindow:
         controls = self.ttk.Frame(window)
         controls.pack(pady=8)
         self.ttk.Button(controls, text='Open Staging Folder', command=open_staging).pack(side='left', padx=4)
+        open_original_button = self.ttk.Button(controls, text='Open Existing File',
+                                               command=lambda: open_audio(True), state='disabled')
+        open_candidate_button = self.ttk.Button(controls, text='Preview Candidate',
+                                                command=lambda: open_audio(False), state='disabled')
+        retain_button = self.ttk.Button(controls, text='Retain Existing File', command=retain, state='disabled')
         apply_button = self.ttk.Button(controls, text='Apply Upgrade', command=lambda: mutate('apply'), state='disabled')
         rollback_button = self.ttk.Button(controls, text='Rollback', command=lambda: mutate('rollback'), state='disabled')
-        for button in (apply_button, rollback_button):
+        for button in (open_original_button, open_candidate_button, apply_button, retain_button, rollback_button):
             button.pack(side='left', padx=4)
         track = self.selected_track()
         for index, row in enumerate(rows):

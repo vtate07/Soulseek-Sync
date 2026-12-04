@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+from subprocess import TimeoutExpired
 import shutil
 import sqlite3
 import time
@@ -236,6 +237,13 @@ def song_key(track):
     return item.get('media_id') or item.get('uri') or (sync.nrm(item['artist']), sync.nrm(item['title']))
 
 
+def review_priority(verified):
+    level = verified.get('quality_comparison', {}).get('assessment')
+    grade = {'Strong improvement': 3, 'Likely improvement': 2, 'Uncertain': 1,
+             'Worse candidate': -1}.get(level, 0)
+    return (bool(verified), grade, bool(verified.get('aligned')))
+
+
 class Scheduler:
     """Admit songs into a bounded set of independent daemon jobs."""
 
@@ -339,6 +347,11 @@ class Scheduler:
                 action.pop('error', None)
             else:
                 self._prepare_action(track, name)
+        elif name == 'retain':
+            if track['status'] != 'review' or track.get('action'):
+                raise ValueError('Select a verified comparison in Review')
+            track.update(status='deferred', reason='Existing file retained by request')
+            self.state.pop('report', None)
         elif name == 'cancel':
             if track['status'] not in ('pending', 'searching', 'waiting', 'downloading', 'paused'):
                 raise ValueError('Select a pending or transferring track')
@@ -642,12 +655,21 @@ class Scheduler:
         try:
             verified = future.result()
         except Exception as exc:
-            self._transfer_failed(track, f'Verification rejected: {exc}', now, result='rejected')
+            if isinstance(exc, sync.AudioIntegrityFailure):
+                reason = f'Candidate failed integrity verification. {exc}'
+            elif isinstance(exc, (TimeoutError, TimeoutExpired)):
+                reason = f'Candidate verification timed out. {exc}'
+            else:
+                reason = f'Candidate verification rejected. {exc}'
+            self._transfer_failed(track, reason, now, result='rejected')
             return
         op = track.pop('transfer')
         if op.get('timing'):
             verified['timing'] = op['timing']
         incoming = Path(track.pop('incoming'))
+        measured_quality = verified.get('quality_comparison', {}).get('original', {}).get('status')
+        if measured_quality:
+            track['current_quality'] = measured_quality
         manual = track.get('manual_request')
         review_only = verified.get('improved') is False or (
             manual and Path(track['path']).suffix.lower() == '.mp3' and verified.get('applicable') is False)
@@ -657,16 +679,16 @@ class Scheduler:
         if review_only:
             track.update(status='pending', reason=verified['alignment'])
             previous = track.get('compared', {})
-            if not manual or not previous.get('aligned') or verified.get('aligned'):
+            if review_priority(verified) >= review_priority(previous):
                 track['compared'] = verified
-            if not manual:
-                self.save()
-                return
         else:
             track.pop('compared', None)
             track.update(status='review', reason=verified.get('alignment', verified['quality']), verified=verified)
-            if self.state['automatic'] and verified.get('safe') and self.state['mode'] != 'stopping':
+            auto_apply = self.state['automatic'] and verified.get('safe') and self.state['mode'] != 'stopping'
+            if auto_apply:
                 self._prepare_action(track, 'apply', automatic=True)
+            elif verified.get('applicable') and 'decision' in verified:
+                verified['decision'] = 'Ready for manual approval'
         self.save()
         try:
             stage = self._stage(track, op)
@@ -828,6 +850,10 @@ class Scheduler:
             last_attempt = track['attempts'][-1].get('reason', track['reason']) if track['attempts'] else track['reason']
             reason = ('Candidate attempt limit reached.' if attempts >= sync.MAX_SOURCE_ATTEMPTS
                       else 'No untried matching shares.')
+            summary = track.get('search_summary', {})
+            if not attempts and summary.get('version_rejected'):
+                count = summary['version_rejected']
+                reason += f' {count} share(s) rejected for release or version mismatch.'
             track.update(status='deferred', reason=f'{reason} {last_attempt}'.strip())
 
     def _start_search(self, track, query):
@@ -851,6 +877,8 @@ class Scheduler:
             row = {k: track[k] for k in ('id', 'item', 'path', 'status', 'reason', 'verified', 'action',
                                         'manual_request', 'automatic_request', 'current_format', 'current_kbps',
                                         'current_quality') if k in track}
+            if track.get('compared'):
+                row['compared'] = track['compared']
             row['attempt_count'] = len(track['attempts'])
             if track.get('transfer'):
                 op = track['transfer']
@@ -883,15 +911,24 @@ class Scheduler:
         with tmp.open('w', newline='', encoding='utf-8-sig') as stream:
             writer = csv.writer(stream)
             writer.writerow(('Artist', 'Title', 'Playlists', 'State', 'Reason', 'Original quality',
-                             'Replacement quality', 'Attempts', 'Local file', 'Request type', 'Current quality',
+                             'Replacement quality', 'Quality assessment', 'Alignment status',
+                             'Replacement decision', 'Duration difference (ms)', 'Audio offset (ms)', 'Attempts', 'Local file', 'Request type', 'Current quality',
                              'Source', *sync.DOWNLOAD_TIMING,
                              'Playlist elapsed seconds'))
             for track in tracks:
                 verified = track.get('verified') or track.get('compared') or {}
                 timing = verified.get('timing', {})
+                initial = verified.get('initial_timing', {})
+                def milliseconds(field):
+                    value = initial.get(field)
+                    return round(value*1000, 3) if value is not None else ''
                 writer.writerow((track['item']['artist'], track['item']['title'], ', '.join(track['playlists']),
                                  track['status'], track['reason'], verified.get('original', track.get('original', '')),
-                                 verified.get('replacement', ''), len(track['attempts']), track['path'],
+                                 verified.get('replacement', ''),
+                                 verified.get('quality_comparison', {}).get('assessment', ''),
+                                 verified.get('timing_alignment', {}).get('status', ''),
+                                 verified.get('decision', ''), milliseconds('duration_delta'),
+                                 milliseconds('offset'), len(track['attempts']), track['path'],
                                  MANUAL_REQUEST if track.get('manual_request') else 'Automatic',
                                  track.get('current_quality', ''), 'Soulseek' if timing else '',
                                  *(timing.get(key) for key in sync.DOWNLOAD_TIMING),
