@@ -12,57 +12,6 @@ from unittest.mock import patch
 import soulseek_dj_sync as sync
 
 
-class LibraryDuplicateTests(unittest.TestCase):
-    def test_groups_differently_named_files_and_versions_across_folders(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            first = root / 'Playlist 1' / 'Café - Night Drive.mp3'
-            second = root / 'Playlist 2' / 'Archive' / '02 - Cafe - Night Drive.flac'
-            remix = first.with_name('Cafe - Night Drive (Nova Remix).mp3')
-            remaster = first.with_name('Cafe - Night Drive (2024 Remaster).mp3')
-            radio = first.with_name('Cafe - Night Drive (Radio Edit).mp3')
-            extended = second.with_name('Different filename.wav')
-            other_artist = first.with_name('Other - Night Drive.mp3')
-            no_artist = first.with_name('Night Drive.ogg')
-            typo = second.with_name('Night Drvie.flac')
-            unrelated = first.with_name('Cafe - Afternoon Walk.mp3')
-            matches = (first, second, remix, remaster, radio, extended, other_artist, no_artist, typo)
-            files = (*matches, unrelated)
-            for path in files:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b'fixture')
-
-            def metadata(path, **kwargs):
-                if path == first:
-                    return {'artist': 'Café feat. Guest', 'title': 'Night Drive (Original Mix) 128 BPM'}
-                if path == extended:
-                    return {'artist': 'CAFE', 'title': 'Night Drive (Extended Mix)'}
-                return {}
-
-            with patch.object(sync, 'tags', side_effect=metadata), patch.object(sync, 'db') as db:
-                groups, scanned, missing, unreadable = sync.library_duplicates(root)
-                db.assert_not_called()
-            self.assertEqual(len(groups), 1)
-            self.assertCountEqual([entry[2] for entry in groups[0]], matches)
-            self.assertEqual((scanned, missing, unreadable), (len(files), 0, []))
-            self.assertEqual({path for path in root.rglob('*') if path.is_file()}, set(files))
-            self.assertTrue(all(path.read_bytes() == b'fixture' for path in files))
-
-    def test_numbered_filename_matches_artist_title_even_with_wrong_tags(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            numbered = root / '08 - MOLLY TALK.flac'
-            artist = root / 'ISOxo - MOLLY TALK.mp3'
-            undelimited = root / 'ISOxo_MOLLY_TALK.wav'
-            for path in (numbered, artist, undelimited):
-                path.touch()
-            metadata = {numbered: {'title': 'Incorrect Tag'}}
-            with patch.object(sync, 'tags', side_effect=lambda path, **_: metadata.get(path, {})):
-                groups, scanned, missing, unreadable = sync.library_duplicates(root)
-            self.assertEqual((scanned, missing, unreadable), (3, 0, []))
-            self.assertEqual([[entry[2] for entry in group] for group in groups], [[numbered, artist, undelimited]])
-
-
 class BulkFlacConversionTests(unittest.TestCase):
     def test_converts_nested_flac_and_skips_existing_mp3_while_reporting_errors(self):
         with tempfile.TemporaryDirectory() as temporary:

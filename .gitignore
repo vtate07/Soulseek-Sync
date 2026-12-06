@@ -34,6 +34,10 @@ DJ Sync Reports/
 *.part
 *.partial
 
+# Local Chromaprint installation
+/bin/fpcalc
+/bin/fpcalc.exe
+
 # Audio files
 *.mp3
 *.flac

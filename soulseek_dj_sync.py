@@ -237,11 +237,12 @@ def need_tools(*names):
         raise RuntimeError("Missing tools: " + ", ".join(unavailable) + ". Install them on PATH or set Tool Paths in the GUI.")
 
 
-def probe(path, *, timeout=20):
+def probe(path, *, timeout=20, include_tags=False):
     p = run_command(["ffprobe", "-v", "error", "-show_entries",
                         "stream=index,codec_type,codec_name,codec_tag_string,bit_rate,sample_rate,bits_per_sample,"
                         "bits_per_raw_sample,channels,duration:stream_disposition=attached_pic:"
-                        "format=duration,bit_rate,format_name", "-of", "json", str(path)],
+                        "format=duration,bit_rate,format_name" + (":format_tags:stream_tags" if include_tags else ""),
+                        "-of", "json", str(path)],
                        capture_output=True, text=True, timeout=timeout)
     if p.returncode:
         raise ValueError("ffprobe failed: " + p.stderr.strip()[-250:])
@@ -265,13 +266,17 @@ def probe(path, *, timeout=20):
     duration = declared or stream_duration or 0
     if s.get('codec_tag_string', '').casefold() in ('enca', 'drms', 'drmi'):
         raise ValueError('Encrypted or DRM-protected audio is unsupported')
-    return {"codec": str(s.get("codec_name") or "").lower(),
+    metadata = {"codec": str(s.get("codec_name") or "").lower(),
             "kbps": int(s.get("bit_rate") or f.get("bit_rate") or 0) / 1000,
             "sample_rate": int(s.get("sample_rate") or 0),
             "bit_depth": int(s.get("bits_per_raw_sample") or s.get("bits_per_sample") or 0),
             "channels": int(s.get("channels") or 0), "duration": duration,
             "declared_duration": declared, "stream_duration": stream_duration, "container": f.get("format_name"),
             "artwork_streams": artwork}
+    if include_tags:
+        metadata['tags'] = {str(k).lower(): str(v) for entry in (f, s)
+                            for k, v in (entry.get('tags') or {}).items()}
+    return metadata
 
 
 def validate_input(path, meta, *, allow_vbr=True):
@@ -1768,201 +1773,17 @@ def filename_credits(path):
     return (artist, title) if separator else ('', stem)
 
 
-def _duplicate_title_groups(entries, canceled):
-    """Connect title aliases and close spellings without comparing every pair of files."""
-    parents = {}
+def library_duplicates(root, *, canceled=lambda: False, progress=lambda *_: None,
+                       exhaustive=False, duration_only=False, cache_path=None):
+    """Analyze a library without modifying its audio or DJ databases."""
+    from duplicate_scan import scan
 
-    def find(key):
-        while parents[key] != key:
-            parents[key] = parents[parents[key]]
-            key = parents[key]
-        return key
-
-    def join(left, right):
-        parents[find(right)] = find(left)
-
-    grams_to_titles = defaultdict(set)
-    compact_titles = {}
-    filename_phrases = defaultdict(set)
-    for keys, _ in entries:
-        for key in keys:
-            if canceled():
-                return []
-            if key in parents:
-                continue
-            parents[key] = key
-            words = key.split()
-            # A filename can include an unseparated artist or a short suffix.
-            for longer in filename_phrases.get(key, ()):
-                join(key, longer)
-            for extra in range(1, min(2, len(words) - 2) + 1):
-                for phrase in (' '.join(words[extra:]), ' '.join(words[:-extra])):
-                    if len(phrase.replace(' ', '')) >= 8:
-                        if phrase in parents:
-                            join(key, phrase)
-                        filename_phrases[phrase].add(key)
-
-            compact = key.replace(' ', '')
-            if compact in compact_titles:
-                join(key, compact_titles[compact])
-                continue
-            compact_titles[compact] = key
-            if len(compact) < 6:
-                continue
-            grams = {compact[i:i + 2] for i in range(len(compact) - 1)}
-            related = set().union(*(grams_to_titles[gram] for gram in grams))
-            for other in related:
-                if canceled():
-                    return []
-                if abs(len(compact) - len(other)) <= 0.25 * max(len(compact), len(other)):
-                    match = SequenceMatcher(None, min(compact, other), max(compact, other), autojunk=False)
-                    if match.quick_ratio() >= 0.84 and match.ratio() >= 0.84:
-                        join(key, compact_titles[other])
-            for gram in grams:
-                grams_to_titles[gram].add(compact)
-        for key in keys[1:]:
-            join(keys[0], key)
-    groups = defaultdict(list)
-    for keys, entry in entries:
-        if canceled():
-            return []
-        groups[find(keys[0])].append(entry)
-    return [group for group in groups.values() if len(group) > 1]
-
-
-def library_duplicates(root, *, canceled=lambda: False):
-    """Find potential duplicates from both tagged titles and filenames."""
-    root = Path(root).expanduser().resolve()
-    if not root.is_dir():
-        raise ValueError(f'Library folder does not exist: {root}')
-    entries = []
-    scanned = unidentified = 0
-    unreadable = []
-    audio_extensions = (AUDIO_EXTS | SOUNDCLOUD_SOURCE_EXTS) - {'.mp4', '.webm'}
-    for folder, _, filenames in os.walk(root, onerror=unreadable.append):
-        if canceled():
-            break
-        for filename in filenames:
-            if canceled():
-                break
-            path = Path(folder, filename)
-            if path.suffix.lower() not in audio_extensions or path.is_symlink() or not path.is_file():
-                continue
-            scanned += 1
-            try:
-                metadata = tags(path, timeout=15)
-            except (OSError, subprocess.TimeoutExpired):
-                unreadable.append(path)
-                metadata = {}
-            stem = re.sub(r'^\s*(?:\d{1,3}\s*[-._–—]\s*|0\d{1,2}\s+)', '', path.stem)
-            parts = re.split(r'\s+[-−|]\s+|\s*[–—]\s*', stem, maxsplit=1)
-            stem_artist, stem_title = ('', parts[0]) if len(parts) == 1 else parts
-            artist = metadata.get('artist', '').strip() or stem_artist
-            title = metadata.get('title', '').strip() or stem_title
-            keys = []
-            for name, credit in ((title, artist), (stem_title, stem_artist)):
-                credits = credit_info({'artist': credit, 'title': name})
-                key, _ = _title_parts(TAGGED_BPM.sub('', source_title(credits)))
-                if key and key not in keys:
-                    keys.append(key)
-            if not keys:
-                unidentified += 1
-                continue
-            entries.append((keys, (artist, title, path)))
-    duplicates = [sorted(group, key=lambda entry: str(entry[2]).casefold())
-                  for group in _duplicate_title_groups(entries, canceled)]
-    duplicates.sort(key=lambda group: tuple(value.casefold() for value in group[0][:2]))
-    return duplicates, scanned, unidentified, unreadable
-
-
-def duplicate_review_details(groups):
-    """Inspect candidate groups, reading only metadata, history and equal-sized files."""
-    quality = {}
-    if DATABASE.is_file():
-        try:
-            with closing(sqlite3.connect(DATABASE.resolve().as_uri() + '?mode=ro', uri=True)) as db:
-                for row in db.execute('SELECT output_file, status FROM events WHERE output_file IS NOT NULL '
-                                      "AND status IN ('PASS_BASIC_SCREEN', 'REVIEW_SPECTRUM', 'BAD_QUALITY') ORDER BY id"):
-                    quality[row[0]] = row[1]
-        except sqlite3.Error:
-            pass
-    details = {}
-    for group in groups:
-        sizes, digests = defaultdict(list), defaultdict(list)
-        for artist, title, path in group:
-            runtime.check_cancelled()
-            core, versions = _title_parts(title)
-            row = {'identity': '', 'size': None, 'quality': quality.get(str(path), ''), 'metadata': {},
-                   'core': core, 'artist': normalize(artist), 'version': (
-                       versions, bool(EXTENDED_LABEL.search(title)), bool(RADIO_LABEL.search(title)))}
-            details[path] = row
-            try:
-                if path.is_symlink():
-                    continue
-                row['identity'] = quality_identity(path)
-                row['size'] = path.stat().st_size
-                sizes[row['size']].append(path)
-                row['metadata'] = probe(path)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                pass
-        for paths in sizes.values():
-            if len(paths) > 1:
-                for path in paths:
-                    runtime.check_cancelled()
-                    try:
-                        digests[audio_digest(path)].append(path)
-                    except OSError:
-                        continue
-        identical = {path for paths in digests.values() if len(paths) > 1 for path in paths}
-        for _, _, path in group:
-            row = details[path]
-            duration = row['metadata'].get('duration', 0)
-            reason = 'Similar filename or title'
-            if path in identical:
-                reason = 'Identical file contents'
-            else:
-                others = (details[other] for _, _, other in group if other != path)
-                for other in others:
-                    other_duration = other['metadata'].get('duration', 0)
-                    if row['version'] != other['version'] or (
-                            duration and other_duration and abs(duration - other_duration) > 3):
-                        reason = 'Possible different version or edit'
-                        break
-                    if row['core'] and row['core'] == other['core'] and duration and other_duration and (
-                            not row['artist'] or not other['artist'] or row['artist'] == other['artist']):
-                        reason = 'Probable duplicate recording'
-            row['reason'] = reason
-    return details
-
-
-def trash_duplicate_files(groups, details, selected, *, allow_all=False):
-    """Move unchanged, explicitly selected files to Trash and report each failure."""
-    failures = {}
-
-    def unchanged(path):
-        try:
-            return not path.is_symlink() and quality_identity(path) == details[path]['identity']
-        except OSError:
-            return False
-
-    for group in groups:
-        paths = {path for _, _, path in group}
-        chosen = paths & selected
-        if not chosen:
-            continue
-        remove_group = allow_all and chosen == paths
-        for path in sorted(chosen):
-            runtime.check_cancelled()
-            if not unchanged(path):
-                failures[path] = 'The file changed or moved since the scan.'
-            elif not remove_group and not any(unchanged(other) for other in paths - chosen):
-                failures[path] = 'Keep at least one unchanged file in this group or confirm the override.'
-            else:
-                try:
-                    runtime.move_to_trash(path)
-                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                    failures[path] = str(exc)
-    return failures
+    cfg = config_load()
+    return scan(root, cache_path=cache_path or DATA / 'duplicates.sqlite3', report_dir=REPORT_DIR,
+                tools=cfg.get('tools', {}), preset=cfg.get('quality_preset'), quality_database=DATABASE,
+                extensions=AUDIO_EXTS | SOUNDCLOUD_SOURCE_EXTS, identity=quality_identity, digest=audio_digest,
+                probe=lambda path: probe(path, include_tags=True), canceled=canceled, progress=progress,
+                exhaustive=exhaustive, duration_only=duration_only)
 
 
 def convert_library_flac(root, *, delete_sources=False):

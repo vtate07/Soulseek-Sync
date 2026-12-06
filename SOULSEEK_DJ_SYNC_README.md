@@ -108,9 +108,27 @@ python3 soulseek_dj_sync.py scan "/path/to/playlist" --csv "/path/to/new-audio-q
 
 The UTF-8 CSV has one row per resolved audio path. Exporters can join Mixxx locations to `path` and check `file_identity` against the current device, inode, size, nanosecond mtime, and nanosecond ctime joined with colons. `analyzer_version`, `status`, `reason`, duration and spectral columns, and the JSON-valued `channel_peaks` field carry the evidence. Treat unmatched or stale entries as unverified. Keep the CSV beside the Rekordbox export and leave cue, grid, and track XML fields in their existing format.
 
-Use **Check Library Duplicates** and select your library root to scan its subfolders. The scan compares titles from filenames and tags, including close spellings across formats and recognized mixes, edits, and remasters. It can match `08 - MOLLY TALK.flac` with `ISOxo - MOLLY TALK.mp3` even when the FLAC has no artist tag. The results show full paths, formats, bitrates, durations, sizes and recorded quality status. Match evidence distinguishes identical contents, probable duplicate recordings and possible alternate versions. Select one file and click **Open Selected Folder** to inspect it in your file manager.
+Use **Library → Check Library Duplicates** and choose a library root. The checker recursively discovers regular audio files across formats and compares every distinct pair with filename and available tag evidence. The default **High recall** mode also searches local acoustic indexes for shared music across unrelated names. Exact file contents, identical decoded samples, matching names or tags, and sustained acoustic matches can each identify a pair. Duration and version labels contribute evidence without excluding pairs.
 
-On macOS, select the individual files you want to remove and click **Move Selected to Trash**. Review the exact paths before confirming. Mixxx or Rekordbox may reference those paths. Removing every file in a group requires an explicit override. The app refreshes the list and reports files that it could not move.
+**Exhaustive** checks every usable fingerprint pair and searches all fixed offsets when indexed alignment fails. Small time-scale changes of up to about 3% are tested at seeded offsets using a secondary fingerprint derived from local spectral and timing changes. High recall has no limit on returned pairs. Its acoustic index can miss very degraded recordings or short shared sections. Both modes require roughly 12–14 seconds of distinctive shared audio for an acoustic candidate. Exhaustive scans of large libraries can take hours. **Include duration-only pairs** adds low-confidence matches for durations within two seconds.
+
+All five confidence tiers appear in the default review. Use the confidence filter, group sort, or path search to narrow the table. The **Unmatched** view lets you inspect other pairs. Group membership connects related pairs and each row retains its own evidence. Select a row to see paths, codec and file properties, analyzer results, local playback, and spectrograms. The review loads cached quality results at scan time and measures remaining files in the background when a pair is opened. Quality recommendations use decoding, clipping, and spectral measurements from the existing analyzer. Listen before choosing between edits.
+
+On macOS, choose **Move to Trash** on one copy and confirm the exact path. The other copy must still exist and match the scan. A file selected as a keeper is protected across overlapping pairs in the current scan. **Keep both** protects both paths until that decision is restored. Review warnings from readable Mixxx libraries, Rekordbox XML exports, and M3U playlists. Other DJ libraries and changes still in an open database's journal may require checking in the DJ application. **Dismiss as not a duplicate** and **Keep both** persist until restored or the file contents change. **Skip** lasts through the current review.
+
+The duplicate cache lives in the app data directory. The checker reuses unchanged measurements and writes scan diagnostics and pair evidence to JSON in **DJ Sync Reports**. Library audio and DJ databases are read-only during scanning.
+
+#### Duplicate checker setup
+
+Install FFmpeg and Chromaprint so the app can locate `ffmpeg`, `ffprobe`, and `fpcalc`. On macOS use `brew install ffmpeg chromaprint`. On Debian or Ubuntu install `ffmpeg` and `libchromaprint-tools`. On Windows, put the FFmpeg and Chromaprint executables on PATH or select them in **Tool Paths**. A platform build of `fpcalc` can also go in the application folder's `bin` directory.
+
+With the Python interpreter used to launch DJ Sync (Python 3.10 or newer for the acoustic dependencies), run:
+
+```bash
+python -m pip install -r requirements-duplicates.txt
+```
+
+If using the macOS launcher with an existing virtual environment, run `.venv/bin/python -m pip install -r requirements-duplicates.txt` from the program folder. Restart DJ Sync after setup. The acoustic checks run locally without accounts, keys, or internet access. The review reports which methods were available if a dependency is missing.
 
 Use **Convert FLAC and M4A to MP3** and select a folder to convert supported FLAC, ALAC, and AAC files in it and its subfolders. The app saves a verified MP3 beside each source and carries over supported text tags and embedded artwork. FLAC and ALAC encode at 320 kbps. AAC uses a supported MP3 rate at or below its measured audio-packet bitrate. To remove originals, select **Permanently delete each FLAC after successful conversion** before clicking **Convert**. The app deletes a FLAC only after it verifies and saves the new MP3. It keeps M4A originals and FLACs whose conversion fails or whose MP3 already exists. The results window shows each outcome, and **Stop** preserves completed MP3s.
 

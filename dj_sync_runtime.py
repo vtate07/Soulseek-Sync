@@ -22,7 +22,7 @@ _tools = {}
 _scoped_tools = ContextVar("dj_sync_tools", default={})
 _scoped_cancel = ContextVar("dj_sync_cancel", default=None)
 _POLL_SECONDS = 0.1
-_SUPPORTED_TOOLS = {"ffmpeg", "ffprobe", "yt-dlp", "sockseek"}
+_SUPPORTED_TOOLS = {"ffmpeg", "ffprobe", "yt-dlp", "sockseek", "fpcalc"}
 
 
 def app_data_dir(home=None, platform=None, environ=None):

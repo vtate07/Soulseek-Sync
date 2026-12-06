@@ -1,0 +1,3 @@
+# Native fuzzy scoring and vectorized local audio fingerprint comparisons.
+rapidfuzz>=3.10,<4
+numpy>=2.1,<3

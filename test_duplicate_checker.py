@@ -1,0 +1,354 @@
+"""Regression tests through the app scanner and its review model."""
+
+from contextlib import closing, contextmanager
+from itertools import combinations
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import wave
+
+import duplicate_audio
+from duplicate_references import find_references
+from duplicate_review_gui import DISMISSED, UNMATCHED, review_rows
+from duplicate_scan import EXACT, POSSIBLE, measure_quality, review_decision, trash_candidate
+import soulseek_dj_sync as sync
+
+
+KNOWN_PAIRS = (
+    ('SPLATA - FROGZ _FREE DL.mp3', 'SPLATA - FROGZ.wav', 233, 233),
+    ('Zarka - SUVs - Jack Harlow _Zarka Flip_ FREE DL.mp3', 'SUVs - Jack Harlow (Zarka Flip).wav', 124, 124),
+    ('Virx - Tate McRae - Housewife _Virx Remix.mp3', 'Tate McRae - Housewife (Virx Remix).wav', 136, 136),
+    ('AYCH_ Know Good_ Big Gigantic - Ray Charles - Hit The Road Jack.mp3',
+     'AYCH x KNOW GOOD x BIG GIGANTIC - Hit The Road Jack.wav', 258, 258),
+    ('Twopercent - Shoreline Mafia- BANDS _Twopercent Flip.mp3', 'Twopercent - BANDS.wav', 184, 184),
+    ('Twopercent - Pebbles_TamTam- PINK LIKE SUKI _Twopercent Flip.mp3', 'Twopercent - PINKLIKESUKI.wav', 186, 186),
+    ('zoey808 - playboi carti - evil j0rdan _zoey808 remix.mp3', 'Playboi Carti - Evil J0rdan (Zoey808 Remix).wav',
+     152, 148),
+    ('Pop Smoke - Welcome To The Party _Slang Dogs x GRIMWERX.mp3',
+     'Pop Smoke - Welcome to the Party (Slang Dogs x GRIMWERX).wav', 181, 181),
+    ('Cloonee - Sippin Yak _DENNETT remix.mp3', '12 - Cloonee - Sippin’ Yak (Dennett remix).flac', 119, 112),
+)
+ACTUAL_FILENAME_ALIASES = (
+    ('AYCH_ Know Good_ Big Gigantic - Ray Charles - Hit The Road Jack _AYCH_ Know Good_ Big Gigantic Flip.mp3',
+     KNOWN_PAIRS[3][1], 258, 258),
+    ('Pop Smoke - Welcome To The Party _Slang Dogs x GRIMWERX Remix.mp3',
+     'Pop Smoke - Welcome to the Party (Slang Dogs x GRIMWERX Remix).wav', 181, 181),
+)
+
+
+@contextmanager
+def app_sandbox(folder, *, probe=None, tool_lookup=None):
+    workspace = Path(folder)
+    with patch.multiple(sync, DATA=workspace, DATABASE=workspace / 'quality.sqlite3',
+                        REPORT_DIR=workspace / 'DJ Sync Reports', CONFIG_FILE=workspace / 'config.json'):
+        with patch.object(sync, 'probe', side_effect=probe or sync.probe), \
+                patch.object(sync.runtime, 'find_executable', side_effect=tool_lookup or sync.runtime.find_executable):
+            yield workspace / 'duplicates.sqlite3'
+
+
+def mapped_pairs(result, pairs=None):
+    if pairs is None:
+        pairs = review_rows(result)
+    return {frozenset(result.tracks[i].path.name for i in pair.key): pair for pair in pairs}
+
+
+def only_probe(tool, **_):
+    if tool == 'ffprobe':
+        return sys.executable
+    raise RuntimeError(f'{tool} missing for this test')
+
+
+class FilenameAndReviewTests(unittest.TestCase):
+    def test_nine_reported_pairs_and_real_name_aliases_reach_default_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'Updated Mixxx'
+            music = root / 'nested' / 'bass'
+            music.mkdir(parents=True)
+            durations = {}
+            for a, b, first, second in (*KNOWN_PAIRS, *ACTUAL_FILENAME_ALIASES):
+                for name, duration in ((a, first), (b, second)):
+                    (music / name).write_bytes(name.encode())
+                    durations[name] = duration
+            with app_sandbox(directory, probe=lambda path, **_: {'duration': durations[path.name]},
+                             tool_lookup=only_probe):
+                result = sync.library_duplicates(root)
+            shown = mapped_pairs(result)
+            for a, b, *_ in (*KNOWN_PAIRS, *ACTUAL_FILENAME_ALIASES):
+                with self.subTest(a=a, b=b):
+                    pair = shown[frozenset((a, b))]
+                    self.assertIn('Filename', pair.evidence)
+            self.assertEqual(len(durations), result.stats['discovered'])
+            self.assertEqual(result.stats['pair_methods_evaluated']['Filename'], result.stats['possible_pairs'])
+            self.assertTrue(result.report.is_file())
+
+    def test_metadata_cross_match_reordered_artist_spelling_and_duration_only(self):
+        specs = {
+            'Café feat. Eve - Night Drvie.opus': {'duration': 127},
+            '01 - Night Drive - Eve & CAFE HQ.aif': {'duration': 155},
+            'Entirely unrelated filename.m4a': {'duration': 250, 'tags': {'title': 'Night Drive', 'artist': 'Café'}},
+            'Astronomy for beginners.aac': {'duration': 128},
+            'Algebra lesson.ogg': {'duration': 128},
+            'Orphan audio with no duration.wv': {},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in specs:
+                (root / name).write_bytes(name.encode())
+            with app_sandbox(directory, probe=lambda path, **_: dict(specs[path.name]), tool_lookup=only_probe):
+                high_recall = sync.library_duplicates(root)
+                exhaustive = sync.library_duplicates(root, exhaustive=True, duration_only=True)
+            matches = mapped_pairs(high_recall)
+            first, second, third, fourth, fifth, sixth = specs
+            self.assertIn(frozenset((first, second)), matches)
+            self.assertIn('Filename ↔ metadata', matches[frozenset((second, third))].evidence)
+            self.assertNotIn(frozenset((fourth, fifth)), matches)
+            low = mapped_pairs(exhaustive)[frozenset((fourth, fifth))]
+            self.assertEqual(low.tier, POSSIBLE)
+            self.assertIn('Duration only', low.evidence)
+            self.assertIn(frozenset((fifth, sixth)), mapped_pairs(exhaustive, review_rows(exhaustive, UNMATCHED)))
+            self.assertEqual(exhaustive.stats['pair_methods_evaluated']['Filename'], 15)
+            self.assertEqual(exhaustive.stats['cache_hits']['Metadata'], 6)
+
+    def test_decisions_are_content_bound_and_trash_protects_overlapping_keepers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = ('Source One.wav', 'Independent Copy.m4a', 'Third Copy.opus')
+            for name in names:
+                (root / name).write_bytes(b'identical bytes')
+            with app_sandbox(directory, probe=lambda *_args, **_kwargs: {}, tool_lookup=only_probe) as cache:
+                result = sync.library_duplicates(root)
+                self.assertEqual(len(result.candidates), 3)
+                self.assertEqual(len(set(result.groups.values())), 1)
+                self.assertTrue(all(candidate.tier == EXACT for candidate in result.candidates.values()))
+                pair = result.candidates[(0, 1)]
+                a, b = (result.tracks[i] for i in pair.key)
+                review_decision(cache, a, b, 'Keep both', identity=sync.quality_identity)
+                second = sync.library_duplicates(root)
+                self.assertNotIn(pair.key, {row.key for row in review_rows(second)})
+                self.assertIn(pair.key, {row.key for row in review_rows(second, DISMISSED)})
+                with patch.object(sync.runtime, 'move_to_trash') as move:
+                    with self.assertRaisesRegex(ValueError, 'Keep both'):
+                        trash_candidate(second, second.candidates[(0, 2)], 0, cache_path=cache,
+                                        identity=sync.quality_identity, move=move)
+                    move.assert_not_called()
+                    review_decision(cache, a, b, None, identity=sync.quality_identity)
+                    trash_candidate(second, pair, 0, cache_path=cache, identity=sync.quality_identity, move=move)
+                    move.assert_called_once_with(a.path)
+                    with self.assertRaisesRegex(ValueError, 'selected keeper'):
+                        trash_candidate(second, second.candidates[(1, 2)], 1, cache_path=cache,
+                                        identity=sync.quality_identity, move=move)
+                    review_decision(cache, a, b, 'Dismissed as not a duplicate', identity=sync.quality_identity)
+                    a.path.write_bytes(b'updated source')
+                    with self.assertRaisesRegex(ValueError, 'unchanged'):
+                        trash_candidate(second, pair, 0, cache_path=cache, identity=sync.quality_identity, move=move)
+                third = sync.library_duplicates(root)
+                self.assertFalse(third.decisions)
+                self.assertEqual(third.stats['cache_hits']['File hash'], 2)
+                self.assertNotEqual(third.tracks[0].digest, a.digest)
+
+    def test_groups_keep_pair_evidence_instead_of_creating_a_transitive_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = ('Red Mountain Sunrise.flac', 'Night Storm.mp3', 'Completely Unrelated.wav')
+            for name, payload in zip(names, ('first recording', 'second recording', 'second recording')):
+                (root / name).write_bytes(payload.encode())
+            with app_sandbox(directory, tool_lookup=only_probe, probe=lambda path, **_: {
+                    'tags': {'title': 'Red Mountain Sunrise'} if path.name == names[1] else {}}):
+                result = sync.library_duplicates(root)
+            pairs = mapped_pairs(result)
+            self.assertIn(frozenset(names[:2]), pairs)
+            self.assertIn(frozenset(names[1:]), pairs)
+            self.assertNotIn(frozenset(names[::2]), pairs)
+            self.assertEqual(len(result.groups), 3)
+
+    def test_analysis_workers_do_not_hold_the_cache_write_lock_between_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('First file.wav', 'Second file.mp3'):
+                (root / name).write_bytes(name.encode())
+            with app_sandbox(directory, tool_lookup=only_probe, probe=lambda *_args, **_kwargs: {}) as cache:
+                class Pool:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_):
+                        pass
+
+                    def submit(self, job, *args):
+                        def result():
+                            with closing(sqlite3.connect(cache, timeout=.1)) as other, other:
+                                other.execute('BEGIN IMMEDIATE')
+                            return job(*args)
+                        return SimpleNamespace(result=result)
+
+                with patch('duplicate_scan.ThreadPoolExecutor', return_value=Pool()):
+                    result = sync.library_duplicates(root)
+            self.assertEqual(result.stats['file_hash_successes'], 2)
+
+    def test_reads_mixxx_and_playlist_references_without_editing_databases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            track = root / 'Keeper.flac'
+            track.write_bytes(b'original')
+            db = root / 'mixxxdb.sqlite'
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.executescript('CREATE TABLE track_locations(id INTEGER, location TEXT);'
+                                   'CREATE TABLE library(location INTEGER, mixxx_deleted INTEGER);'
+                                   'INSERT INTO library VALUES(1, 0);')
+                conn.execute('INSERT INTO track_locations VALUES (1, ?)', (str(track),))
+            (root / 'playlist.m3u8').write_text('#EXTM3U\nKeeper.flac\n')
+            (root / 'rekordbox.xml').write_text(f'<DJ_PLAYLISTS><TRACK Location="{track.as_uri()}"/></DJ_PLAYLISTS>')
+            data, modified = db.read_bytes(), db.stat().st_mtime_ns
+            found, warnings = find_references(track, root, {'mixxx_rekordbox': {'database': str(db)}}, home=root)
+            self.assertEqual(len(found), 3)
+            self.assertFalse(warnings)
+            self.assertEqual((db.read_bytes(), db.stat().st_mtime_ns), (data, modified))
+            self.assertFalse(list(root.glob('*.sqlite-*')))
+
+    def test_failed_decoders_and_missing_optional_dependencies_keep_name_and_hash_routes(self):
+        discover = sync.runtime.find_executable
+
+        def missing(tool, **kwargs):
+            if tool == 'fpcalc':
+                raise RuntimeError('Missing tool: fpcalc')
+            return discover(tool, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('Distant Stars.mp3', 'Distant Stars.flac', 'different title.wav'):
+                (root / name).write_bytes(b'corrupt audio')
+            with app_sandbox(directory, tool_lookup=missing):
+                result = sync.library_duplicates(root)
+            self.assertGreaterEqual(result.stats['metadata_failures'], 2)
+            self.assertEqual(result.stats['fingerprints']['Spectral landmarks']['successes'], 0)
+            self.assertEqual(result.stats['fingerprints']['Chromaprint']['successes'], 0)
+            self.assertTrue(result.stats['warnings'])
+            self.assertEqual(len(mapped_pairs(result)), 3)
+            self.assertTrue(all(track.errors for track in result.tracks))
+
+
+def recording(path, seconds, seed):
+    np = duplicate_audio.np
+    rate = 44100
+    rng = np.random.default_rng(seed)
+    with wave.open(str(path), 'wb') as out:
+        out.setparams((1, 2, rate, 0, 'NONE', 'not compressed'))
+        time = np.arange(rate // 2) / rate
+        for step in range(seconds * 2):
+            pitches = 55 * 2 ** (rng.integers(0, 55, 7) / 12)
+            oscillations = np.sin(2 * np.pi * pitches[:, None] * time)
+            envelopes = np.exp(-rng.uniform(1, 14, 7)[:, None] * time)
+            beat = (oscillations * envelopes).sum(axis=0) * .11
+            beat += .28 * np.sin(2 * np.pi * (50 * time - 25 * time ** 2)) * np.exp(-12 * time)
+            beat += .02 * rng.normal(size=len(time)) * np.exp(-9 * time)
+            beat *= np.minimum(1, time * 200)
+            out.writeframes((beat * 23000).astype('<i2').tobytes())
+
+
+class AcousticTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if duplicate_audio.np is None:
+            raise unittest.SkipTest('NumPy unavailable')
+        try:
+            cls.ffmpeg = sync.runtime.find_executable('ffmpeg')
+            sync.runtime.find_executable('fpcalc')
+        except RuntimeError as exc:
+            raise unittest.SkipTest(str(exc))
+
+    def convert(self, source, target, *args):
+        subprocess.run([self.ffmpeg, '-nostdin', '-v', 'error', '-i', str(source),
+                        '-map_metadata', '-1', *args, str(target)], check=True, capture_output=True)
+
+    def test_audio_only_transcodes_trim_silence_speed_and_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'tracks'
+            root.mkdir()
+            source = root / 'Frozen canopy.wav'
+            recording(source, 43, 842)
+            outputs = {
+                'Badger ridge.flac': ('-metadata', 'title=Different embedded title'),
+                'Morning shadows.mp3': ('-b:a', '128k'),
+                'Japanese lounge.mp3': ('-b:a', '320k', '-ar', '48000'),
+                'Page eight.m4a': ('-c:a', 'aac', '-b:a', '112k'),
+                'Midnight card.aac': ('-c:a', 'aac'),
+                'Roadside ghost.m4a': ('-c:a', 'alac'),
+                'Guitar workshop.aiff': (),
+                'Leather lamp.opus': ('-c:a', 'libopus', '-b:a', '64k'),
+                'Stone pickle.ogg': ('-ac', '2', '-c:a', 'vorbis', '-strict', 'experimental'),
+                'Small shovel.wav': ('-ss', '5.7', '-t', '32.1', '-af', 'volume=0.54'),
+                'Velvet mountain.wav': ('-af', 'adelay=4400:all=1,apad=pad_dur=3.8'),
+                'Jade car radio.wav': ('-af', 'asetrate=44982,aresample=44100'),
+                'Sweet umbrella.wav': ('-filter_complex', '[0:a]asplit[one][two];[one]atrim=end=22,apad=pad_dur=4[a];'
+                                       '[two]atrim=start=22,asetpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=0:a=1'),
+            }
+            for target, args in outputs.items():
+                self.convert(source, root / target, *args)
+            control = root / 'Control source.wav'
+            recording(control, 32, 73)
+            before = {file: (sync.quality_identity(file), sync.audio_digest(file)) for file in root.iterdir()}
+            with app_sandbox(directory) as cache:
+                result = sync.library_duplicates(root)
+                shown = mapped_pairs(result)
+                expected = list(combinations((source.name, *outputs), 2))
+                missing = [pair for pair in expected if frozenset(pair) not in shown]
+                self.assertFalse(missing, f'{len(expected)-len(missing)}/{len(expected)} audio matches. Missing {missing}')
+                for pair in expected:
+                    detected = shown[frozenset(pair)]
+                    self.assertTrue({'Decoded PCM hash', 'Chromaprint', 'Spectral landmarks'} & detected.evidence.keys())
+                self.assertIn('Decoded PCM hash', shown[frozenset((source.name, 'Badger ridge.flac'))].evidence)
+                self.assertTrue(all(control.name not in key for key in shown))
+                reviewed = next(track for track in result.tracks if track.path == source.resolve())
+                quality_options = {'cache_path': cache, 'identity': sync.quality_identity, 'tools': {}, 'preset': None}
+                first_quality = measure_quality(reviewed, **quality_options)
+                self.assertGreater(first_quality['decoded_duration'], 42)
+                with patch('duplicate_scan.audio_quality.measure') as measure_again:
+                    self.assertEqual(measure_quality(reviewed, **quality_options), first_quality)
+                measure_again.assert_not_called()
+                again = sync.library_duplicates(root)
+                self.assertEqual(len(result.candidates), len(again.candidates))
+                self.assertEqual(again.stats['cache_hits']['Chromaprint'], len(before))
+                self.assertEqual(again.stats['quality_available_at_scan'], 1)
+                with patch.object(duplicate_audio, 'VERSION', duplicate_audio.VERSION + 1):
+                    invalidated = sync.library_duplicates(root)
+                self.assertEqual(invalidated.stats['cache_hits']['Chromaprint'], 0)
+                self.assertEqual(invalidated.stats['cache_hits']['File hash'], len(before))
+            self.assertEqual({file: (sync.quality_identity(file), sync.audio_digest(file)) for file in root.iterdir()},
+                             before)
+
+    def test_full_track_partial_audio_with_unrelated_intros_beyond_two_minutes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'tracks'
+            root.mkdir()
+            staging = Path(directory) / 'content.wav'
+            recording(staging, 32, 345)
+            a, b = root / 'Round letters.wav', root / 'Crown album.mp3'
+            # Padding after 120 seconds catches default fpcalc truncation.
+            self.convert(staging, a, '-af', 'adelay=126301:all=1')
+            self.convert(staging, b, '-af', 'adelay=131877:all=1,volume=0.69', '-b:a', '160k')
+            with app_sandbox(directory):
+                result = sync.library_duplicates(root, exhaustive=True)
+            pair = mapped_pairs(result)[frozenset((a.name, b.name))]
+            self.assertIn('Chromaprint', pair.evidence)
+            self.assertTrue(any(min(match.left_start, match.right_start) > 120 for match in pair.audio))
+
+    def test_exhaustive_search_works_without_anchor_votes(self):
+        np = duplicate_audio.np
+        rng = np.random.default_rng(432)
+        common = rng.integers(0, 2 ** 32, size=140, dtype=np.uint32)
+        left = np.concatenate((rng.integers(0, 2 ** 32, size=163, dtype=np.uint32), common))
+        right = np.concatenate((common ^ np.uint32(0x1331), rng.integers(0, 2 ** 32, size=163, dtype=np.uint32)))
+        with patch.object(duplicate_audio, 'alignment_seeds', return_value=(np.empty(0), np.empty(0))):
+            match = duplicate_audio.compare(left, right, 'Chromaprint', exhaustive=True)
+        self.assertIsNotNone(match)
+        self.assertAlmostEqual(match.left_start, 163 * duplicate_audio.FRAME_SECONDS['Chromaprint'], delta=4)
+        self.assertGreaterEqual(match.seconds, 12)
+
+
+if __name__ == '__main__':
+    unittest.main()
