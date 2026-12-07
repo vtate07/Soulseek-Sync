@@ -6,9 +6,21 @@ import unittest
 from mutagen.id3 import APIC, GEOB, ID3, TIT2, TXXX, CHAP
 from download_metadata import strip_imported_cues
 from overnight_quality import assessment
+import soulseek_dj_sync as sync
 
 
 class OverhaulTests(unittest.TestCase):
+    def test_named_flip_survives_search_and_rejects_a_different_recording(self):
+        item = {'artist': 'Original Artist', 'title': 'Example Song (Bright Flip)', 'seconds': 200}
+        self.assertTrue(any('bright' in query and 'flip' in query for query in sync.soulseek_search_plan(item).core))
+        for suffix, accepted in (('(Bright Flip)', True), ('Bright Flip', True),
+                                 ('(Dark Flip)', False), ('(Original Mix)', False)):
+            with self.subTest(suffix=suffix):
+                filename = f'Original Artist - Example Song {suffix}.mp3'
+                candidate = sync.Candidate(200, f'Peer/{filename}', filename, '.mp3', 'query')
+                reason, _ = sync.assess(item, candidate, require_extended=False)
+                self.assertEqual(not reason, accepted, reason)
+
     def test_new_download_marker_cleanup_keeps_track_artwork_and_comments(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'fixture.mp3'

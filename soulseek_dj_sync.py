@@ -1704,7 +1704,7 @@ sync = sys.modules[__name__]
 extended = sys.modules[__name__]
 
 # == Extended DJ mix detection / upgrade ==
-REMIX_LABEL = re.compile(r"\b(?:remix|rework|bootleg|vip|mashup|dub|instrumental|acapella|a\s*cappella|live|sped[ -]?up|slowed)\b", re.I)
+REMIX_LABEL = re.compile(r"\b(?:remix|rework|bootleg|flip|refix|vip|mashup|dub|instrumental|acapella|a\s*cappella|live|sped[ -]?up|slowed)\b", re.I)
 RESULT = re.compile(r"^\[\s*(?P<secs>\d+)s/[^\]]*\]\s+(?P<path>.*?\.(?:flac|wave?|aiff?|mp3|m4a))\s+\(nec:", re.I | re.M)
 REPORT_NAME = "extended_mix_candidates.csv"
 MIN_EXTRA_SECONDS = 25
@@ -3308,7 +3308,10 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
 
             def transfer(command):
                 with tempfile.TemporaryFile(mode='w+b') as log:
-                    result = (runner or run_command)(command, timeout=900, stdout=log, stderr=subprocess.STDOUT)
+                    try:
+                        result = (runner or run_command)(command, timeout=900, stdout=log, stderr=subprocess.STDOUT)
+                    except subprocess.TimeoutExpired:
+                        raise RuntimeError(f'{provider.title()} audio download timed out.') from None
                     log.seek(max(0, log.tell() - 65536))
                     return result, log.read().decode('utf-8', errors='replace')
 

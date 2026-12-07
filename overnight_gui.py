@@ -55,7 +55,8 @@ def quality(meta):
         return 'Unknown'
     cutoff = meta.get('cutoff_hz')
     codec = (meta.get('codec') or 'Unknown').upper()
-    return f'{codec} {bitrate_label(meta)} kbps' + (f' / {cutoff / 1000:.1f} kHz' if cutoff else '')
+    bitrate = f'{bitrate_label(meta)} kbps' if meta.get('kbps') else 'Unknown bitrate'
+    return f'{codec} {bitrate}' + (f' / {cutoff / 1000:.1f} kHz' if cutoff else '')
 
 
 def quality_columns(track):
@@ -485,15 +486,21 @@ class OvernightWindow:
         file_actions.pack(fill='x', pady=(3, 0))
         for label, action in (('Listen', 'listen'), ('Open folder', 'folder'), ('Spectrogram', 'spectrum')):
             ttk.Button(file_actions, text=label, command=lambda name=action: self.inspect_selection(name)).pack(side='left', padx=3)
+        self.measurement_confidence = tk.StringVar()
+        ttk.Label(file_actions, textvariable=self.measurement_confidence).pack(side='left', padx=6)
         self.controller = Controller(cfg)
         self.refresh_eligible()
         self.window.after(100, self.poll)
 
-    def inspect_selection(self, action):
+    def inspection_track(self):
         track = self.selected_track()
         if not track and not self.state:
             selected = set(self.tree.selection())
             track = next((item for item in self.catalog if item['path'] in selected), None)
+        return track
+
+    def inspect_selection(self, action):
+        track = self.inspection_track()
         if not track:
             return
         path = Path(track['path'])
@@ -749,6 +756,9 @@ class OvernightWindow:
     def update_buttons(self, _event=None):
         mode = self.state['mode'] if self.state else ''
         track = self.selected_track() or {}
+        inspection = self.inspection_track() or {}
+        confidence = inspection.get('quality_confidence')
+        self.measurement_confidence.set(f'Confidence · {confidence}' if confidence else '')
         available = not (self.starting or self.closed or self.closing or self.looking_up)
         draft = available and not self.state
         for widget in (self.query_input, *self.lookup_buttons):

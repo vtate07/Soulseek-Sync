@@ -739,11 +739,12 @@ class Scheduler:
             self._transfer_failed(track, reason, now, result='rejected')
             return
         op = track.pop('transfer')
+        verified['schedule_pass'] = op.get('schedule_pass', 2)
         if op.get('timing'):
             verified['timing'] = op['timing']
         incoming = Path(track.pop('incoming'))
         measured_quality = verified.get('quality_comparison', {}).get('original', {}).get('status')
-        if measured_quality:
+        if measured_quality and not track.get('quality_confidence'):
             track['current_quality'] = measured_quality
         op.update(result='verified' if verified.get('applicable') else 'compared',
                   reason=verified.get('alignment', verified['quality']), ended=now,
@@ -757,7 +758,7 @@ class Scheduler:
         total = max(number, op.get('candidate_count', 0))
         track.update(status='pending', reason=f"Candidate {number}/{total} — {op['reason']}")
         codec = verified.get('candidate', {}).get('codec', '')
-        if verified.get('applicable') and sync.audio_quality.is_lossless_codec(codec):
+        if verified.get('applicable') and (verified['schedule_pass'] == 1 or sync.audio_quality.is_lossless_codec(codec)):
             self._finish_candidates(track, True, len(track['attempts']))
         self.save()
         try:
@@ -997,16 +998,14 @@ class Scheduler:
     def report(self):
         tracks = self.state['tracks']
         counts = Counter(t['status'] for t in tracks)
+        verified_passes = Counter(t['verified'].get('schedule_pass') for t in tracks
+                                  if t['status'] in ('review', 'upgraded') and t['verified'].get('applicable'))
         report = {
             'session': self.state['id'], 'scope': self.state['scope'], 'configuration': self.state['settings'],
             'queue_order': self.state.get('order', QUEUE_AUTO),
             'replacement_approval': 'manual only',
-            'immediate_upgrades': sum(t['status'] in ('review', 'upgraded') and
-                                      any(a.get('result') == 'downloaded' and a.get('schedule_pass') == 1
-                                          for a in t['attempts']) for t in tracks),
-            'queue_pass_upgrades': sum(t['status'] in ('review', 'upgraded') and
-                                       any(a.get('result') == 'downloaded' and a.get('schedule_pass') == 2
-                                           for a in t['attempts']) for t in tracks),
+            'immediate_upgrades': verified_passes[1],
+            'queue_pass_upgrades': verified_passes[2],
             'eligible': self.state.get('eligible_count', len(tracks)), 'selected': len(tracks),
             'counts': dict(counts), 'total_bytes': sum(a['bytes'] for t in tracks for a in t['attempts']),
             'duration_seconds': self.state.get('ended', self.clock()) - self.state['window_start'],

@@ -31,8 +31,9 @@ _GENERIC_VERSION = re.compile(
     rf'{_DJ_VERSION}|'
     r'(?:radio|short|single|video)\s+(?:mix|edit|version)|'
     r'(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?', re.I)
+_REMIX_KIND = r'remix(?:ed)?|rework|bootleg|flip|refix|vip|dub'
 _NAMED_VERSION = re.compile(
-    r'(?:(.+?)\s+)?(remix(?:ed)?|rework|bootleg|vip|dub|instrumental|acapella|a\s+cappella)'
+    rf'(?:(.+?)\s+)?({_REMIX_KIND}|instrumental|acapella|a\s+cappella)'
     r'(?:\s+by\s+(.+))?', re.I)
 _NAMED_MIX = re.compile(
     r'(.+?)\s+(?:(?:radio|short|single|extended|club|original)\s+)?(?:mix|edit|version)', re.I)
@@ -230,13 +231,13 @@ def _title_parts(title, remixers=(), *, raw=False):
     # For unbracketed named remixes, only remove a name already known from credits.
     for name in sorted(remixers, key=lambda value: (len(value), value), reverse=True):
         match = re.search(r'\s+(?:(?:extended|radio)\s+)?' + re.escape(name)
-                          + r'\s+(?:(?:extended|radio)\s+)?(remix|rework|bootleg|vip|dub)\s*$', core, re.I)
+                          + rf'\s+(?:(?:extended|radio)\s+)?({_REMIX_KIND})\s*$', core, re.I)
         if match:
             versions.add((match[1].lower(), name))
             core = core[:match.start()]
             break
     else:
-        match = re.search(r'\s+(remix|rework|bootleg|vip|dub)\s*$', core, re.I)
+        match = re.search(rf'\s+({_REMIX_KIND})\s*$', core, re.I)
         if match:
             versions.add((match[1].lower(), ''))
             core = core[:match.start()]

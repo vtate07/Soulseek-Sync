@@ -1,4 +1,5 @@
 """Offline overnight verification and library publication integration tests."""
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -208,6 +209,9 @@ class OvernightLibraryTests(unittest.TestCase):
         self.assertEqual(track['status'], 'review')
         self.assertEqual(library.digest(self.path), library.digest(self.original))
         self.assertNotIn('action', track)
+        report = json.loads(scheduler.report().read_text())
+        self.assertEqual(report['immediate_upgrades'], 1)
+        self.assertEqual(report['queue_pass_upgrades'], 0)
         scheduler.awaiting_resume = True
         scheduler.command('apply', track['id'])
         scheduler.tick()
