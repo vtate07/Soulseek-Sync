@@ -27,8 +27,18 @@ _WINDOW = tuple(0.5 - 0.5 * math.cos(2 * math.pi * i / (FFT_SIZE - 1))
                 for i in range(FFT_SIZE))
 
 
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
+
 def _power_bands(samples):
     """Hann-windowed radix-2 FFT, summed into fixed-width power bands."""
+    if _np is not None:
+        transform = _np.fft.rfft(_np.asarray(samples) * _WINDOW)
+        power = _np.abs(transform[:-1]) ** 2
+        power[0] = 0
+        return power.reshape(-1, BAND_BINS).sum(axis=1).tolist()
     x = [complex(value * window) for value, window in zip(samples, _WINDOW)]
     n = FFT_SIZE
     j = 0
@@ -129,6 +139,27 @@ def _ceiling(bands):
     return dict(edge_hz=edge, drop_db=round(drop, 1), stopband_db=round(after, 1))
 
 
+def _moderate_ceiling(bands):
+    """Identify a narrower shelf even when faint upper bands remain present."""
+    reference = statistics.median(bands[43:71])
+    if reference <= 1e-8 or reference < max(bands) * 1e-5:
+        return None
+    power = [10 * math.log10(max(value / reference, 1e-15)) for value in bands]
+    supported = []
+    for i in range(66, 93):
+        before = statistics.median(power[i - 6:i - 1])
+        after = statistics.median(power[i + 2:i + 8])
+        tail = power[i + 3:105]
+        drop = before - after
+        if (before >= -28 and after <= -38 and drop >= 28 and
+                sum(v <= before - 23 for v in tail) >= .78 * len(tail)):
+            supported.append((drop, i, after))
+    if supported:
+        drop, i, after = max(supported)
+        return {'edge_hz': i * BAND_HZ, 'drop_db': round(drop, 1), 'stopband_db': round(after, 1)}
+    return None
+
+
 def sustained_ceiling(segments):
     """Summarize a consistent ceiling, without inferring encoder ancestry."""
     populated = [row for row in segments if row.get('edge_hz')]
@@ -144,7 +175,7 @@ def sustained_ceiling(segments):
                 stopband_db=round(statistics.median(row['stopband_db'] for row in cluster), 1))
 
 
-def measure_spectrum(path, duration, *, ceiling_segments=None):
+def measure_spectrum(path, duration, *, ceiling_segments=None, moderate_ceiling=False):
     """Return (spectral extent in Hz, high-to-mid band ratio in dB).
 
     Below 19.5 kHz this is an apparent sharp low-pass edge. At/above 19.5 kHz it
@@ -231,7 +262,7 @@ def measure_spectrum(path, duration, *, ceiling_segments=None):
                 if edge is not None:
                     position_edges.append(edge)
             if ceiling_segments is not None:
-                ceilings.append(_ceiling(bands))
+                ceilings.append(_ceiling(bands) or (_moderate_ceiling(bands) if moderate_ceiling else None))
         if position_edges:
             edges.append(max(position_edges))
         if (ceilings and all(ceilings)

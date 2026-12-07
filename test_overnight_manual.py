@@ -65,7 +65,12 @@ class ManualOvernightTests(unittest.TestCase):
             self.save_quality(path, review=review, last_resort=last_resort)
         controller = gui.Controller(self.cfg, store=self.store)
         try:
-            self.assertEqual(controller.events.get(timeout=3), ('catalog', ([], [])))
+            name, data = controller.events.get(timeout=3)
+            if name == 'catalog_progress':
+                name, data = controller.events.get(timeout=3)
+            self.assertEqual(name, 'catalog')
+            self.assertEqual(len(data[0]), 3)
+            self.assertTrue(all(track['priority_name'] == 'Critical' for track in data[0]))
             controller.send('lookup', '', tuple(map(str, files)), None)
             name, data = controller.events.get(timeout=3)
             if name == 'lookup_progress':
@@ -77,10 +82,13 @@ class ManualOvernightTests(unittest.TestCase):
             self.assertEqual([r['current_quality'] for r in results], ['PASS', 'REVIEW', 'LAST RESORT'])
             self.assertEqual([r['current_kbps'] for r in results], [320, 128, 128])
             controller.send('add_manual', results)
-            name, (tracks, _) = controller.events.get(timeout=3)
+            name, data = controller.events.get(timeout=3)
+            if name == 'catalog_progress':
+                name, data = controller.events.get(timeout=3)
             self.assertEqual(name, 'manual_queue')
+            tracks, _ = data
             self.assertEqual(len(tracks), 3)
-            self.assertTrue(all(gui.request_type(track) == MANUAL_REQUEST for track in tracks))
+            self.assertTrue(all(track['manual_request'] and track['automatic_request'] for track in tracks))
             self.assertEqual([r['current_quality'] for r in self.store.manual_requests()],
                              ['PASS', 'REVIEW', 'LAST RESORT'])
         finally:
@@ -168,6 +176,26 @@ class ManualOvernightTests(unittest.TestCase):
         self.assertEqual(self.store.latest()['order'], overnight.QUEUE_MANUAL_ONLY)
         self.assertEqual(self.store.manual_requests(), [excluded])
 
+    def test_new_manual_batch_goes_first_in_saved_queue_and_session(self):
+        older = self.request(self.file(self.library, 'Older.mp3'), priority=9)
+        first = self.request(self.file(self.library, 'First.mp3'))
+        second = self.request(self.file(self.library, 'Second.mp3'))
+        self.store.add_manual_requests([older])
+        self.store.add_manual_requests([first, second])
+
+        stored = overnight.Store(self.store.root).manual_requests()
+        automatic = self.request(Path(second['path']), manual=False, priority=8)
+        tracks = overnight.order_requests(stored + [automatic], overnight.QUEUE_MANUAL_FIRST)
+        self.assertEqual([t['path'] for t in tracks], [first['path'], second['path'], older['path']])
+        self.assertTrue(tracks[1]['automatic_request'])
+
+        state = overnight.create_session(tracks, [], overnight.Settings(), gui.DEFAULT_ENDPOINT, 1000,
+                                         order=overnight.QUEUE_MANUAL_FIRST)
+        self.assertEqual([t['path'] for t in state['tracks']], [t['path'] for t in tracks])
+
+        self.store.add_manual_requests([older])
+        self.assertEqual(self.store.manual_requests(), [older, first, second])
+
     def scheduler(self, track, daemon, **opts):
         state = overnight.create_session([track], [], overnight.Settings(), gui.DEFAULT_ENDPOINT, 1000,
                                          order=overnight.QUEUE_MANUAL_ONLY, automatic=True)
@@ -176,7 +204,7 @@ class ManualOvernightTests(unittest.TestCase):
         return scheduler, state['tracks'][0]
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
-    def test_search_prefers_available_flac_uses_variations_and_checks_version(self, _):
+    def test_search_prefers_available_flac_and_rejects_other_remixes(self, _):
         manual = self.request(self.file(self.library, 'Title.mp3'))
         manual['item']['title'] = 'Title (Extended Mix)'
         queries = []
@@ -184,18 +212,18 @@ class ManualOvernightTests(unittest.TestCase):
 
         def results(query):
             queries.append(query)
-            wrong = candidate(peer='wrong', share='Artist - Title (Wrong Name Remix).flac', free_slot=True)
+            wrong = candidate(peer='wrong', share='Artist - Title (Other Remix).flac', free_slot=True)
             mp3 = candidate(peer='direct', share='Artist - Title (Extended Mix).mp3', bitrate=320, free_slot=True)
-            flac = candidate(peer='lossless', share='Artist - Title (Extended Mix).flac', free_slot=True)
-            return [wrong, flac] if 'flac' in query else [wrong, mp3]
+            flac = candidate(peer='lossless', share='Artist - Title.flac', free_slot=True)
+            return [wrong, mp3, flac]
 
         daemon.result = results
         scheduler, track = self.scheduler(manual, daemon)
         for _ in range(4):
             scheduler.tick()
-        self.assertEqual(queries, ['artist title', 'artist title extended mix', 'artist title flac'])
+        self.assertEqual(queries, ['artist title', 'artist title extended mix'])
         self.assertEqual(track['transfer']['peer'], 'lossless')
-        self.assertIn('Named remix', track['diagnostics'][0]['reason'])
+        self.assertIn('identity differs', track['diagnostics'][0]['reason'])
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_failed_manual_search_preserves_existing_file(self, _):

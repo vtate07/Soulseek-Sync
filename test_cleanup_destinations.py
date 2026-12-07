@@ -71,7 +71,7 @@ class CleanupDestinationTests(unittest.TestCase):
         return self.stack.enter_context(patch.object(sync, name, **kwargs))
 
     @staticmethod
-    def metadata(path):
+    def metadata(path, **_):
         codec = {".opus": "opus", ".flac": "flac"}.get(Path(path).suffix, "mp3")
         return {"codec": codec, "kbps": 320, "sample_rate": 48000,
                 "bit_depth": 16, "channels": 2, "duration": 200}
@@ -187,6 +187,10 @@ class CleanupDestinationTests(unittest.TestCase):
 
         self.mock('run_command', side_effect=extractor)
         self.mock('run_peer_transfer', side_effect=transfer)
+        self.stack.enter_context(patch('overnight_quality.inspect', side_effect=lambda path, *_: {
+            'metadata': {**self.metadata(path), 'kbps': 160 if 'Saved Set' in path.parts else 320},
+            'tags': {}, 'damaged': False,
+        }))
         with patch.object(sync.soundcloud, 'playlist_entries', return_value=[
                 {'url': sc_item['uri']}, {'url': sc_item['uri'] + '-2'}]) as soundcloud_import, patch.object(
                 sync.soundcloud, 'track_metadata', side_effect=[

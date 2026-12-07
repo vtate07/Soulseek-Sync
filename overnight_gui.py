@@ -10,12 +10,12 @@ import time
 from tkinter import filedialog
 
 import overnight_audio as audio
-from overnight_library import approval_blocker
 from overnight_backend import DEFAULT_ENDPOINT
 from overnight_selection import MANUAL_REQUEST, ManualLibrary
-from overnight_upgrade import (QUEUE_AUTO, QUEUE_ORDERS, SETTINGS_KEY, Scheduler, Settings, Store,
+from overnight_upgrade import (QUEUE_AUTO, QUEUE_MANUAL, QUEUE_MANUAL_FIRST, QUEUE_ORDERS, SETTINGS_KEY, Scheduler, Settings, Store,
                                create_session, merge_requests, order_requests)
 import soulseek_dj_sync as sync
+from quality_display import bitrate_label, duration_label
 
 
 FIELDS = (
@@ -32,6 +32,15 @@ STATUS = {
 }
 MODE = {'running': 'Running', 'paused': 'Paused · monitoring existing jobs',
         'draining': 'Finishing active downloads', 'stopping': 'Stopping', 'ended': 'Session finished'}
+CHECKED = '☑'
+UNCHECKED = '☐'
+MIXED = '▣'
+TRACK_COLUMNS = ('Artist', 'Title', 'Request type', 'Filename', 'Format', 'Original quality', 'Bitrate',
+                 'Details', 'Peer', 'Wait elapsed', 'Wait left', 'Attempt', 'Speed', 'Progress', 'Location')
+SUMMARY_COLUMNS = ('Song', 'Current format / kbps', 'Estimated source quality',
+                   'Replacement', 'Length', 'Priority')
+DRAFT_COLUMNS = ('Include', *SUMMARY_COLUMNS, 'Status')
+SESSION_COLUMNS = (*SUMMARY_COLUMNS, 'Status')
 
 
 def duration(seconds):
@@ -45,19 +54,42 @@ def quality(meta):
     if not meta:
         return 'Unknown'
     cutoff = meta.get('cutoff_hz')
-    return f'{meta["codec"].upper()} {meta["kbps"]:.0f} kbps' + (f' / {cutoff / 1000:.1f} kHz' if cutoff else '')
+    codec = (meta.get('codec') or 'Unknown').upper()
+    return f'{codec} {bitrate_label(meta)} kbps' + (f' / {cutoff / 1000:.1f} kHz' if cutoff else '')
+
+
+def quality_columns(track):
+    original = track.get('original') or (track.get('verified') or {}).get('original') or {}
+    verified = track.get('verified') or track.get('compared') or {}
+    candidate = verified.get('replacement') or {}
+    current = {'kbps': track.get('current_kbps') or original.get('kbps')}
+    quality_meta = {'estimated_source_kbps': track.get('estimated_source_kbps')}
+    codec = track.get('current_format') or Path(track['path']).suffix[1:].upper()
+    before = track.get('current_duration') or original.get('duration') or track['item'].get('seconds')
+    next_duration = duration_label(candidate.get('duration'))
+    length = duration_label(before)
+    if next_duration != '—':
+        length += f' → {next_duration}'
+    item = track['item']
+    replacement = quality(candidate) if candidate else '—'
+    source = verified.get('quality_comparison', {}).get('source', {}).get('source_quality')
+    if source and candidate:
+        replacement += f' · {source}'
+    return (' – '.join(filter(None, (item['artist'], item['title']))), f'{codec} {bitrate_label(current, quality_meta)}',
+            track.get('current_quality') or 'Unknown', replacement, length,
+            track.get('priority_name') or ('Manual' if track.get('manual_request') else '—'))
 
 
 def file_values(track):
     path = Path(track['path'])
-    kbps = track.get('current_kbps')
+    kbps = track.get('current_kbps') or (track.get('original') or {}).get('kbps') or (track.get('verified') or {}).get('original', {}).get('kbps')
     verified = track.get('verified') or track.get('compared') or {}
     measured = verified.get('quality_comparison', {}).get('original', {})
     status = measured.get('status') or track.get('current_quality')
     if status in (None, 'Not analyzed') and verified.get('original'):
         status = 'Analysis unavailable'
     return (path.name, track.get('current_format') or path.suffix[1:].upper(),
-            f'{kbps:.0f} kbps' if kbps else '', status or '')
+            f'{kbps:.0f} kbps' if kbps else 'Unknown', status or 'Unknown')
 
 
 def review_details(track):
@@ -70,9 +102,21 @@ def review_details(track):
     replacement = verified.get('replacement', {})
 
     def describe(label, meta, verdict):
-        duration = meta.get('duration')
-        length = f' · {duration:.3f} s' if duration is not None else ''
-        lines = [f'{label} · Encoded {quality(meta)}{length} · {verdict.get("status") or "Analysis unavailable"}']
+        codec = str(meta.get('codec') or 'Unknown').upper()
+        container = str(meta.get('container') or 'Unknown').upper()
+        bitrate = f'{meta["kbps"]:.1f} kbps' if meta.get('kbps') is not None else 'Unknown'
+        sample_rate = f'{meta["sample_rate"]:,} Hz' if meta.get('sample_rate') else 'Unknown'
+        channels = meta.get('channels')
+        channel_text = f'{channels} (stereo)' if channels == 2 else f'{channels} (mono)' if channels == 1 else str(channels or 'Unknown')
+        duration = verdict.get('decoded_duration', meta.get('duration'))
+        duration_text = f'{duration:.3f} s' if duration is not None else 'Unknown'
+        lines = [f'[{label.upper()}]',
+                 f'Codec / container · {codec} / {container}',
+                 f'Bitrate · {bitrate}',
+                 f'Sample rate · {sample_rate}',
+                 f'Channels · {channel_text}',
+                 f'Decoded duration · {duration_text}',
+                 f'Quality analysis · {verdict.get("status") or "Analysis unavailable"}']
         if verdict:
             tier = verdict.get('source_quality') or sync.audio_quality.source_quality(verdict)
             lines.append(f'Suspected quality · {tier}')
@@ -83,11 +127,15 @@ def review_details(track):
             lines.append(f"High-band energy · {verdict['high_band_db']:.1f} dB relative to 11–15.5 kHz")
         return '\n'.join(lines)
 
-    lines = [
-        describe('Original', original, comparison.get('original', {})),
-        describe('Source', source, comparison.get('source', {})),
-        describe('Staged MP3', replacement, comparison.get('replacement', {})),
-    ]
+    lines = [value for value in (comparison.get('assessment'), comparison.get('reason'),
+                                 verified.get('version_issue')) if value]
+    lines.extend((describe('Existing library file', original, comparison.get('original', {})),
+                  describe('Downloaded source', source, comparison.get('source', {})),
+                  describe('Staged MP3 for replacement', replacement, comparison.get('replacement', {}))))
+    lines.append('TIMING / CUE REVIEW')
+    timing_ok = timing.get('status') in ('Verified compatible', 'Compatible after verified timing correction')
+    lines.append('Timing alignment was verified.' if timing_ok else
+                 'Timing differs or could not be verified. Apply uses the candidate exactly as staged; cue and beatgrid positions may no longer match.')
     if 'duration_delta' in initial:
         delta = initial['duration_delta']
         lines.append(f'Duration difference · {delta*1000:+.1f} ms')
@@ -96,8 +144,7 @@ def review_details(track):
         lines.append(f'Audio offset before correction · {offset*1000:+.1f} ms')
     if timing.get('status') == 'Compatible after verified timing correction':
         lines.append(f"Verified residual duration difference · {timing['duration_delta']*1000:+.1f} ms")
-    lines.extend(filter(None, (comparison.get('assessment'), timing.get('status'),
-                               verified.get('decision'), verified.get('alignment'), verified.get('share'))))
+    lines.extend(filter(None, (timing.get('status'), timing.get('reason'), verified.get('share'))))
     return '\n'.join(lines)
 
 
@@ -121,7 +168,8 @@ def track_values(track, now, settings):
     speed = op.get('speed', 0) if downloading and now - op['last_progress'] <= 5 else 0
     attempt = track['attempt_count'] or ''
     return (item['artist'], item['title'], STATUS[track['status']], op.get('peer', ''),
-            duration(elapsed) if waiting else '', duration(settings['candidate_wait'] - elapsed) if waiting else '',
+            duration(elapsed) if waiting else '',
+            duration(op.get('wait_limit', settings['candidate_wait']) - elapsed) if waiting else '',
             attempt, f'{speed / 1024:.1f} KiB/s' if downloading else '', progress, track['reason'],
             request_type(track), *file_values(track), track['path'])
 
@@ -155,8 +203,18 @@ class Controller:
         try:
             store = store or Store()
             with store.exclusive():
-                def catalog(event='catalog'):
-                    tracks = discover(cfg)
+                tracks = []
+
+                def catalog(event='catalog', *, remeasure=True):
+                    nonlocal tracks
+                    if remeasure:
+                        if discover is audio.eligible_tracks:
+                            measured = discover(cfg, progress=lambda i, n: self.events.put(('catalog_progress', (i, n))),
+                                               cancel=self.catalog_cancel.is_set)
+                            if not self.catalog_cancel.is_set():
+                                tracks = measured
+                        else:
+                            tracks = discover(cfg)
                     sessions = list(store.list_sessions())
                     staged = set()
                     for session_id, _, _ in sessions:
@@ -164,14 +222,13 @@ class Controller:
                             saved = store.latest(session_id)
                         except ValueError:
                             continue
-                        staged.update(t['path'] for t in saved['tracks'] if
-                                      t['status'] == 'upgraded' or
+                        staged.update((t['path'], t['fingerprint']) for t in saved['tracks'] if
                                       (t['status'] == 'review' and Path(t['verified']['staged']).is_file()) or
                                       bool((t.get('action') or {}).get('after_hash')))
-                    queue = merge_requests([t for t in tracks if t['path'] not in staged] + store.manual_requests())
+                    queue = merge_requests(store.manual_requests() + [t for t in tracks
+                                           if (t['path'], t['fingerprint']) not in staged])
                     self.events.put((event, (queue, sessions)))
 
-                catalog()
                 try:
                     latest = store.latest()
                 except ValueError as exc:
@@ -180,7 +237,10 @@ class Controller:
                 if latest and latest['mode'] != 'ended':
                     scheduler = scheduler_type(store, latest, cfg)
                     scheduler.restore()
+                    catalog(remeasure=False)
                     self.events.put(('snapshot', scheduler.snapshot()))
+                else:
+                    catalog()
 
                 while True:
                     try:
@@ -188,7 +248,9 @@ class Controller:
                     except Empty:
                         name, args = '', ()
                     try:
-                        if name in ('start', 'load', 'new'):
+                        if name == 'catalog':
+                            catalog()
+                        elif name in ('start', 'load', 'new'):
                             if scheduler and scheduler.state['mode'] != 'ended':
                                 raise ValueError('Stop or finish the loaded session before opening another')
                             cfg = {**cfg, **sync.config_load()}
@@ -216,6 +278,11 @@ class Controller:
                             if name == 'new':
                                 catalog()
                                 self.events.put(('snapshot', None))
+                        elif name == 'mark_replaced' and shutdown is None:
+                            if scheduler:
+                                raise ValueError('Open a new session before marking files as already replaced')
+                            audio.mark_manually_replaced(args[0])
+                            catalog('marked_replaced')
                         elif name in ('lookup', 'add_manual', 'remove_manual') and shutdown is None:
                             if scheduler:
                                 raise ValueError('Open a new session to change the overnight queue')
@@ -231,10 +298,10 @@ class Controller:
                                 self.events.put(('lookup', (results, errors, bool(paths or playlist is not None))))
                             elif name == 'add_manual':
                                 store.add_manual_requests(args[0])
-                                catalog('manual_queue')
+                                catalog('manual_queue', remeasure=False)
                             else:
                                 store.remove_manual_requests(args[0])
-                                catalog('manual_queue')
+                                catalog('manual_queue', remeasure=False)
                         elif name == 'shutdown' and shutdown is None:
                             shutdown = time.monotonic() + 10
                             if scheduler:
@@ -281,7 +348,7 @@ class OvernightWindow:
         self.window = tk.Toplevel(root)
         self.window.title('Overnight Quality Upgrade')
         self.window.geometry('1240x790')
-        self.window.minsize(820, 600)
+        self.window.minsize(760, 450)
         self.window.protocol('WM_DELETE_WINDOW', self.window.withdraw)
         self.closing = False
         self.can_run = can_run
@@ -309,7 +376,7 @@ class OvernightWindow:
         self.new.pack(side='left', padx=6)
 
         self.setup = ttk.Frame(body)
-        self.setup.pack(fill='x', pady=6)
+        self.setup_visible = False
         self.setup.columnconfigure(1, weight=1)
         self.selection = ttk.LabelFrame(self.setup, text='Playlist or library', padding=6)
         self.selection.grid(row=0, column=0, rowspan=2, sticky='nsw', padx=(0, 8))
@@ -341,7 +408,7 @@ class OvernightWindow:
         self.order_box.bind('<<ComboboxSelected>>', self.refresh_eligible)
 
         self.manual = ttk.LabelFrame(body, text='Manually Add Songs', padding=6)
-        self.manual.pack(fill='x', pady=(2, 0))
+        self.manual_visible = False
         sources = ttk.Frame(self.manual)
         sources.pack(fill='x')
         self.query = tk.StringVar()
@@ -377,37 +444,106 @@ class OvernightWindow:
             (135, 165, 210, 62, 82, 95, 420), height=4)
         self.lookup_tree.bind('<<TreeviewSelect>>', self.update_buttons)
 
+        navigation = ttk.Frame(body)
+        navigation.pack(fill='x', pady=4)
+        for label, action in (('Session settings', self.toggle_setup), ('Add songs', self.toggle_manual),
+                              ('Move to top', lambda: self.move_priority(True)),
+                              ('Move to bottom', lambda: self.move_priority(False)),
+                              ('Scan library', self.rescan_quality),
+                              ('Cancel library scan', lambda: self.controller.catalog_cancel.set())):
+            ttk.Button(navigation, text=label, command=action).pack(side='left', padx=(0, 4))
+
         buttons = self.session_buttons = ttk.Frame(body)
         buttons.pack(fill='x', pady=6)
         self.buttons = {}
-        for label, command in (
+        for index, (label, command) in enumerate((
                 ('Start', self.start), ('Pause', lambda: self.controller.send('pause')),
                 ('Resume', self.resume), ('Stop', lambda: self.controller.send('stop')),
                 ('Review Upgrades', self.review), ('Cancel Track', self.cancel_track),
-                ('Reports Folder', lambda: self.controller.send('open', sync.REPORT_DIR))):
+                ('Mark Already Replaced', self.mark_replaced),
+                ('Reports Folder', lambda: self.controller.send('open', sync.REPORT_DIR)))):
             button = ttk.Button(buttons, text=label, command=command)
-            button.pack(side='left', padx=(0, 5))
+            button.grid(row=index // 5, column=index % 5, sticky='w', padx=(0, 5), pady=2)
             self.buttons[label] = button
-        self.banner = tk.StringVar(value='Reading download history…')
+        self.banner = tk.StringVar(value='Measuring library audio…')
         self.banner_label = ttk.Label(body, textvariable=self.banner, wraplength=1100)
         self.banner_label.pack(anchor='w')
         self.summary = tk.StringVar(value='')
         ttk.Label(body, textvariable=self.summary, wraplength=1100).pack(anchor='w')
         table = ttk.Frame(body)
         table.pack(fill='both', expand=True, pady=(6, 0))
-        columns = ('Artist', 'Title', 'Status', 'Peer', 'Wait elapsed', 'Wait left',
-                   'Attempt', 'Speed', 'Progress', 'Details', 'Request type', 'Filename', 'Format',
-                   'Bitrate', 'Original quality', 'Location')
-        widths = (120, 155, 125, 95, 82, 82, 65, 86, 75, 315, 205, 200, 64, 82, 108, 390)
-        display = ('Artist', 'Title', 'Status', 'Request type', 'Filename', 'Format', 'Original quality', 'Bitrate',
-                   'Details', 'Peer', 'Wait elapsed', 'Wait left', 'Attempt', 'Speed', 'Progress', 'Location')
-        self.tree = self.make_table(table, columns, widths, displaycolumns=display)
+        columns = ('Include', *SUMMARY_COLUMNS, 'Status')
+        widths = (35, 210, 108, 150, 115, 84, 74, 200)
+        self.tree = self.make_table(table, columns, widths, displaycolumns=DRAFT_COLUMNS)
+        self.tree.column('Include', anchor='center', minwidth=28)
+        self.tree.heading('Include', text=UNCHECKED, anchor='center', command=self.toggle_all_tracks)
+        self.tree.bind('<Button-1>', self.click_track_checkbox)
         self.tree.bind('<Double-1>', self.toggle_track)
         self.tree.bind('<space>', self.toggle_track)
         self.tree.bind('<<TreeviewSelect>>', self.update_buttons)
+        file_actions = ttk.Frame(body)
+        file_actions.pack(fill='x', pady=(3, 0))
+        for label, action in (('Listen', 'listen'), ('Open folder', 'folder'), ('Spectrogram', 'spectrum')):
+            ttk.Button(file_actions, text=label, command=lambda name=action: self.inspect_selection(name)).pack(side='left', padx=3)
         self.controller = Controller(cfg)
         self.refresh_eligible()
         self.window.after(100, self.poll)
+
+    def inspect_selection(self, action):
+        track = self.selected_track()
+        if not track and not self.state:
+            selected = set(self.tree.selection())
+            track = next((item for item in self.catalog if item['path'] in selected), None)
+        if not track:
+            return
+        path = Path(track['path'])
+        if action != 'spectrum':
+            self.controller.send('open', path.parent if action == 'folder' else path)
+            return
+
+        def render():
+            try:
+                with sync.runtime.use_tools(sync.config_load().get('tools', {})):
+                    preview = sync.spectrogram(path, path.stem, duration=track.get('current_duration') or None)
+                if not preview:
+                    raise ValueError(f'No spectrogram could be rendered for {path.name}.')
+                sync.runtime.open_folder(preview)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.controller.events.put(('error', str(error)))
+
+        threading.Thread(target=render, daemon=True).start()
+
+    def toggle_setup(self):
+        self.setup_visible = not self.setup_visible
+        if self.setup_visible:
+            self.setup.pack(fill='x', before=self.session_buttons, pady=4)
+        else:
+            self.setup.pack_forget()
+
+    def toggle_manual(self):
+        self.manual_visible = not self.manual_visible
+        if self.manual_visible and not self.state:
+            self.manual.pack(fill='x', before=self.session_buttons, pady=4)
+        else:
+            self.manual.pack_forget()
+
+    def rescan_quality(self):
+        if not self.active:
+            self.controller.catalog_cancel.clear()
+            self.controller.send('catalog')
+
+    def move_priority(self, top):
+        if self.state:
+            return
+        picked = set(self.tree.selection())
+        if picked:
+            values = [t.get('manual_priority', 0) for t in self.catalog]
+            position = (min(values, default=0) - 1) if top else (max(values, default=0) + 1)
+            for track in self.catalog:
+                if track['path'] in picked:
+                    track['manual_priority'] = position
+            self.order.set(QUEUE_MANUAL)
+            self.refresh_eligible()
 
     def make_table(self, table, columns, widths, **options):
         ttk = self.ttk
@@ -444,10 +580,14 @@ class OvernightWindow:
         try:
             while True:
                 name, data = self.controller.events.get_nowait()
-                if name in ('catalog', 'manual_queue'):
+                if name in ('catalog', 'marked_replaced', 'manual_queue'):
                     if name != 'catalog':
                         self.starting = False
                     self.set_catalog(*data)
+                    if name == 'marked_replaced':
+                        self.banner.set('Marked as already replaced for future sessions')
+                elif name == 'catalog_progress':
+                    self.banner.set(f'Measuring library audio · {data[0]:,}/{data[1]:,}')
                 elif name == 'lookup':
                     self.show_lookup(*data)
                 elif name == 'lookup_progress':
@@ -463,6 +603,7 @@ class OvernightWindow:
                         self.order.set(data.get('order', QUEUE_AUTO))
                     elif not data:
                         self.set_fields(asdict(saved_settings(sync.config_load())))
+                        self.order.set(QUEUE_AUTO)
                     self.starting = False
                     self.state = data
                     self.refresh()
@@ -544,7 +685,9 @@ class OvernightWindow:
             self.refresh()
 
     def refresh(self):
-        self.tree.configure(selectmode='browse' if self.state else 'extended')
+        columns = SESSION_COLUMNS if self.state else DRAFT_COLUMNS
+        if tuple(self.tree['displaycolumns']) != columns:
+            self.tree.configure(displaycolumns=columns, selectmode='browse' if self.state else 'extended')
         if self.state:
             self.selection.grid_remove()
             self.manual.pack_forget()
@@ -563,26 +706,27 @@ class OvernightWindow:
             progress = (f'{len(tracks)} selected · {counts["searching"]} searching · {counts["waiting"]} waiting · '
                         f'{counts["downloading"]} downloading · {counts["verifying"]} verifying')
             clock = f' · {duration(left)} remaining' if mode in ('running', 'paused') else ''
-            self.summary.set(f'{progress}\n{outcome}{clock}')
-            rows = {t['id']: track_values(t, now, state['settings']) for t in tracks}
+            phase = 'Immediate pass' if state.get('schedule_pass', 2) == 1 else 'Deferred queue pass'
+            self.summary.set(f'{phase} · {progress} · {outcome}{clock}')
+            rows = {t['id']: ('', *quality_columns(t), ' · '.join(filter(None, (STATUS[t['status']], t['reason']))))
+                    for t in tracks}
         else:
             self.selection.grid()
-            if not self.manual.winfo_manager():
+            if self.manual_visible and not self.manual.winfo_manager():
                 self.manual.pack(fill='x', pady=(2, 0), before=self.session_buttons)
             self.order_box.configure(state='readonly')
             tracks = self.scope_tracks()
             selected = sum(t['path'] not in self.hidden_tracks for t in tracks)
-            self.banner.set(self.input_error or 'Double-click a track or press Space to include or exclude it')
+            header = UNCHECKED if not selected else CHECKED if selected == len(tracks) else MIXED
+            self.tree.heading('Include', text=header)
+            self.banner.set(self.input_error or 'Use the header checkbox to select or clear all tracks in this list')
             manual_count = sum(bool(t.get('manual_request')) for t in tracks)
             self.summary.set(f'{len(tracks)} queued · {manual_count} manual · {selected} selected')
             rows = {}
             for track in tracks:
                 item, path = track['item'], track['path']
-                flag = ('Excluded' if path in self.hidden_tracks else
-                        'Upgrade prioritized' if track.get('priority') else 'Included')
-                rows[path] = (item['artist'], item['title'], flag, '', '', '', '', '', '',
-                              track.get('priority_evidence') or ', '.join(track['playlists']),
-                              request_type(track), *file_values(track), path)
+                included = UNCHECKED if path in self.hidden_tracks else CHECKED
+                rows[path] = (included, *quality_columns(track), track.get('priority_evidence') or request_type(track))
         for key in self.rows.keys() - rows.keys():
             self.tree.delete(key)
         reorder = tuple(self.rows) != tuple(rows)
@@ -625,17 +769,41 @@ class OvernightWindow:
                    'Review Upgrades': self.state and any(t['status'] in ('review', 'upgraded') for t in self.state['tracks']),
                    'Cancel Track': self.active and track.get('status') in (
                        'pending', 'searching', 'waiting', 'downloading', 'paused'),
+                   'Mark Already Replaced': not mode and bool(self.automatic_selection()),
                    'Reports Folder': bool(self.state and self.state.get('report'))}
         for label, button in self.buttons.items():
             button.configure(state='normal' if available and enabled[label] else 'disabled')
 
-    def toggle_track(self, event):
+    def click_track_checkbox(self, event):
+        if (not self.state and self.tree.identify_region(event.x, event.y) == 'cell'
+                and self.tree.identify_column(event.x) == '#1'):
+            self.toggle_inclusion(self.tree.identify_row(event.y))
+            return 'break'
+
+    def toggle_all_tracks(self):
         if self.state or self.starting:
             return
-        key = self.tree.identify_row(event.y) if event.type == self.tk.EventType.ButtonPress else self.tree.focus()
-        if key:
+        paths = {track['path'] for track in self.scope_tracks()}
+        if paths & self.hidden_tracks:
+            self.hidden_tracks.difference_update(paths)
+        else:
+            self.hidden_tracks.update(paths)
+        self.refresh()
+
+    def toggle_track(self, event):
+        if event.type == self.tk.EventType.ButtonPress:
+            if not self.state and self.tree.identify_column(event.x) == '#1':
+                return 'break'
+            key = self.tree.identify_row(event.y)
+        else:
+            key = self.tree.focus()
+        return self.toggle_inclusion(key)
+
+    def toggle_inclusion(self, key):
+        if not self.state and not self.starting and key in self.rows:
             self.hidden_tracks.symmetric_difference_update({key})
             self.refresh()
+            return 'break'
 
     def lookup(self, query='', paths=(), playlist=None):
         if self.starting or self.state or self.looking_up or self.closing or self.closed:
@@ -692,6 +860,8 @@ class OvernightWindow:
         if self.starting or self.state or self.looking_up or not paths:
             return
         self.hidden_tracks.difference_update(paths)
+        if self.order.get() != QUEUE_AUTO:
+            self.tree.yview_moveto(0)
         self.input_error = ''
         self.starting = True
         self.update_buttons()
@@ -762,6 +932,20 @@ class OvernightWindow:
         if track:
             self.controller.send('cancel', track['id'])
 
+    def mark_replaced(self):
+        paths = self.automatic_selection()
+        if self.state or self.starting or not paths:
+            return
+        self.input_error = ''
+        self.starting = True
+        self.update_buttons()
+        self.controller.send('mark_replaced', paths)
+
+    def automatic_selection(self):
+        selected = set(self.tree.selection())
+        return [t['path'] for t in self.catalog if t['path'] in selected and
+                (not t.get('manual_request') or t.get('automatic_request'))]
+
     def review(self):
         from tkinter import filedialog
 
@@ -811,21 +995,27 @@ class OvernightWindow:
 
         def show(_event=None):
             track = picked()
-            blocker = approval_blocker(track) if track else 'Select a track to compare.'
-            if track and track.get('action') and not track['action'].get('error'):
-                blocker = 'A publication action is in progress.'
-            if track and not blocker and not self.can_run():
-                blocker = 'Finish the current download before applying the upgrade.'
-            status.set(shorten(blocker, width=150, placeholder='…') if blocker else
-                       'Verified quality gain and timing. Apply Upgrade to approve.')
             reviewed = bool(track and track['status'] == 'review')
             staged = bool(track and Path(track['verified']['staged']).is_file())
+            action = (track or {}).get('action') or {}
+            ready = reviewed and staged and track['verified'].get('applicable') and track['verified'].get('aligned')
+            busy = bool(action and not action.get('error'))
+            if ready and not busy:
+                message = 'Review the comparison and choose whether to apply the staged MP3.'
+            elif busy:
+                message = 'A publication action is in progress.'
+            elif reviewed and staged:
+                message = 'This candidate needs separate review. Save it as an alternate if useful.'
+            elif reviewed:
+                message = 'The staged MP3 is missing.'
+            else:
+                message = track['reason'] if track else 'Select a track to compare.'
+            status.set(shorten(message, width=150, placeholder='…'))
             for button, enabled in ((original_button, track), (candidate_button, staged), (staging_button, staged),
-                                    (apply_button, reviewed and not blocker),
-                                    (retain_button, reviewed and not track.get('action')),
+                                    (apply_button, ready and not busy),
+                                    (retain_button, reviewed and not action),
                                     (alternate_button, reviewed and staged and track['verified'].get('alternate')),
-                                    (retry_button, reviewed and not track.get('action')),
-                                    (rollback_button, track and track['status'] == 'upgraded')):
+                                    (retry_button, reviewed and not action)):
                 button.configure(state='normal' if enabled else 'disabled')
             detail.configure(state='normal')
             detail.delete('1.0', 'end')
@@ -833,8 +1023,17 @@ class OvernightWindow:
                 extra = f'\nCandidates attempted · {track.get("attempt_count", 0)}'
                 if track.get('alternate_path'):
                     extra += f'\nSaved alternate · {track["alternate_path"]}'
-                explanation = f'Apply unavailable · {blocker}\n\n' if blocker else ''
-                detail.insert('1.0', explanation + review_details(track) + extra)
+                detail.insert('1.0', review_details(track) + extra)
+                detail.tag_configure('spec_header', font=('TkDefaultFont', 11, 'bold'), foreground='#512b81')
+                for heading in ('[EXISTING LIBRARY FILE]', '[DOWNLOADED SOURCE]',
+                                '[STAGED MP3 FOR REPLACEMENT]', 'TIMING / CUE REVIEW'):
+                    start = '1.0'
+                    while True:
+                        found = detail.search(heading, start, stopindex='end')
+                        if not found:
+                            break
+                        detail.tag_add('spec_header', found, f'{found}+{len(heading)}c')
+                        start = f'{found}+{len(heading)}c'
             detail.configure(state='disabled')
 
         def open_audio(kind):
@@ -848,16 +1047,15 @@ class OvernightWindow:
             track = picked()
             if track is None:
                 return
-            if name in ('apply', 'rollback', 'search_again') and not self.can_run():
+            if name == 'search_again' and not self.can_run():
                 status.set('Finish the current download before continuing.')
                 return
             args = ()
-            if name in ('apply', 'rollback'):
-                if name == 'apply' and approval_blocker(track):
-                    show()
-                    return
-                prompt = ('Replace the original at its existing path? The original will be backed up.'
-                          if name == 'apply' else 'Restore the original from its rollback copy?')
+            if name == 'apply':
+                timing = track['verified'].get('timing_alignment', {})
+                prompt = 'Replace this library file with the verified MP3 and retain a recoverable backup?'
+                if timing.get('status') not in ('Verified compatible', 'Compatible after verified timing correction'):
+                    prompt += '\n\nTiming differs or could not be verified. Cues and beatgrids may need adjustment.'
                 if not self.messagebox.askyesno('Overnight Quality Upgrade', prompt, parent=window):
                     return
             elif name == 'save_alternate':
@@ -883,7 +1081,6 @@ class OvernightWindow:
         apply_button = button(2, 0, 'Apply Upgrade', lambda: action('apply'))
         alternate_button = button(2, 1, 'Save Alternate', lambda: action('save_alternate'))
         retain_button = button(2, 2, 'Retain Existing File', lambda: action('retain'))
-        rollback_button = button(2, 3, 'Rollback', lambda: action('rollback'))
         listing.bind('<<ListboxSelect>>', show)
         selected = self.selected_track()
         for index, row in enumerate(rows):

@@ -1,6 +1,4 @@
 """Discover provenance and verify an upgrade in private staging."""
-import csv
-import json
 from pathlib import Path
 import re
 import shutil
@@ -17,114 +15,23 @@ UPGRADE = 'overnight_soulseek'
 PROVENANCE_STATES = ('PASS_BASIC_SCREEN', 'REVIEW_SPECTRUM', 'UPGRADED', 'EXTENDED_UPGRADED')
 
 
-def eligible_tracks(cfg):
+def mark_manually_replaced(paths):
+    """Exclude the current files from future overnight catalogs."""
+    replacements = []
+    for filename in paths:
+        path = Path(filename)
+        if path.resolve() != path or not path.is_file() or path.suffix.lower() != '.mp3':
+            raise ValueError(f'The file moved or is no longer available: {path}')
+        replacements.append((filename, sync.fingerprint(path)))
     sync.ensure_tables()
     with sync.db() as db:
-        rows = [dict(row) for row in db.execute(
-            'SELECT * FROM events WHERE output_file IS NOT NULL ORDER BY id DESC')]
-        selections = [dict(row) for row in db.execute('SELECT * FROM playlist_selections')]
-        checks = {row['path']: row['fingerprint'] for row in db.execute(
-            "SELECT path,fingerprint FROM extended_smart_checks WHERE status='UPGRADED'")}
-    # The exported quality audit can retain older provenance if the active
-    # database was relocated or rebuilt. The live audit has precedence.
-    try:
-        with (sync.REPORT_DIR / 'latest_quality_report.csv').open(encoding='utf-8-sig', newline='') as stream:
-            rows.extend(row for row in csv.DictReader(stream) if row.get('output_file') and
-                        {'audio_source', 'status', 'source_artist', 'source_title', 'source_ref'} <= row.keys())
-    except (OSError, UnicodeError, csv.Error):
-        pass
-    custom_files = {row['output_file'] for row in rows if str(row.get('custom_playlist_destination')) == '1'}
-    names = {p['url']: p['name'] for p in cfg['playlists']}
-    # Saved URLs can have multiple destination-specific selection keys.
-    memberships = {}
-    for selection in selections:
-        url = selection['playlist_url']
-        name = names.get(url)
-        if name is None and url.startswith('destination:'):
-            folder = Path(selection['output_file']).parent
-            name = next((p['name'] for p in cfg['playlists']
-                         if sync.destination_playlist(p, folder)['_selection_key'] == url), None)
-        if name:
-            memberships.setdefault(selection['output_file'], set()).add(name)
-    root = Path(cfg['output_dir']).expanduser().resolve()
-    by_path = {}
-    for row in rows:
-        path = row['output_file']
-        if row.get('item_name') and row['status'] in (*PROVENANCE_STATES, 'NORMAL_FALLBACK', 'EXTENDED_DOWNLOADED'):
-            memberships.setdefault(path, set()).add(row['item_name'])
-        legacy_fallback = ('YouTube Opus -> MP3 quality 0 (VBR);' in (row.get('reason') or '')
-                           or (row.get('reason') or '').startswith('Manual YouTube replacement ('))
-        if legacy_fallback and not row['audio_source'] and row['status'] in (*PROVENANCE_STATES, 'NORMAL_FALLBACK'):
-            row['audio_source'] = YOUTUBE
-        if row['status'] not in PROVENANCE_STATES and not legacy_fallback:
-            continue
-        # Playlist summaries and passive scans can carry no provenance. A published
-        # Soulseek replacement has a known audit source or an actual source file.
-        if (not row['audio_source'] and row['status'] in ('PASS_BASIC_SCREEN', 'REVIEW_SPECTRUM')
-                and (not row.get('source_file') or row['source_file'] == path)):
-            continue
-        by_path.setdefault(path, row)
-    eligible = []
-    for filename, audit in by_path.items():
-        if filename in custom_files and audit['audio_source'] != 'soulseek_native':
-            continue
-        path = Path(filename)
-        try:
-            if path.resolve() != path or not path.is_file() or path.suffix.lower() != '.mp3':
-                continue
-            signature = sync.fingerprint(path)
-            if checks.get(filename) == signature:
-                continue
-            published = (sync.published_audio_quality(path) if audit['audio_source'] in
-                         ('soulseek_native', *sync.EXTRACTED_MP3_SOURCES) else None)
-            bitrate_review = sync.cached_bitrate_review(path)
-            if not bitrate_review and published:
-                bitrate_review = next((item for item in published['measurements']
-                                       if item.get('spectral_ceiling') or item.get('upconversion')), None)
-        except OSError:
-            continue
-        if audit['audio_source'] != YOUTUBE and not (bitrate_review or (
-                published and (published['last_resort'] or published['rank'] >= 2))):
-            continue
-        if not (audit['source_artist'] and audit['source_title']):
-            continue
-        playlists = memberships.get(filename, set())
-        for name in names.values():
-            if root / sync.slug(name) in path.parents:
-                playlists.add(name)
-        item = {'artist': audit['source_artist'], 'title': audit['source_title'],
-                'uri': audit['source_ref'] or '', 'media_id': audit.get('media_id'), 'seconds': 0}
-        try:
-            payload = json.loads(audit.get('credits_json') or '{}')
-            for key in ('artists', 'featured_artists', 'remixers'):
-                value = payload.get(key)
-                if isinstance(value, list) and all(isinstance(name, str) for name in value):
-                    item[key] = value
-        except (AttributeError, ValueError):
-            pass
-        severity = 0.0
-        bandwidth = 0.0
-        explanation = ''
-        priority = 0
-        if published:
-            priority = published['rank'] + 1 if published['last_resort'] else 1
-            explanation = published['reason']
-            severity = max((peak.get('flat_top_percent', 0)
-                            for result in published['measurements'] for peak in result.get('channel_peaks', ())),
-                           default=0.0)
-            bandwidth = max(0, max((sync.MIN_CUTOFF_HZ - result['cutoff_hz']
-                             for result in published['measurements'] if result.get('cutoff_hz')), default=0))
-        if bitrate_review:
-            priority = max(priority, 3 + bool(bitrate_review.get('upconversion')))
-            explanation = bitrate_review['reason']
-            ceiling = bitrate_review.get('spectral_ceiling')
-            if ceiling:
-                bandwidth = max(0, sync.MIN_CUTOFF_HZ - ceiling['edge_hz'])
-        eligible.append({'path': filename, 'fingerprint': signature, 'priority': priority,
-                         'priority_evidence': explanation, 'priority_coverage': severity, 'priority_bandwidth': bandwidth,
-                         'item': item, 'playlists': sorted(playlists), 'source': audit['audio_source']})
-    return sorted(eligible, key=lambda row: (-row['priority'], -row['priority_coverage'], -row['priority_bandwidth'],
-                                            row['item']['artist'].casefold(), row['item']['title'].casefold(), row['path']))
+        db.executemany('INSERT OR REPLACE INTO overnight_manual_replacements (path, fingerprint) VALUES (?, ?)',
+                       replacements)
+
+
+def eligible_tracks(cfg, **kwargs):
+    from overnight_quality import eligible_tracks as scan
+    return scan(cfg, **kwargs)
 
 
 def assess(item, candidate, tolerance, *, manual=False):
@@ -158,7 +65,7 @@ def check_original(track):
         metadata = sync.probe(path, timeout=15)
     except TimeoutExpired as exc:
         raise ValueError('Timed out reading the original audio with FFprobe') from exc
-    error = sync.validate_input(path, metadata, allow_vbr=True)
+    error = sync.validate_soundcloud_audio(metadata)
     if error:
         raise ValueError('Original audio: ' + error)
     return metadata
@@ -180,9 +87,10 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
     original_path = Path(track['path'])
     original_hash = digest(original_path)
     preset = cfg.get('quality_preset')
-    quality = sync.analyze_audio(incoming, policy='soulseek', preset=preset,
+    quality = sync.analyze_audio(incoming, policy='soulseek_candidate', preset=preset,
                                  expected_bytes=candidate.size, expected_duration=candidate.seconds)
-    if quality['status'] == 'FAIL' or quality.get('upconversion') or not quality.get('decoded_duration'):
+    sync.require_soulseek_quality(track['item'], candidate, quality)
+    if quality['status'] == 'FAIL' or not quality.get('decoded_duration'):
         error = (sync.AudioIntegrityFailure if set(quality['codes']) & {'decode', 'truncation', 'transfer_size', 'probe'}
                  else ValueError)
         raise error(quality['reason'])
@@ -260,19 +168,18 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
             final_timing = {**comparison, 'reason': correction['reason']}
 
     aligned = final_timing['status'] in ('Verified compatible', 'Compatible after verified timing correction')
-    improved = improved_quality and aligned and not version_issue
+    improved = improved_quality and not version_issue
     substantial = max(sync.quality_rank(quality), sync.quality_rank(replacement)) >= 2
-    applicable = improved and original_path.suffix.lower() == '.mp3' and not substantial
-    blocked = (version_issue or (final_timing['reason'] if not aligned else '')
-               or (quality_reason if not improved_quality else '')
-               or ('Candidate has a substantial audio warning' if substantial else '')
-               or ('Same-path application requires an MP3 original' if original_path.suffix.lower() != '.mp3' else ''))
+    applicable = improved and aligned and not substantial
+    if applicable and original_path.suffix.lower() != '.mp3':
+        from duplicate_references import find_references
+        references, warnings = find_references(original_path, Path(cfg['output_dir']), cfg)
+        applicable = not (references or warnings or original_path.with_suffix('.mp3').exists())
     alternate = improved_quality and not substantial
-    decision = ('Better quality found — ready for approval' if applicable else
-                'Different mix/version — keep separately' if version_issue and alternate else
-                'Likely improvement — review required' if alternate else
-                'Candidate worse than existing — rejected' if quality_level == 'Worse candidate' else
-                'Search candidate does not qualify for approval')
+    decision = ('Release or version differs' if version_issue else
+                'Cross-format replacement needs a free path and no DJ references' if not applicable and original_path.suffix.lower() != '.mp3' else
+                'Candidate has a substantial audio warning' if substantial else
+                quality_level)
     details = [decision, quality_reason, final_timing['reason']]
     if version_issue:
         details.append(version_issue)
@@ -281,18 +188,21 @@ def verify(track, candidate, incoming, download_dir, work, cfg, tolerance):
     if substantial:
         details.append('Candidate has a substantial audio warning')
     if original_path.suffix.lower() != '.mp3':
-        details.append('The staged MP3 is available for review. Same-path application requires an MP3 original')
+        details.append('Changing format changes the path. DJ library references require manual relinking.')
     if event['status'] != 'PASS_BASIC_SCREEN':
         details.append('Candidate warnings: ' + event['reason'])
     alignment_note = '. '.join(details)
     check_original(track)
     if digest(original_path) != original_hash:
         raise ValueError('Original changed during verification')
+    for temporary in (source, source.with_suffix('.mp3')):
+        if temporary != staged:
+            temporary.unlink(missing_ok=True)
     return {'staged': str(staged), 'original_hash': original_hash, 'staged_hash': digest(staged),
             'original': original_meta, 'candidate': metadata, 'replacement': replacement_meta,
             'quality': event['reason'], 'replacement_status': replacement['status'],
-            'improved': improved, 'applicable': applicable, 'safe': applicable,
-            'approval_blocker': blocked, 'alternate': alternate, 'source_pcm': source_pcm,
+            'improved': improved, 'applicable': applicable, 'safe': applicable and aligned,
+            'alternate': alternate, 'source_pcm': source_pcm,
             'version_issue': version_issue,
             'aligned': aligned, 'alignment': alignment_note, 'share': sync.candidate_detail(candidate),
             'identity': {'score': candidate.score, 'title': candidate.matched_title,

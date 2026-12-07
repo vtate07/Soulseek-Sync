@@ -327,17 +327,17 @@ class NativeQualityTests(unittest.TestCase):
                     source_title='Song', status='PASS_BASIC_SCREEN', audio_source='soulseek_native')
         sync.record(source_ref='song:another', output_file=str(baseline), source_artist='Artist',
                     source_title='Another', status='PASS_BASIC_SCREEN', audio_source='youtube_opus_q0')
-        self.assertEqual([item['path'] for item in overnight_audio.eligible_tracks(self.cfg)], [str(baseline)])
+        self.assertEqual([item['path'] for item in overnight_audio.eligible_tracks(self.cfg)], [str(track)])
         digest = sync.audio_digest(track)
         list(sync.scan_quality([track, track]))
         sync.record(source_ref=self.item['uri'], output_file=str(track), source_artist='Artist',
                     source_title='Song', status='PASS_BASIC_SCREEN', audio_source='soulseek_native')
         for _ in range(2):
             candidates = overnight_audio.eligible_tracks(self.cfg)
-            self.assertEqual([item['path'] for item in candidates], [str(track), str(baseline)])
-            self.assertGreater(candidates[0]['priority'], candidates[1]['priority'])
-            self.assertIn('ceiling', candidates[0]['priority_evidence'])
-            ceiling = sync.cached_bitrate_review(track)['spectral_ceiling']
+            self.assertEqual([item['path'] for item in candidates], [str(track)])
+            self.assertEqual(candidates[0]['priority_name'], 'Critical')
+            self.assertIn('shelf', candidates[0]['priority_evidence'])
+            ceiling = candidates[0]['analysis']['shelf']
             self.assertEqual(candidates[0]['priority_bandwidth'], 19500 - ceiling['edge_hz'])
         self.assertEqual(sync.audio_digest(track), digest)
 
@@ -418,7 +418,7 @@ class NativeQualityTests(unittest.TestCase):
                 self.playlist, self.item, self.library / 'retry.mp3', [candidates[0]], diagnostics,
                 extended_candidate=False, existing=None, progress=None, attempted=set())
         self.assertIsNone(retry)
-        self.assertTrue(any('recently confirmed damaged share' in line for line in diagnostics))
+        self.assertTrue(any('matches rejected audio' in line for line in diagnostics))
         self.assertIs(candidate, candidates[1])
         self.assertIn('truncation', self.analyze('boundary.mp3')['codes'])
         self.assertEqual(result[0].read_bytes(), direct.read_bytes())
@@ -428,13 +428,13 @@ class NativeQualityTests(unittest.TestCase):
         with patch.object(sync, 'find_sockseek', return_value='mock'):
             def runner(cmd, **kwargs):
                 stage = Path(cmd[cmd.index('--output-dir') + 1])
-                shutil.copyfile(self.file('filtered.flac'), stage / review.filename)
+                shutil.copyfile(self.file('clipped.flac'), stage / review.filename)
                 return subprocess.CompletedProcess(cmd, 0)
             published, status, _ = sync.download_playlist_track(
                 self.playlist, self.item, 'slsk://peer/Song.flac', target,
                 runner=runner, candidate=review, extended_candidate=False,
                 existing={'path': target, 'fingerprint': sync.fingerprint(target)})
-        self.assertEqual(status, 'REVIEW_SPECTRUM')
+        self.assertEqual(status, 'LAST_RESORT')
         self.assertNotEqual(published, target)
         self.assertTrue(published.is_file())
         self.assertEqual(target.read_bytes(), original)
@@ -478,9 +478,12 @@ class NativeQualityTests(unittest.TestCase):
         self.assertEqual(code, 1)
         states = {call.kwargs['index']: call.kwargs['state'] for call in events.call_args_list
                   if call.args == ('track',)}
-        self.assertEqual(list(states.values()), ['FALLBACK', 'REVIEW', 'REVIEW', 'LAST_RESORT', 'FAILED',
-                                                 'FALLBACK', 'FAILED'])
-        self.assertEqual(len(rows), 5)
+        self.assertEqual(list(states.values()), ['FALLBACK', 'FAILED', 'LAST_RESORT', 'LAST_RESORT', 'FAILED',
+                                                 'FALLBACK', 'LAST_RESORT'])
+        self.assertEqual(sum('local_file' in row for row in rows), 5)
+        self.assertEqual(sum(row['status'] == 'FAILED' for row in rows), 2)
+        self.assertEqual(self.file('wide-320.mp3').stat().st_size, self.file('direct.mp3').stat().st_size)
+        self.assertNotIn('peer0-2/Best.mp3', calls)
         outlier = next(Path(row['local_file']) for row in rows if row['track'].endswith('Outlier'))
         self.assertEqual(outlier.read_bytes(), self.file('limited-320.mp3').read_bytes())
         self.assertIn('ceiling', sync.published_audio_quality(outlier)['reason'])
@@ -491,7 +494,7 @@ class NativeQualityTests(unittest.TestCase):
             self.assertEqual(cx.execute("SELECT COUNT(*) FROM events WHERE status='FAKE_QUALITY_SKIPPED'").fetchone()[0], 0)
             self.assertEqual(cx.execute('SELECT COUNT(*) FROM published_audio_quality').fetchone()[0], 5)
         priorities = overnight_audio.eligible_tracks(self.cfg)
-        self.assertEqual({track['item']['title'] for track in priorities}, {'Only clipped', 'Outlier', 'Warning'})
+        self.assertEqual({track['item']['title'] for track in priorities}, {'Outlier', 'Lower native'})
 
 
     def test_previously_held_review_publishes_automatically_if_no_better_share(self):
@@ -511,6 +514,6 @@ class NativeQualityTests(unittest.TestCase):
         result, _, _ = sync.download_soulseek_candidates(
             self.playlist, self.item, destination, [], [], extended_candidate=False,
             existing=None, progress=None, attempted=set())
-        self.assertEqual(result[1], 'REVIEW_SPECTRUM')
+        self.assertEqual(result[1], 'LAST_RESORT')
         self.assertEqual(destination.read_bytes(), prepared.read_bytes())
         self.assertEqual(sync.quality_reviews(), [])

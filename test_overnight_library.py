@@ -63,15 +63,19 @@ class OvernightLibraryTests(unittest.TestCase):
         cand = candidate(seconds=6, size=incoming.stat().st_size)
         return audio.verify(self.track, cand, incoming, self.stage, self.stage / 'verified', self.cfg, 3)
 
-    def test_filtered_candidate_requires_quality_gain_to_replace_original(self):
+    def test_manual_apply_cannot_bypass_quality_version_and_timing_checks(self):
         verified = self.verify(self.transcode)
         self.assertFalse(verified['safe'])
+        self.assertFalse(verified['applicable'])
         self.assertEqual(verified['quality_comparison']['assessment'], 'No demonstrated improvement')
         self.assertTrue(Path(verified['staged']).is_file())
+        verified.update(aligned=False, version_issue='Different mix', approval_blocker='Waveforms differ')
         self.track['verified'] = verified
         self.track['action'] = {'kind': 'apply', 'manual_approval': True, 'token': 'uncertain', 'previous': self.track['fingerprint']}
-        with self.assertRaisesRegex(ValueError, 'identical|ceiling|bandwidth|evidence'):
+        with self.assertRaisesRegex(ValueError, 'compatible cue timing'):
             library.apply(self.track, lambda: None)
+        self.assertEqual(self.track['status'], 'review')
+        self.assertTrue(Path(verified['staged']).exists())
         self.assertEqual(library.digest(self.path), library.digest(self.original))
 
     def test_known_duplicate_decoded_audio_is_rejected_before_reencoding(self):
@@ -84,7 +88,7 @@ class OvernightLibraryTests(unittest.TestCase):
             convert.assert_not_called()
         self.assertEqual(library.digest(self.path), library.digest(self.original))
 
-    def test_corrected_candidate_can_be_applied_and_rolled_back_at_the_same_path(self):
+    def test_corrected_candidate_can_be_applied_at_the_same_path(self):
         source = self.stage / 'with-silent-intro.flac'
         subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(self.good),
                         '-af', 'adelay=155:all=1', str(source)], check=True, timeout=20)
@@ -99,16 +103,21 @@ class OvernightLibraryTests(unittest.TestCase):
         library.apply(self.track, lambda: None)
         self.assertEqual(self.track['status'], 'upgraded')
         self.assertTrue(self.path.is_file())
-        self.assertEqual(library.digest(self.track['publication']['backup']), library.digest(self.original))
-        self.track['action'] = {'kind': 'rollback', 'token': 'timing-rollback', 'previous': sync.fingerprint(self.path)}
-        library.rollback(self.track, lambda: None)
-        self.assertEqual(library.digest(self.path), library.digest(self.original))
+        self.assertFalse(list(self.stage.rglob('original-backup.mp3')))
 
-    def test_verified_upgrade_preserves_tags_and_rollback_recovers(self):
+    def test_verified_upgrade_preserves_tags_and_recovers_after_interruption(self):
+        from mutagen.id3 import GEOB, ID3
+
+        tags = ID3(self.path)
+        tags.add(GEOB(encoding=0, mime='application/octet-stream', filename='',
+                      desc='Serato Markers2', data=b'existing DJ markers'))
+        tags.save(self.path)
+        self.track['fingerprint'] = sync.fingerprint(self.path)
+        original_hash = library.digest(self.path)
         verified = self.verify(self.good)
         self.assertTrue(verified['safe'], verified['alignment'])
         self.assertGreater(verified['replacement']['cutoff_hz'], verified['original']['cutoff_hz'])
-        self.assertEqual(library.digest(self.path), library.digest(self.original))
+        self.assertEqual(library.digest(self.path), original_hash)
         self.track['verified'] = verified
         self.track['action'] = {'kind': 'apply', 'manual_approval': True, 'token': 'apply-1', 'previous': self.track['fingerprint']}
         start, _ = library.tag_bounds(self.path)
@@ -121,20 +130,47 @@ class OvernightLibraryTests(unittest.TestCase):
         with patch.object(library, '_record', side_effect=RuntimeError('interrupted')):
             with self.assertRaisesRegex(RuntimeError, 'interrupted'):
                 library.apply(self.track, lambda: None)
-        self.assertNotEqual(library.digest(self.path), library.digest(self.original))
+        self.assertEqual(library.digest(self.path), original_hash)
         library.apply(self.track, lambda: None)
         self.assertEqual(self.path.read_bytes()[:start], original_tags)
-        self.assertEqual(library.digest(self.track['publication']['backup']), library.digest(self.original))
+        self.assertEqual(library.digest(Path(self.track['publication']['backup'])), original_hash)
+        self.assertEqual(ID3(self.path).getall('GEOB')[0].data, b'existing DJ markers')
+        self.assertFalse(list(self.stage.rglob('original-backup.mp3')))
         self.assertEqual(self.track['status'], 'upgraded')
         with sync.db() as db:
             self.assertEqual(db.execute('SELECT fingerprint FROM playlist_selections').fetchone()[0],
                              sync.fingerprint(self.path))
         self.assertEqual(audio.eligible_tracks(self.cfg), [])
-        self.track['action'] = {'kind': 'rollback', 'token': 'rollback-1', 'previous': sync.fingerprint(self.path)}
-        library.rollback(self.track, lambda: None)
-        self.assertEqual(self.track['status'], 'rolled back')
-        self.assertEqual(library.digest(self.path), library.digest(self.original))
-        self.assertEqual([t['path'] for t in audio.eligible_tracks(self.cfg)], [str(self.path)])
+
+    def test_cross_format_publication_checks_references_and_rolls_back_before_retry(self):
+        verified = self.verify(self.good)
+        self.assertTrue(verified['applicable'])
+        source = self.path.with_name('library-lossless.wav')
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(self.path), '-map', '0:a:0',
+                        '-c:a', 'pcm_s16le', '-metadata', 'artist=Verified Artist', str(source)],
+                       check=True, timeout=20)
+        original_hash = library.digest(source)
+        verified['original_hash'] = original_hash
+        self.track.update(path=str(source), fingerprint=sync.fingerprint(source), verified=verified)
+        self.track['action'] = {'kind': 'apply', 'manual_approval': True, 'token': 'cross-format',
+                                'previous': self.track['fingerprint']}
+        target = source.with_suffix('.mp3')
+        with patch('duplicate_references.find_references', return_value=(['Mixxx'], [])):
+            with self.assertRaisesRegex(ValueError, 'DJ library references'):
+                library.apply(self.track, lambda: None)
+        self.assertFalse(target.exists())
+        with patch('duplicate_references.find_references', return_value=([], [])):
+            with patch.object(library, '_record', side_effect=RuntimeError('history write failed')):
+                with self.assertRaisesRegex(RuntimeError, 'history write failed'):
+                    library.apply(self.track, lambda: None)
+            self.assertEqual(library.digest(source), original_hash)
+            self.assertFalse(target.exists())
+            library.apply(self.track, lambda: None)
+        self.assertEqual(self.track['status'], 'upgraded')
+        self.assertEqual(Path(self.track['path']), target)
+        self.assertFalse(source.exists())
+        self.assertEqual(sync.tags(target)['artist'], 'Verified Artist')
+        self.assertEqual(library.digest(Path(self.track['publication']['backup'])), original_hash)
 
     def test_changed_original_refuses_publication(self):
         verified = self.verify(self.good)
@@ -172,13 +208,15 @@ class OvernightLibraryTests(unittest.TestCase):
         self.assertEqual(track['status'], 'review')
         self.assertEqual(library.digest(self.path), library.digest(self.original))
         self.assertNotIn('action', track)
+        scheduler.awaiting_resume = True
         scheduler.command('apply', track['id'])
         scheduler.tick()
+        self.assertTrue(scheduler.awaiting_resume)
         self.assertEqual(track['status'], 'upgraded')
         self.assertNotEqual(library.digest(self.path), library.digest(self.original))
-        self.assertEqual(library.digest(track['publication']['backup']), library.digest(self.original))
+        self.assertFalse(list(self.stage.rglob('original-backup.mp3')))
 
-    def test_manual_improvement_preserves_mp3_path_tags_and_rollback(self):
+    def test_manual_improvement_preserves_mp3_path_and_tags(self):
         self.track.update(manual_request=True, current_quality='PASS')
         verified = self.verify(self.good)
         self.assertTrue(verified['applicable'], verified['alignment'])
@@ -190,9 +228,6 @@ class OvernightLibraryTests(unittest.TestCase):
         self.assertTrue(self.path.is_file())
         self.assertEqual(self.path.read_bytes()[:start], tags)
         self.assertNotEqual(library.digest(self.path), library.digest(self.original))
-        self.track['action'] = {'kind': 'rollback', 'token': 'manual-rollback', 'previous': sync.fingerprint(self.path)}
-        library.rollback(self.track, lambda: None)
-        self.assertEqual(library.digest(self.path), library.digest(self.original))
 
     def test_inconclusive_manual_candidate_is_reviewable_and_never_auto_applied(self):
         sync.encode_mp3(self.good, self.path)
@@ -235,6 +270,6 @@ class OvernightLibraryTests(unittest.TestCase):
         before = library.digest(self.path)
         verified = self.verify(self.good)
         self.assertFalse(verified['applicable'])
-        self.assertIn('Same-path application requires an MP3 original', verified['alignment'])
+        self.assertIn('DJ library references require manual relinking', verified['alignment'])
         self.assertEqual(Path(verified['staged']).suffix, '.mp3')
         self.assertEqual(library.digest(self.path), before)

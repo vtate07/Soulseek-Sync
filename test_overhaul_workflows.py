@@ -1,0 +1,41 @@
+"""Regressions for selective marker cleanup and measured overnight triage."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from mutagen.id3 import APIC, GEOB, ID3, TIT2, TXXX, CHAP
+from download_metadata import strip_imported_cues
+from overnight_quality import assessment
+
+
+class OverhaulTests(unittest.TestCase):
+    def test_new_download_marker_cleanup_keeps_track_artwork_and_comments(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'fixture.mp3'
+            path.write_bytes(b'dummy audio packets')
+            tags = ID3()
+            for frame in (TIT2(encoding=3, text=['Artist Song (Remixer Remix)']),
+                          TXXX(encoding=3, desc='Hot Cue 2', text=['500']),
+                          TXXX(encoding=3, desc='Notes', text=['Do keep']),
+                          GEOB(encoding=3, desc='Serato Markers2', data=b'cue data'),
+                          CHAP(element_id='cue-1', start_time=500, end_time=1000),
+                          APIC(encoding=3, mime='image/png', type=3, desc='cover', data=b'art')):
+                tags.add(frame)
+            tags.save(path)
+            strip_imported_cues(path)
+            cleaned = ID3(path)
+            self.assertTrue(cleaned.getall('TIT2'))
+            self.assertTrue(cleaned.getall('APIC'))
+            self.assertEqual([t.desc for t in cleaned.getall('TXXX')], ['Notes'])
+            self.assertFalse(cleaned.getall('GEOB'))
+            self.assertFalse(cleaned.getall('CHAP'))
+            self.assertTrue(path.read_bytes().endswith(b'dummy audio packets'))
+
+    def test_quality_hierarchy_distinguishes_nominal_from_spectral_evidence(self):
+        shelf = {'edge_hz': 16100, 'drop_db': 46, 'stopband_db': -53}
+        cases = [(320, 'mp3', shelf, 4), (1411, 'pcm_s16le', shelf, 4),
+                 (108, 'aac', None, 3), (228, 'mp3', None, 2), (254, 'mp3', None, 0),
+                 (320, 'mp3', None, 0), (1000, 'flac', None, 0)]
+        for bitrate, codec, evidence, rank in cases:
+            with self.subTest(bitrate=bitrate, codec=codec):
+                self.assertEqual(assessment({'kbps': bitrate, 'codec': codec}, evidence)[0], rank)

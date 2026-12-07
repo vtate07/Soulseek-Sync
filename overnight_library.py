@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
 
 import soulseek_dj_sync as sync
@@ -131,23 +132,6 @@ def verify_legacy_encoding(verified, staged):
     sync.verify_retained_conversion(source, staged)
 
 
-def approval_blocker(track):
-    verified = track.get('verified') or {}
-    if track.get('status') != 'review':
-        return 'Select a staged candidate in Review.'
-    candidate = verified.get('candidate', {})
-    rate = candidate.get('kbps')
-    if rate and candidate.get('codec') in ('mp3', 'aac') and rate < 319.9:
-        return 'The staged source is below the 320 kbps Soulseek minimum.'
-    if verified.get('applicable') is not True or verified.get('aligned') is not True:
-        return (verified.get('approval_blocker') or verified.get('alignment') or
-                'Search again to verify the quality and timing of this candidate.')
-    staged = verified.get('staged')
-    if not staged or not Path(staged).is_file():
-        return 'The staged MP3 is missing. Search again to refresh the comparison.'
-    return ''
-
-
 def save_alternate(track, destination):
     verified = track['verified']
     if not verified.get('alternate'):
@@ -171,111 +155,180 @@ def save_alternate(track, destination):
     return target
 
 
+def apply_cross_format(track, checkpoint, original, staged, verified, action):
+    """Publish an unreferenced recording beside its source and retain a private backup."""
+    from duplicate_references import find_references
+
+    target = original.with_suffix('.mp3')
+    prepared = staged.parent / 'publication.mp3'
+    backup = staged.parent / 'original-format-backup.bak'
+    cfg = sync.config_load()
+    if original.exists():
+        root = Path(cfg['output_dir']).expanduser().resolve()
+        references, warnings = find_references(original, root if original.is_relative_to(root) else original.parent, cfg)
+        if references or warnings:
+            raise ValueError('This file has DJ library references or unchecked references. Save an alternate for manual relinking.')
+    if 'after_hash' not in action:
+        sync.check_review_destination(original, track['fingerprint'])
+        if not original.is_file() or target.exists() or target.is_symlink():
+            raise ValueError('An existing MP3 would be overwritten. Choose Save Alternate.')
+        if digest(original) != verified['original_hash'] or digest(staged) != verified['staged_hash']:
+            raise ValueError('Original or staged audio changed since verification')
+        verify_legacy_encoding(verified, staged)
+        meta = sync.probe(original, include_tags=True)
+        cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(staged), '-i', str(original),
+               '-map', '0:a:0', '-map_metadata', '1', '-map_chapters', '-1', '-c:a', 'copy']
+        for index in meta['artwork_streams']:
+            cmd += ['-map', f'1:{index}', '-c:v', 'copy']
+        completed = sync.run_command([*cmd, str(prepared)], capture_output=True, text=True, timeout=60)
+        if completed.returncode:
+            raise RuntimeError('Could not preserve the original metadata or artwork')
+        inspected = sync.probe(prepared, include_tags=True)
+        if not inspected.get('artwork_streams') and meta.get('artwork_streams'):
+            raise ValueError('Could not preserve artwork')
+        if any(meta.get('tags', {}).get(key) and
+               meta['tags'][key] != inspected.get('tags', {}).get(key)
+               for key in ('artist', 'title', 'album', 'track', 'remixer', 'version')):
+            raise ValueError('Could not preserve title, version, or album metadata')
+        copied_pcm, staged_pcm = sync.pcm_sha256(prepared, 24), sync.pcm_sha256(staged, 24)
+        if not copied_pcm or copied_pcm != staged_pcm:
+            raise ValueError('Prepared replacement does not match verified audio')
+        if backup.is_symlink():
+            raise ValueError('Recoverable backup path changed.')
+        atomic_copy(original, backup, mode_source=original)
+        if digest(backup) != verified['original_hash'] or digest(original) != verified['original_hash']:
+            raise ValueError('Original changed while creating the recoverable backup')
+        action.update(after_hash=digest(prepared), backup=str(backup), target=str(target))
+        checkpoint()
+    if backup.is_symlink() or not backup.is_file() or digest(backup) != verified['original_hash']:
+        raise ValueError('Recoverable original is unavailable.')
+    if target.parent.resolve() != target.parent or target.is_symlink():
+        raise ValueError('The destination changed.')
+    if not target.exists():
+        if not original.is_file() or digest(original) != verified['original_hash']:
+            raise ValueError('The original changed before publication.')
+        if digest(prepared) != action['after_hash']:
+            raise ValueError('Prepared MP3 changed after verification.')
+        with tempfile.NamedTemporaryFile(prefix='.dj-upgrade-', suffix='.mp3', dir=target.parent, delete=False) as temp:
+            pending = Path(temp.name)
+        try:
+            shutil.copyfile(prepared, pending)
+            sync.publish_new_download(pending, target)
+        finally:
+            pending.unlink(missing_ok=True)
+    if digest(target) != action['after_hash']:
+        raise ValueError('A different MP3 already exists in the destination.')
+    try:
+        if original.exists():
+            if original.is_symlink() or digest(original) != verified['original_hash']:
+                raise ValueError('Original changed after publication.')
+            original.unlink()
+        _record(track, action)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        if not original.exists() and not original.is_symlink():
+            atomic_copy(backup, original)
+        if original.is_file() and digest(target) == action['after_hash']:
+            target.unlink()
+        raise
+    track.update(path=str(target), status='upgraded', reason='Applied verified upgrade with recoverable backup',
+                 publication=action)
+    track.pop('action')
+    checkpoint()
+    prepared.unlink(missing_ok=True)
+    staged.unlink(missing_ok=True)
+
+
 def apply(track, checkpoint):
     action = track.get('action') or {}
     if action.get('manual_approval') is not True or action.get('automatic'):
         raise ValueError('Apply Upgrade requires explicit manual approval.')
-    if blocker := approval_blocker(track):
-        raise ValueError(blocker)
     original = Path(track['path'])
-    verified = track['verified']
-    if verified.get('improved') is False:
-        raise ValueError('Existing audio retained: the comparison did not verify a compatible improvement')
-    if original.suffix.lower() != '.mp3' or verified.get('applicable') is False:
-        raise ValueError(verified.get('alignment') or 'A compatible same-path MP3 replacement is unavailable')
-    staged = Path(verified['staged'])
+    verified = track.get('verified') or {}
+    staged = Path(verified.get('staged') or '')
+    if track['status'] != 'review':
+        raise ValueError('Select a staged candidate in Review.')
+    if verified.get('applicable') is False or verified.get('aligned') is False or verified.get('improved') is False:
+        raise ValueError('Replacement needs a verified quality improvement and compatible cue timing.')
+    if staged.suffix.lower() != '.mp3':
+        raise ValueError('The staged replacement must be an MP3.')
+    if staged.is_symlink() or not staged.is_file() or staged.resolve() == original:
+        raise ValueError('The staged MP3 is missing or invalid.')
     prepared = staged.parent / 'publication.mp3'
-    backup = staged.parent / 'original-backup.mp3'
     if original.resolve() != original:
         raise ValueError('Library path changed since verification')
+    if original.suffix.lower() != '.mp3':
+        return apply_cross_format(track, checkpoint, original, staged, verified, action)
     resuming = 'after_hash' in action
+    backup = staged.parent / 'original-before-upgrade.bak'
     if not resuming:
         sync.check_review_destination(original, track['fingerprint'])
         if digest(original) != verified['original_hash'] or digest(staged) != verified['staged_hash']:
             raise ValueError('Original or staged audio changed since verification')
         verify_legacy_encoding(verified, staged)
         preserve_tags(original, staged, prepared)
-        safe, reason = alignment(original, prepared, verified['original'], sync.probe(prepared), prepared.parent)
-        if not safe:
-            track.update(reason=reason)
-            verified.update(applicable=False, alignment=reason, approval_blocker=reason)
-            track.pop('action')
-            checkpoint()
-            prepared.unlink(missing_ok=True)
-            return
-        if not backup.exists():
-            atomic_copy(original, backup)
-        if digest(backup) != verified['original_hash']:
-            raise ValueError('Backup does not match the original audio')
+        if backup.is_symlink():
+            raise ValueError('Recoverable backup path changed.')
+        atomic_copy(original, backup, mode_source=original)
+        if digest(backup) != verified['original_hash'] or digest(original) != verified['original_hash']:
+            raise ValueError('Could not establish an unchanged recoverable backup')
         action.update(after_hash=digest(prepared), backup=str(backup))
         checkpoint()
     current = digest(original)
     if current != action['after_hash']:
         if current != verified['original_hash'] or digest(prepared) != action['after_hash']:
             raise ValueError('Library file or prepared replacement changed since approval')
-        if digest(backup) != verified['original_hash']:
-            raise ValueError('Original backup is missing or changed')
-        if resuming:
-            verify_legacy_encoding(verified, staged)
-        atomic_copy(prepared, original, mode_source=original, expected=current)
-    _record(track, action, replacing=True)
-    track.update(status='upgraded', reason='Applied verified same-path MP3; original backup retained',
+        if not backup.is_file():
+            atomic_copy(original, backup, mode_source=original)
+        if backup.is_symlink() or digest(backup) != verified['original_hash']:
+            raise ValueError('Recoverable original is unavailable')
+        action['backup'] = str(backup)
+    try:
+        if current != action['after_hash']:
+            atomic_copy(prepared, original, mode_source=original, expected=current)
+        if digest(original) != action['after_hash']:
+            raise ValueError('Could not verify the published replacement')
+        _record(track, action)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        if backup.is_file() and not backup.is_symlink() and digest(original) == action['after_hash']:
+            atomic_copy(backup, original, mode_source=original, expected=action['after_hash'])
+        raise
+    track.update(status='upgraded', reason='Applied manually approved same-path MP3',
                  publication=action)
     track.pop('action')
     checkpoint()
-    prepared.unlink(missing_ok=True)
+    try:
+        prepared.unlink(missing_ok=True)
+        staged.unlink(missing_ok=True)
+    except OSError as exc:
+        track['reason'] += f'. Could not clear staging: {exc}'
+        checkpoint()
 
 
-def rollback(track, checkpoint):
-    original = Path(track['path'])
-    published = track['publication']
-    backup = Path(published['backup'])
-    before = track['verified']['original_hash']
-    if original.resolve() != original or digest(backup) != before:
-        raise ValueError('Library path or rollback copy changed')
-    current = digest(original)
-    if current != before:
-        if current != published['after_hash']:
-            raise ValueError('Library file changed after upgrade')
-        atomic_copy(backup, original, mode_source=original, expected=current)
-    _record(track, track['action'], replacing=False)
-    track.update(status='rolled back', reason='Original MP3 restored from backup',
-                 fingerprint=sync.fingerprint(original))
-    track.pop('action')
-    checkpoint()
-
-
-def _record(track, action, *, replacing):
-    original = Path(track['path'])
+def _record(track, action):
+    original = Path(action.get('target') or track['path'])
     current = sync.fingerprint(original)
     item, verified = track['item'], track['verified']
-    reason = ('Overnight quality upgrade' if replacing else 'Overnight rollback') + ' ' + action['token']
+    reason = 'Overnight quality upgrade ' + action['token']
     encoding = verified.get('quality_comparison', {}).get('replacement', {}).get('encoding')
-    if replacing and encoding:
+    if encoding:
         reason += '. ' + sync.encoding_description(encoding)
     sync.ensure_tables()
     with sync.db() as db:
         db.execute('BEGIN IMMEDIATE')
         if not db.execute('SELECT 1 FROM events WHERE output_file=? AND reason=?',
                           (str(original), reason)).fetchone():
-            meta = verified.get('candidate', verified['replacement']) if replacing else verified['original']
-            from overnight_audio import UPGRADE, YOUTUBE
-            status = 'PASS_BASIC_SCREEN'
-            source = UPGRADE if replacing else YOUTUBE
-            if track.get('manual_request'):
-                source = UPGRADE if replacing else track.get('source')
-                if not replacing and not source:
-                    status = 'OVERNIGHT_ROLLBACK'
-                elif (verified.get('replacement_status') if replacing else track.get('current_quality')) in (
-                        'REVIEW', 'LAST RESORT'):
-                    status = 'REVIEW_SPECTRUM'
+            meta = verified.get('candidate') or verified['replacement']
+            from overnight_audio import UPGRADE
+            status = ('REVIEW_SPECTRUM' if verified.get('replacement_status') in ('REVIEW', 'LAST RESORT')
+                      else 'PASS_BASIC_SCREEN')
             sync.record(connection=db, output_file=str(original), source_file=verified['staged'],
                         source_artist=item['artist'], source_title=item['title'], source_ref=item['uri'],
                         media_id=item.get('media_id'), credits_json=sync.credits_payload(item),
                         status=status, reason=reason, input_codec=meta['codec'],
-                        input_bitrate=round(encoding['source_kbps'] if replacing and encoding else meta['kbps']),
-                        cutoff_hz=verified['replacement' if replacing else 'original']['cutoff_hz'],
-                        audio_source=source,
-                        **(verified.get('timing', {}) if replacing else {}))
-            db.execute('UPDATE playlist_selections SET fingerprint=? WHERE output_file=? AND fingerprint=?',
-                       (current, str(original), action['previous']))
+                        input_bitrate=round(encoding['source_kbps'] if encoding else meta['kbps']),
+                        cutoff_hz=verified['replacement'].get('cutoff_hz'),
+                        audio_source=UPGRADE,
+                        **verified.get('timing', {}))
+            db.execute('UPDATE playlist_selections SET fingerprint=?, output_file=? '
+                       'WHERE output_file=? AND fingerprint=?',
+                       (current, str(original), track['path'], action['previous']))

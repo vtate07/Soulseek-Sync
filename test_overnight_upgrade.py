@@ -89,9 +89,10 @@ class OvernightTests(unittest.TestCase):
         self.daemon = Daemon()
         self.store = overnight.Store(self.root / 'overnight')
 
-    def start(self, tracks=None, verifier=audio.verify, **settings):
+    def start(self, tracks=None, verifier=audio.verify, schedule_pass=2, **settings):
         state = overnight.create_session(tracks or [self.track], ['Playlist'], overnight.Settings(**settings),
                                          'http://127.0.0.1:5030', self.now)
+        state['schedule_pass'] = schedule_pass
         return self.open(state, verifier)
 
     def open(self, state, verifier=audio.verify):
@@ -105,30 +106,23 @@ class OvernightTests(unittest.TestCase):
         scheduler.tick()
         return scheduler.state['tracks'][0]
 
-    def test_provenance_and_successful_upgrade_exclusion(self):
-        def audit(source, path=self.original, **kwargs):
-            sync.record(source_ref='https://youtu.be/abcdefghijk', item_name='Playlist',
-                        source_artist='Artist', source_title='Title', output_file=str(path),
-                        status='PASS_BASIC_SCREEN', audio_source=source, **kwargs)
-        other = self.root / 'soulseek.mp3'
-        other.write_bytes(b'other')
-        audit(None, other, source_file='soulseek-transfer')
-        audit(audio.YOUTUBE)
-        audit(None)  # A summary recheck must retain recorded provenance.
-        self.assertEqual([row['path'] for row in audio.eligible_tracks(self.cfg)], [str(self.original)])
-        audit(audio.UPGRADE, source_file='overnight staging')
-        self.assertEqual(audio.eligible_tracks(self.cfg), [])
-
-    def test_quality_report_recovers_older_provenance(self):
-        sync.REPORT_DIR.mkdir()
-        path = sync.REPORT_DIR / 'latest_quality_report.csv'
-        with path.open('w', newline='', encoding='utf-8-sig') as stream:
-            writer = csv.writer(stream)
-            writer.writerow(('status', 'output_file', 'source_artist', 'source_title', 'source_ref', 'audio_source'))
-            writer.writerow(('PASS_BASIC_SCREEN', str(self.original), 'Artist', 'Title', 'song:1', audio.YOUTUBE))
-        self.assertEqual([t['path'] for t in audio.eligible_tracks(self.cfg)], [str(self.original)])
-        sync.record(status='PASS_BASIC_SCREEN', output_file=str(self.original), audio_source=audio.UPGRADE)
-        self.assertEqual(audio.eligible_tracks(self.cfg), [])
+    def test_quality_selection_prefers_current_measurements_to_provenance(self):
+        import overnight_quality as quality
+        clean = self.root / 'Clean - High Bitrate.mp3'
+        low = self.root / 'Artist - Needs Better Source.m4a'
+        clean.write_bytes(b'high')
+        low.write_bytes(b'low')
+        sync.record(source_ref='https://youtu.be/abcdefghijk', item_name='Playlist',
+                    source_artist='Clean', source_title='High Bitrate', output_file=str(clean),
+                    status='PASS_BASIC_SCREEN', audio_source=audio.YOUTUBE)
+        def inspect(path, cfg, version):
+            bitrate = 128 if path == low else 269
+            return {'metadata': {'kbps': bitrate, 'codec': 'aac' if path == low else 'mp3', 'duration': 233},
+                    'tags': {}, 'damaged': False}
+        with patch.object(quality, 'inspect', side_effect=inspect):
+            eligible = audio.eligible_tracks(self.cfg)
+        self.assertEqual([row['path'] for row in eligible], [str(low)])
+        self.assertEqual(eligible[0]['current_kbps'], 128)
 
     def test_shared_matching_with_missing_mix_label_and_shorter_rejection(self):
         item = {**self.track['item'], 'title': 'Title (Extended Mix)'}
@@ -152,25 +146,6 @@ class OvernightTests(unittest.TestCase):
         operation = track['transfer']
         self.daemon.terminal(operation['job'], downloadSource='Soulseek', resolvedUsername=operation['peer'],
                              resolvedFilename=operation['candidate']['share_path'], downloadPath=filename)
-
-    @patch.object(audio, 'check_original', return_value={'duration': 240})
-    def test_compares_artist_and_title_searches_before_transfer(self, _):
-        fixtures = {
-            'artist title': [candidate(peer='mp3', share='Artist - Title.mp3', free_slot=True)],
-            'artist title flac': [candidate(peer='queued', free_slot=False)],
-            'title': [candidate(peer='lossless', share='Music/Artist/Album/08 of 12 - Title.flac', free_slot=True)],
-        }
-        calls = []
-
-        def results(query):
-            calls.append(query)
-            return fixtures[query]
-
-        self.daemon.result = results
-        scheduler = self.start()
-        track, _ = self.transfer(scheduler)
-        self.assertEqual(calls, ['artist title', 'artist title flac', 'title'])
-        self.assertEqual(track['transfer']['peer'], 'lossless')
 
     @patch.object(audio, 'check_original', return_value={'duration': 249})
     def test_aggregates_core_queries_before_submitting_exact_selected_share(self, _):
@@ -203,7 +178,7 @@ class OvernightTests(unittest.TestCase):
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_reconcile_lost_submission_and_preserve_waiting_job(self, _):
-        scheduler = self.start()
+        scheduler = self.start(candidate_wait=1800)
         self.tick(scheduler)
         self.daemon.lose_reply = True
         track = self.tick(scheduler)
@@ -274,11 +249,13 @@ class OvernightTests(unittest.TestCase):
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_candidate_quality_rejection_can_try_another(self, _):
-        self.daemon.result.append(candidate(peer='spare'))
+        self.daemon.result = [candidate(peer='peer', size=100), candidate(peer='repeat', size=100),
+                              candidate(peer='spare', size=101)]
 
         def verifier(track, share, *args):
             if share.username == 'peer':
-                raise sync.AudioIntegrityFailure('Truncated audio')
+                sync.require_soulseek_quality(track['item'], share, {'status': 'FAIL', 'codes': ['truncation'],
+                                                                  'reason': 'Truncated audio'})
             return {'quality': 'Passed', 'staged': str(self.root / 'verified.mp3'), 'applicable': True,
                     'aligned': True, 'candidate': {'codec': 'flac'},
                     'alignment': 'Better quality found — ready for approval'}
@@ -301,6 +278,19 @@ class OvernightTests(unittest.TestCase):
         self.assertEqual(track['status'], 'review')
         self.assertEqual([a['result'] for a in track['attempts']], ['rejected', 'verified'])
         self.assertEqual(self.original.read_bytes(), b'original')
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_ready_peer_has_shorter_wait_and_active_bytes_extend_it(self, _):
+        self.daemon.result = [candidate(free_slot=True), candidate(peer='queued', free_slot=False)]
+        scheduler = self.start()
+        track, job = self.transfer(scheduler)
+        self.tick(scheduler, 19)
+        self.assertEqual(track['status'], 'waiting')
+        self.progress(job, 40)
+        self.tick(scheduler, 1)
+        self.tick(scheduler, 25)
+        self.assertEqual(track['status'], 'downloading')
+        self.assertEqual(self.daemon.cancellations, [])
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_playable_suspicious_mp3_does_not_end_candidate_evaluation(self, _):
@@ -338,7 +328,7 @@ class OvernightTests(unittest.TestCase):
                   candidate(peer='slow', score=1, free_slot=True, upload_speed=1),
                   candidate(peer='fast', score=1, free_slot=True, upload_speed=2)]
         ordered = sorted(shares, key=sync.candidate_rank)
-        self.assertEqual([share.username for share in ordered], ['fast', 'slow', 'mp3', 'waiting', 'weak'])
+        self.assertEqual([share.username for share in ordered], ['fast', 'slow', 'mp3', 'weak', 'waiting'])
 
     def distinct_songs(self, *peers):
         tracks, candidates = [], {}
@@ -351,6 +341,36 @@ class OvernightTests(unittest.TestCase):
             candidates[title.casefold()] = [candidate(peer=peer, share=f'Artist - {title}.flac')]
         self.daemon.result = lambda query: next((shares for title, shares in candidates.items() if title in query), [])
         return tracks
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_first_pass_searches_later_tracks_before_admitting_queued_peer(self, _):
+        tracks = self.distinct_songs('queued', 'ready')
+        results = self.daemon.result
+        def shares(query):
+            candidates = results(query)
+            for share in candidates:
+                share.free_slot = share.username == 'ready'
+                share.queue_length = 0 if share.free_slot else 20
+            return candidates
+        self.daemon.result = shares
+        runner = self.start(tracks=tracks, schedule_pass=1, concurrent_songs=2)
+        first, second = runner.state['tracks']
+        for _ in range(20):
+            self.tick(runner, 1)
+            if second.get('transfer'):
+                self.progress(second['transfer']['job'], 150)
+                break
+        self.assertNotIn('transfer', first)
+        self.assertEqual(second['transfer']['schedule_pass'], 1)
+        self.assertTrue(first['quick_done'])
+        for _ in range(8):
+            self.tick(runner, 1)
+            if first.get('transfer'):
+                break
+        self.assertEqual(runner.state['schedule_pass'], 2)
+        self.assertEqual(first['transfer']['schedule_pass'], 2)
+        self.assertEqual(second['status'], 'downloading')
+        self.assertFalse(self.daemon.cancellations)
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_peer_cap_does_not_block_independent_songs(self, _):
@@ -467,7 +487,7 @@ class OvernightTests(unittest.TestCase):
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_pause_resume_stop_preserve_existing_job_and_report(self, _):
-        scheduler = self.start(tracks=self.distinct_songs('one', 'two'), concurrent_songs=1)
+        scheduler = self.start(tracks=self.distinct_songs('one', 'two'), concurrent_songs=1, candidate_wait=600)
         track, job = self.transfer(scheduler)
         scheduler.pause()
         self.tick(scheduler, 300)
@@ -563,7 +583,7 @@ class OvernightTests(unittest.TestCase):
             db.execute("INSERT INTO peers VALUES ('peer','saved history')")
         self.store.save(legacy)
         restored = self.store.latest()
-        self.assertEqual(restored['settings'], {'candidate_wait': 1800, 'concurrent_songs': 17,
+        self.assertEqual(restored['settings'], {'candidate_wait': 120, 'concurrent_songs': 17,
                                                 'hours': 10, 'inactivity': 99})
         self.assertFalse(restored['automatic'])
         self.assertEqual(restored['tolerance'], 4)
@@ -598,6 +618,37 @@ class OvernightTests(unittest.TestCase):
         track['transfer'].update(bytes=100, last_progress=self.now - 1, speed=1024)
         values = gui.track_values(track, self.now, settings)
         self.assertEqual(values[4:9], ('', '', 1, '1.0 KiB/s', '20%'))
+
+    def test_mark_manually_replaced_persists_for_the_current_files(self):
+        other = self.root / 'second.mp3'
+        other.write_bytes(b'second manual replacement')
+        for path in (self.original, other):
+            sync.record(status='PASS_BASIC_SCREEN', output_file=str(path), audio_source=audio.YOUTUBE,
+                        source_artist='Artist', source_title=path.stem)
+        controller = gui.Controller(self.cfg, store=self.store)
+        try:
+            while True:
+                name, result = controller.events.get(timeout=4)
+                if name != 'catalog_progress':
+                    break
+            self.assertEqual(name, 'catalog')
+            tracks, _ = result
+            self.assertCountEqual([track['path'] for track in tracks], [str(self.original), str(other)])
+            self.original.write_bytes(b'manual replacement after the list opened')
+            controller.send('mark_replaced', (str(self.original), str(other)))
+            while True:
+                name, result = controller.events.get(timeout=4)
+                if name != 'catalog_progress':
+                    break
+            self.assertEqual((name, result), ('marked_replaced', ([], [])))
+        finally:
+            controller.send('shutdown')
+            controller.thread.join(2)
+        self.assertEqual(audio.eligible_tracks(self.cfg), [])
+        self.assertEqual(self.original.read_bytes(), b'manual replacement after the list opened')
+        self.assertEqual(other.read_bytes(), b'second manual replacement')
+        self.original.write_bytes(b'a different file at the same path')
+        self.assertEqual([t['path'] for t in audio.eligible_tracks(self.cfg)], [str(self.original)])
 
     def test_controller_discovery_is_background_and_can_shut_down(self):
         running = threading.Event()

@@ -96,16 +96,9 @@ class ApprovalTests(unittest.TestCase):
                     finally:
                         scheduler.close()
 
-    def test_explicit_approval_and_same_path_blocker(self):
-        with tempfile.TemporaryDirectory() as folder:
-            stage = Path(folder)/'candidate.mp3'
-            stage.touch()
-            track = {'status': 'review', 'verified': {'staged': str(stage), 'applicable': True, 'aligned': True}}
-            self.assertEqual(library.approval_blocker(track), '')
-            with self.assertRaisesRegex(ValueError, 'manual approval'):
-                library.apply(track, Mock())
-            track['verified'].update(aligned=False, approval_blocker='Waveforms differ')
-            self.assertEqual(library.approval_blocker(track), 'Waveforms differ')
+    def test_explicit_approval_is_required(self):
+        with self.assertRaisesRegex(ValueError, 'manual approval'):
+            library.apply({'status': 'review'}, Mock())
 
     def test_saving_alternate_preserves_original_and_refuses_overwrite(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -145,7 +138,7 @@ class ReviewLayoutTests(unittest.TestCase):
             staged.touch()
             base = {'status': 'review', 'path': str(staged), 'item': {'artist': 'DJ', 'title': 'Track'},
                     'verified': {'staged': str(staged), 'aligned': True, 'applicable': True,
-                                 'alignment': 'Waveform evidence. ' * 130}}
+                                 'timing_alignment': {'reason': 'Waveform evidence. ' * 130}}}
             rows = [{**copy.deepcopy(base), 'id': str(n)} for n in range(30)]
             rows[1]['verified'].update(applicable=False, approval_blocker='Waveforms differ')
             fake = SimpleNamespace(window=root, tk=tk, ttk=ttk, can_run=lambda: True,
@@ -162,7 +155,7 @@ class ReviewLayoutTests(unittest.TestCase):
                 root.update()
                 widgets = tuple(descendants(window))
                 buttons = [w for w in widgets if isinstance(w, ttk.Button)]
-                self.assertEqual(len(buttons), 8)
+                self.assertEqual(len(buttons), 7)
                 for button in buttons:
                     self.assertTrue(button.winfo_ismapped())
                     self.assertLessEqual(button.winfo_rooty()+button.winfo_height(),
