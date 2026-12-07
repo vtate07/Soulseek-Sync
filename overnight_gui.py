@@ -1,5 +1,4 @@
 """Tk dashboard for the background overnight controller."""
-from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -25,9 +24,9 @@ FIELDS = (
     ('inactivity', 'Transfer inactivity timeout (minutes)', float, 60),
 )
 STATUS = {
-    'pending': 'Pending', 'searching': 'Searching', 'waiting': 'Waiting for download',
-    'downloading': 'Downloading', 'verifying': 'Verifying', 'review': 'Ready for review',
-    'upgraded': 'Upgraded', 'deferred': 'Deferred', 'failed': 'Failed', 'paused': 'Paused',
+    'pending': 'Needs upgrade', 'searching': 'Searching', 'waiting': 'Queued',
+    'downloading': 'Downloading', 'verifying': 'Verifying', 'review': 'Upgrade ready',
+    'upgraded': 'Applied', 'deferred': 'No better source found', 'failed': 'Failed', 'paused': 'Paused',
     'canceled': 'Canceled', 'rolled back': 'Rolled back',
 }
 MODE = {'running': 'Running', 'paused': 'Paused · monitoring existing jobs',
@@ -62,7 +61,7 @@ def quality(meta):
 def quality_columns(track):
     original = track.get('original') or (track.get('verified') or {}).get('original') or {}
     verified = track.get('verified') or track.get('compared') or {}
-    candidate = verified.get('replacement') or {}
+    candidate = verified.get('candidate') or verified.get('replacement') or {}
     current = {'kbps': track.get('current_kbps') or original.get('kbps')}
     quality_meta = {'estimated_source_kbps': track.get('estimated_source_kbps')}
     codec = track.get('current_format') or Path(track['path']).suffix[1:].upper()
@@ -75,7 +74,10 @@ def quality_columns(track):
     replacement = quality(candidate) if candidate else '—'
     source = verified.get('quality_comparison', {}).get('source', {}).get('source_quality')
     if source and candidate:
-        replacement += f' · {source}'
+        if sync.is_lossless_codec(candidate.get('codec') or '') and source == 'Broad high-frequency support':
+            replacement = f"{candidate['codec'].upper()} · credible lossless"
+        else:
+            replacement += f' · {source}'
     return (' – '.join(filter(None, (item['artist'], item['title']))), f'{codec} {bitrate_label(current, quality_meta)}',
             track.get('current_quality') or 'Unknown', replacement, length,
             track.get('priority_name') or ('Manual' if track.get('manual_request') else '—'))
@@ -250,11 +252,15 @@ class Controller:
                         name, args = '', ()
                     try:
                         if name == 'catalog':
+                            if args:
+                                cfg = {**cfg, 'output_dir': args[0]}
+                                library_cfg = cfg
+                                manual_library = None
                             catalog()
                         elif name in ('start', 'load', 'new'):
                             if scheduler and scheduler.state['mode'] != 'ended':
                                 raise ValueError('Stop or finish the loaded session before opening another')
-                            cfg = {**cfg, **sync.config_load()}
+                            cfg = {**cfg, **sync.config_load(), 'output_dir': cfg['output_dir']}
                             if name == 'start':
                                 tracks, scope, settings, eligible_count, automatic, *order = args
                                 with sync.runtime.use_tools(cfg.get('tools', {})):
@@ -263,6 +269,7 @@ class Controller:
                                 state = create_session(tracks, scope, settings, DEFAULT_ENDPOINT, time.time(),
                                                        eligible_count=eligible_count, automatic=automatic,
                                                        tolerance=tolerance, order=order[0] if order else QUEUE_AUTO)
+                                state['library_root'] = cfg['output_dir']
                             elif name == 'load':
                                 state = store.latest(args[0])
                                 if state is None:
@@ -366,8 +373,27 @@ class OvernightWindow:
         self.browser_dir = sync.DEST
         body = ttk.Frame(self.window, padding=12)
         body.pack(fill='both', expand=True)
-        top = ttk.Frame(body)
-        top.pack(fill='x')
+        heading = ttk.Frame(body)
+        heading.pack(fill='x')
+        self.library_path = tk.StringVar(value=cfg['output_dir'])
+        self.choose = ttk.Button(heading, text='Choose folder', command=self.choose_library)
+        self.choose.pack(side='right')
+        ttk.Label(heading, textvariable=self.library_path, font=('TkDefaultFont', 13, 'bold')).pack(side='left')
+        self.metric_labels = [tk.StringVar(value='0') for _ in range(3)]
+        metrics = ttk.Frame(body)
+        metrics.pack(fill='x', pady=(5, 2))
+        for column, (label, value) in enumerate(zip(('Needs upgrade', 'Upgrades ready', 'Deferred queues'),
+                                                   self.metric_labels)):
+            metrics.columnconfigure(column, weight=1, uniform='overnight-summary')
+            ttk.Label(metrics, text=label).grid(row=0, column=column, sticky='w')
+            ttk.Label(metrics, textvariable=value, font=('TkDefaultFont', 19, 'bold'),
+                      **({'foreground': '#16834e'} if column == 1 else {})).grid(row=1, column=column, sticky='w')
+        ttk.Separator(body).pack(fill='x', pady=3)
+        self.setup = ttk.Frame(body)
+        self.setup_visible = False
+        self.setup.columnconfigure(1, weight=1)
+        top = ttk.Frame(self.setup)
+        top.grid(row=2, column=0, columnspan=2, sticky='w', pady=(4, 0))
         ttk.Label(top, text='Saved session').pack(side='left')
         self.history = ttk.Combobox(top, width=24, state='readonly')
         self.history.pack(side='left', padx=6)
@@ -376,9 +402,6 @@ class OvernightWindow:
         self.new = ttk.Button(top, text='New Session', command=self.new_session)
         self.new.pack(side='left', padx=6)
 
-        self.setup = ttk.Frame(body)
-        self.setup_visible = False
-        self.setup.columnconfigure(1, weight=1)
         self.selection = ttk.LabelFrame(self.setup, text='Playlist or library', padding=6)
         self.selection.grid(row=0, column=0, rowspan=2, sticky='nsw', padx=(0, 8))
         self.all_tracks = tk.BooleanVar(value=True)
@@ -401,11 +424,13 @@ class OvernightWindow:
         safety.grid(row=1, column=1, sticky='w', pady=(6, 0))
         ttk.Label(safety, text='Library safety').pack(side='left', padx=(0, 6))
         ttk.Label(safety, text='Every replacement requires approval').pack(side='left')
-        ttk.Label(options, text='Queue order').grid(row=1, column=2, sticky='w', padx=6)
+        order_row = ttk.Frame(body)
+        order_row.pack(fill='x', pady=(4, 2))
+        ttk.Label(order_row, text='Priority order').pack(side='left', padx=(0, 8))
         self.order = tk.StringVar(value=QUEUE_AUTO)
-        self.order_box = ttk.Combobox(options, state='readonly', width=23, textvariable=self.order,
+        self.order_box = ttk.Combobox(order_row, state='readonly', textvariable=self.order,
                                       values=QUEUE_ORDERS)
-        self.order_box.grid(row=2, column=2, rowspan=2, sticky='nw', padx=6)
+        self.order_box.pack(side='left', fill='x', expand=True)
         self.order_box.bind('<<ComboboxSelected>>', self.refresh_eligible)
 
         self.manual = ttk.LabelFrame(body, text='Manually Add Songs', padding=6)
@@ -448,31 +473,33 @@ class OvernightWindow:
         navigation = ttk.Frame(body)
         navigation.pack(fill='x', pady=4)
         for label, action in (('Session settings', self.toggle_setup), ('Add songs', self.toggle_manual),
-                              ('Move to top', lambda: self.move_priority(True)),
-                              ('Move to bottom', lambda: self.move_priority(False)),
-                              ('Scan library', self.rescan_quality),
+                              ('Move up', lambda: self.move_priority(-1)),
+                              ('Move down', lambda: self.move_priority(1)),
+                              ('Remove', self.exclude_selected), ('Scan library', self.rescan_quality),
                               ('Cancel library scan', lambda: self.controller.catalog_cancel.set())):
             ttk.Button(navigation, text=label, command=action).pack(side='left', padx=(0, 4))
 
         buttons = self.session_buttons = ttk.Frame(body)
         buttons.pack(fill='x', pady=6)
         self.buttons = {}
+        advanced_actions = ttk.Frame(self.setup)
+        advanced_actions.grid(row=3, column=0, columnspan=2, sticky='w')
         for index, (label, command) in enumerate((
                 ('Start', self.start), ('Pause', lambda: self.controller.send('pause')),
                 ('Resume', self.resume), ('Stop', lambda: self.controller.send('stop')),
-                ('Review Upgrades', self.review), ('Cancel Track', self.cancel_track),
-                ('Mark Already Replaced', self.mark_replaced),
+                ('Cancel Track', self.cancel_track), ('Mark Already Replaced', self.mark_replaced),
                 ('Reports Folder', lambda: self.controller.send('open', sync.REPORT_DIR)))):
-            button = ttk.Button(buttons, text=label, command=command)
-            button.grid(row=index // 5, column=index % 5, sticky='w', padx=(0, 5), pady=2)
+            button = ttk.Button(buttons if index < 5 else advanced_actions, text=label, command=command)
+            button.pack(side='left', padx=(0, 5))
             self.buttons[label] = button
         self.banner = tk.StringVar(value='Measuring library audio…')
         self.banner_label = ttk.Label(body, textvariable=self.banner, wraplength=1100)
         self.banner_label.pack(anchor='w')
         self.summary = tk.StringVar(value='')
         ttk.Label(body, textvariable=self.summary, wraplength=1100).pack(anchor='w')
+        self.progress = ttk.Progressbar(body, mode='determinate')
+        self.progress.pack(fill='x', pady=(3, 1))
         table = ttk.Frame(body)
-        table.pack(fill='both', expand=True, pady=(6, 0))
         columns = ('Include', *SUMMARY_COLUMNS, 'Status')
         widths = (35, 210, 108, 150, 115, 84, 74, 200)
         self.tree = self.make_table(table, columns, widths, displaycolumns=DRAFT_COLUMNS)
@@ -483,11 +510,15 @@ class OvernightWindow:
         self.tree.bind('<space>', self.toggle_track)
         self.tree.bind('<<TreeviewSelect>>', self.update_buttons)
         file_actions = ttk.Frame(body)
-        file_actions.pack(fill='x', pady=(3, 0))
-        for label, action in (('Listen', 'listen'), ('Open folder', 'folder'), ('Spectrogram', 'spectrum')):
+        file_actions.pack(side='bottom', fill='x', pady=(3, 0))
+        self.buttons['Review Upgrades'] = ttk.Button(file_actions, text='Review Upgrades', command=self.review)
+        self.buttons['Review Upgrades'].pack(side='right')
+        for label, action in (('Listen', 'listen'), ('Open folder', 'folder'), ('Spectrogram', 'spectrum'),
+                              ('Details', 'details')):
             ttk.Button(file_actions, text=label, command=lambda name=action: self.inspect_selection(name)).pack(side='left', padx=3)
         self.measurement_confidence = tk.StringVar()
         ttk.Label(file_actions, textvariable=self.measurement_confidence).pack(side='left', padx=6)
+        table.pack(fill='both', expand=True, pady=(6, 0))
         self.controller = Controller(cfg)
         self.refresh_eligible()
         self.window.after(100, self.poll)
@@ -504,6 +535,15 @@ class OvernightWindow:
         if not track:
             return
         path = Path(track['path'])
+        if action == 'details':
+            original = track.get('analysis') or {}
+            shelf = original.get('shelf') or {}
+            coverage = (f'{shelf["matching"]} of {shelf["sampled"]} excerpts, '
+                        f'{shelf["drop_db"]:.0f} dB drop' if shelf else '')
+            fields = (track.get('current_quality'), track.get('bitrate_method'), coverage,
+                      original.get('diagnostic'), track.get('reason'))
+            self.messagebox.showinfo(path.name, '\n'.join(dict.fromkeys(filter(None, fields))), parent=self.window)
+            return
         if action != 'spectrum':
             self.controller.send('open', path.parent if action == 'folder' else path)
             return
@@ -539,16 +579,36 @@ class OvernightWindow:
             self.controller.catalog_cancel.clear()
             self.controller.send('catalog')
 
-    def move_priority(self, top):
+    def choose_library(self):
+        folder = filedialog.askdirectory(parent=self.window, initialdir=self.library_path.get(), mustexist=True)
+        if folder:
+            self.library_path.set(str(Path(folder).resolve()))
+            self.hidden_tracks.clear()
+            self.catalog = []
+            self.refresh()
+            self.controller.catalog_cancel.clear()
+            self.controller.send('catalog', self.library_path.get())
+
+    def exclude_selected(self):
+        if not self.state:
+            self.hidden_tracks.update(self.tree.selection())
+            self.refresh()
+
+    def move_priority(self, step):
         if self.state:
             return
         picked = set(self.tree.selection())
         if picked:
-            values = [t.get('manual_priority', 0) for t in self.catalog]
-            position = (min(values, default=0) - 1) if top else (max(values, default=0) + 1)
-            for track in self.catalog:
-                if track['path'] in picked:
-                    track['manual_priority'] = position
+            tracks = self.scope_tracks()
+            indexes = range(1, len(tracks)) if step < 0 else range(len(tracks) - 2, -1, -1)
+            for i in indexes:
+                j = i + step
+                if tracks[i]['path'] in picked and tracks[j]['path'] not in picked:
+                    tracks[i], tracks[j] = tracks[j], tracks[i]
+            visible = {track['path'] for track in tracks}
+            tracks.extend(track for track in self.catalog if track['path'] not in visible)
+            for position, track in enumerate(tracks):
+                track['manual_priority'] = position
             self.order.set(QUEUE_MANUAL)
             self.refresh_eligible()
 
@@ -595,6 +655,7 @@ class OvernightWindow:
                         self.banner.set('Marked as already replaced for future sessions')
                 elif name == 'catalog_progress':
                     self.banner.set(f'Measuring library audio · {data[0]:,}/{data[1]:,}')
+                    self.progress.configure(maximum=max(1, data[1]), value=data[0])
                 elif name == 'lookup':
                     self.show_lookup(*data)
                 elif name == 'lookup_progress':
@@ -613,6 +674,8 @@ class OvernightWindow:
                         self.order.set(QUEUE_AUTO)
                     self.starting = False
                     self.state = data
+                    if data and data.get('library_root'):
+                        self.library_path.set(data['library_root'])
                     self.refresh()
                 elif name == 'closed':
                     self.closed = True
@@ -660,6 +723,10 @@ class OvernightWindow:
             self.show_error(str(exc))
 
     def set_catalog(self, tracks, sessions):
+        manual_positions = {t['path']: t['manual_priority'] for t in self.catalog if 'manual_priority' in t}
+        for track in tracks:
+            if track['path'] in manual_positions:
+                track['manual_priority'] = manual_positions[track['path']]
         self.catalog, self.sessions = tracks, sessions
         names = sorted({p for track in tracks for p in track['playlists']})
         previous = set(self.selected_scope())
@@ -699,23 +766,23 @@ class OvernightWindow:
             self.selection.grid_remove()
             self.manual.pack_forget()
             self.order_box.configure(state='disabled')
-            now = time.time()
             state = self.state
             tracks = state['tracks']
-            counts = Counter(t['status'] for t in tracks)
             mode = state['mode']
             message = ('Saved session · Resume to reconnect' if state['awaiting_resume'] else
                        state.get('backend_error') or MODE[mode])
             self.banner.set(self.input_error or message)
-            left = state['ends'] - now if mode in ('running', 'paused') else 0
-            outcome = (f'{counts["upgraded"]} upgraded · {counts["review"]} ready for review · '
-                       f'{counts["failed"]} failed · {counts["deferred"]} deferred · {counts["canceled"]} canceled')
-            progress = (f'{len(tracks)} selected · {counts["searching"]} searching · {counts["waiting"]} waiting · '
-                        f'{counts["downloading"]} downloading · {counts["verifying"]} verifying')
-            clock = f' · {duration(left)} remaining' if mode in ('running', 'paused') else ''
-            phase = 'Immediate pass' if state.get('schedule_pass', 2) == 1 else 'Deferred queue pass'
-            self.summary.set(f'{phase} · {progress} · {outcome}{clock}')
-            rows = {t['id']: ('', *quality_columns(t), ' · '.join(filter(None, (STATUS[t['status']], t['reason']))))
+            progress = state.get('queue_progress', {})
+            phase = ('Pass 1 of 2 · Immediate downloads' if state.get('schedule_pass', 2) == 1 else
+                     'Pass 2 of 2 · Deferred queues')
+            self.summary.set(f'{phase}    {progress.get("searched", 0)} / {len(tracks)} searched'
+                             f'    · {progress.get("immediate", 0)} immediate'
+                             f'    · {progress.get("no_upgrade", 0)} without upgrade')
+            self.progress.configure(maximum=max(len(tracks), 1), value=progress.get('searched', 0))
+            for var, count in zip(self.metric_labels, (state.get('eligible_count', len(tracks)),
+                                                      progress.get('ready', 0), progress.get('waiting', 0))):
+                var.set(str(count))
+            rows = {t['id']: ('', *quality_columns(t), self.track_status(t))
                     for t in tracks}
         else:
             self.selection.grid()
@@ -729,11 +796,14 @@ class OvernightWindow:
             self.banner.set(self.input_error or 'Use the header checkbox to select or clear all tracks in this list')
             manual_count = sum(bool(t.get('manual_request')) for t in tracks)
             self.summary.set(f'{len(tracks)} queued · {manual_count} manual · {selected} selected')
+            for var, count in zip(self.metric_labels, (len(tracks), 0, 0)):
+                var.set(str(count))
             rows = {}
             for track in tracks:
                 item, path = track['item'], track['path']
                 included = UNCHECKED if path in self.hidden_tracks else CHECKED
-                rows[path] = (included, *quality_columns(track), track.get('priority_evidence') or request_type(track))
+                status = 'Excluded' if path in self.hidden_tracks else 'Needs upgrade' if track.get('priority') else 'Manual'
+                rows[path] = (included, *quality_columns(track), status)
         for key in self.rows.keys() - rows.keys():
             self.tree.delete(key)
         reorder = tuple(self.rows) != tuple(rows)
@@ -747,6 +817,18 @@ class OvernightWindow:
         self.rows = rows
         self.update_buttons()
 
+    @staticmethod
+    def track_status(track):
+        status = track['status']
+        if status == 'pending':
+            if track.get('quick_deferred'):
+                return 'Deferred queue'
+            if track.get('available_now'):
+                return 'Available now'
+        if status == 'review' and not track['verified'].get('applicable'):
+            return 'Alternate for review'
+        return STATUS[status]
+
     def selected_track(self):
         selected = self.tree.selection()
         if selected and self.state:
@@ -758,7 +840,10 @@ class OvernightWindow:
         track = self.selected_track() or {}
         inspection = self.inspection_track() or {}
         confidence = inspection.get('quality_confidence')
-        self.measurement_confidence.set(f'Confidence · {confidence}' if confidence else '')
+        method = inspection.get('bitrate_method')
+        self.measurement_confidence.set(method if method and method.startswith('Unknown') else
+                                        f'Confidence · {confidence}' if confidence else '')
+        self.choose.configure(state='disabled' if self.active else 'normal')
         available = not (self.starting or self.closed or self.closing or self.looking_up)
         draft = available and not self.state
         for widget in (self.query_input, *self.lookup_buttons):

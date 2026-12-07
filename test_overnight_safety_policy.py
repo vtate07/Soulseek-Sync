@@ -1,6 +1,7 @@
 """Offline approval, source-policy, version and layout regressions."""
 import copy
 from pathlib import Path
+from queue import Queue
 import subprocess
 import sys
 import tempfile
@@ -124,6 +125,44 @@ class ReviewLayoutTests(unittest.TestCase):
         if result.returncode < 0 or 'Tk display unavailable' in result.stderr:
             self.skipTest('Native Tk window server is unavailable')
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_dashboard_keeps_table_and_review_controls_visible(self):
+        result = subprocess.run([sys.executable, '-c', 'from test_overnight_safety_policy import *; '
+                                 'ReviewLayoutTests()._native_dashboard()'],
+                                capture_output=True, text=True, timeout=15)
+        if result.returncode < 0 or 'Tk display unavailable' in result.stderr:
+            self.skipTest('Native Tk window server is unavailable')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def _native_dashboard(self):
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f'Tk display unavailable: {exc}')
+        root.withdraw()
+        try:
+            with patch.object(gui, 'Controller', return_value=SimpleNamespace(events=Queue())):
+                view = gui.OvernightWindow(root, tk, ttk, messagebox, sync.default_config())
+            view.window.geometry('760x450')
+            rows = [{'path': f'/fixture/Track {i}.mp3', 'item': {'artist': 'DJ', 'title': f'Track {i}'},
+                     'playlists': [], 'priority': 3, 'current_kbps': 320, 'estimated_source_kbps': 128,
+                     'current_duration': 133} for i in range(3)]
+            view.set_catalog(rows, [])
+            view.tree.selection_set(rows[1]['path'])
+            view.move_priority(-1)
+            root.update()
+            self.assertEqual(view.scope_tracks()[0]['path'], rows[1]['path'])
+            self.assertIn('MP3 320 → ~128', view.tree.item(rows[1]['path'], 'values'))
+            self.assertIn('2:13', view.tree.item(rows[1]['path'], 'values'))
+            self.assertGreater(view.tree.winfo_height(), 100)
+            bottom = view.window.winfo_rooty() + view.window.winfo_height()
+            for button in (view.choose, view.buttons['Start'], view.buttons['Review Upgrades']):
+                self.assertTrue(button.winfo_ismapped())
+                self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), bottom)
+        finally:
+            root.destroy()
 
     def _native_layout(self):
         import tkinter as tk

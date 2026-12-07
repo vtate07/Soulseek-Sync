@@ -24,6 +24,7 @@ import soulseek_dj_sync as sync
 
 SETTINGS_KEY = 'overnight_upgrade'
 QUEUE_AUTO = 'Worst actual quality first'
+QUEUE_INFLATED = 'Suspected inflated bitrate first'
 QUEUE_IMPROVEMENT = 'Largest likely improvement'
 QUEUE_SHORTEST = 'Shortest queue first'
 QUEUE_FASTEST = 'Fastest transfer first'
@@ -32,7 +33,7 @@ QUEUE_RECENT = 'Recently added'
 QUEUE_MANUAL = 'Manual priority'
 QUEUE_MANUAL_FIRST = 'Manual requests first'
 QUEUE_MANUAL_ONLY = 'Manual requests only'
-QUEUE_ORDERS = (QUEUE_AUTO, QUEUE_IMPROVEMENT, QUEUE_SHORTEST, QUEUE_FASTEST, QUEUE_NAME,
+QUEUE_ORDERS = (QUEUE_AUTO, QUEUE_INFLATED, QUEUE_IMPROVEMENT, QUEUE_SHORTEST, QUEUE_FASTEST, QUEUE_NAME,
                 QUEUE_RECENT, QUEUE_MANUAL, QUEUE_MANUAL_FIRST, QUEUE_MANUAL_ONLY)
 QUICK_WAIT = 6
 DEFERRED_QUEUE = 'Deferred to queue pass before first bytes'
@@ -219,20 +220,30 @@ def merge_requests(tracks):
                 item = {**audited, **item, 'uri': audited['uri']}
             by_path[path] = {**automatic, **manual, 'item': item, 'automatic_request': True,
                              'playlists': sorted(set(automatic['playlists']) | set(manual['playlists']))}
+            for field in ('current_kbps', 'current_quality', 'current_duration'):
+                if automatic.get(field):
+                    by_path[path][field] = automatic[field]
         else:
             by_path[path] = track
     return list(by_path.values())
 
 
 def quality_order(track):
-    return (-track.get('priority', 0), -track.get('priority_coverage', 0), -track.get('priority_bandwidth', 0))
+    codec = ((track.get('analysis') or {}).get('metadata') or {}).get('codec') or ''
+    kbps = track.get('estimated_source_kbps') or (
+        None if track.get('suspected_inflation') or sync.is_lossless_codec(codec)
+        else track.get('encoded_audio_kbps') or track.get('current_kbps'))
+    return (not track.get('suspected_inflation'), -track.get('priority', 0), kbps or math.inf,
+            -track.get('priority_bandwidth', 0), -track.get('priority_coverage', 0))
 
 
 def scheduling_order(track, order):
     automatic = quality_order(track)
+    if order == QUEUE_INFLATED:
+        return (not track.get('suspected_inflation'), *automatic[2:])
     if order == QUEUE_IMPROVEMENT:
         kbps = track.get('estimated_source_kbps') or track.get('current_kbps') or 0
-        return (*automatic[:1], kbps or math.inf, *automatic[1:])
+        return (kbps or math.inf, *automatic)
     if order == QUEUE_NAME:
         return (sync.soulseek_title(track['item']).casefold(), track['item'].get('artist', '').casefold())
     if order == QUEUE_RECENT:
@@ -880,8 +891,10 @@ class Scheduler:
         order = self.state.get('order', QUEUE_AUTO)
         ordered = (sorted(tracks, key=lambda t: scheduling_order(t, order))
                    if order in (QUEUE_SHORTEST, QUEUE_FASTEST) else tracks)
+        searching_during_transfer = quick and any('began' in (t.get('transfer') or {}) for t in tracks)
         for track in ordered:
-            if active >= self.settings.concurrent_songs or self.clock() >= self.state['ends']:
+            transfer_slot = active < self.settings.concurrent_songs
+            if (not transfer_slot and not searching_during_transfer) or self.clock() >= self.state['ends']:
                 break
             if (track['status'] != 'pending' or track.get('cancel_requested') or song_key(track) in admitted
                     or quick and track.get('quick_done')):
@@ -921,12 +934,15 @@ class Scheduler:
             if quick:
                 available = [row for row in available if row[2].free_slot is not False and
                              (row[2].free_slot is True or not row[2].queue_length)]
+            track['available_now'] = any(c.free_slot is True for _, _, c in available)
             query = plan.next_query(history, (choice[2] for choice in (available if quick else choices)))
             if query and len(active_attempts) < sync.MAX_SOURCE_ATTEMPTS and (not active_attempts or query in plan.core or not available):
                 if not searching:
                     self._start_search(track, query)
                     searching = bool(track.get('search'))
             elif available and len(active_attempts) < sync.MAX_SOURCE_ATTEMPTS:
+                if not transfer_slot:
+                    continue
                 key, entry, candidate = min(available, key=lambda row: (
                     sync.candidate_username(row[2]).casefold() in slow_peers,
                     row[2].queue_length if order == QUEUE_SHORTEST and row[2].queue_length is not None else
@@ -937,7 +953,8 @@ class Scheduler:
                     peers[sync.candidate_username(candidate).casefold()] += 1
                     shares.add(key)
             elif quick:
-                track.update(quick_done=True, reason='Searched in pass 1 · queued candidates deferred')
+                track.update(quick_done=True, quick_deferred=bool(choices),
+                             reason='Deferred queue' if choices else 'No immediate source found')
             elif not choices or len(active_attempts) >= sync.MAX_SOURCE_ATTEMPTS:
                 self._finish_candidates(track, bool(plan.core), len(active_attempts))
             if track.get('search') or track.get('transfer'):
@@ -977,12 +994,14 @@ class Scheduler:
     def snapshot(self):
         state = {k: v for k, v in self.state.items() if k != 'tracks'}
         state['awaiting_resume'] = self.awaiting_resume
+        state['queue_progress'] = self.queue_progress()
         tracks = []
         for track in self.state['tracks']:
             row = {k: track[k] for k in ('id', 'item', 'path', 'status', 'reason', 'verified', 'action',
                                         'manual_request', 'automatic_request', 'current_format', 'current_kbps',
                                         'current_quality', 'current_duration', 'estimated_source_kbps', 'quality_confidence',
-                                        'priority', 'priority_name', 'priority_evidence', 'original', 'alternate_path') if k in track}
+                                        'priority', 'priority_name', 'priority_evidence', 'original', 'alternate_path',
+                                        'bitrate_method', 'quick_deferred', 'available_now') if k in track}
             if track.get('compared'):
                 row['compared'] = track['compared']
             row['attempt_count'] = len(track['attempts'])
@@ -994,6 +1013,19 @@ class Scheduler:
                 row['transfer']['wait_limit'] = self._candidate_wait(op)
             tracks.append(row)
         return json.loads(json.dumps({**state, 'tracks': tracks}))
+
+    def queue_progress(self):
+        tracks = self.state['tracks']
+        return {
+            'searched': sum(bool(t.get('queries_done') or t.get('query_history')) for t in tracks),
+            'immediate': sum((t.get('verified') or {}).get('schedule_pass') == 1 and
+                             t['status'] in ('review', 'upgraded') for t in tracks),
+            'waiting': sum(t['status'] == 'waiting' or (t['status'] == 'pending' and bool(t.get('quick_deferred')))
+                           for t in tracks),
+            'ready': sum(t['status'] == 'review' and bool(t['verified'].get('applicable')) for t in tracks),
+            'no_upgrade': sum(t['status'] in ('deferred', 'failed') or
+                              (t['status'] == 'review' and not t['verified'].get('applicable')) for t in tracks),
+        }
 
     def report(self):
         tracks = self.state['tracks']

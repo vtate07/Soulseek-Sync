@@ -373,6 +373,26 @@ class OvernightTests(unittest.TestCase):
         self.assertFalse(self.daemon.cancellations)
 
     @patch.object(audio, 'check_original', return_value={'duration': 240})
+    def test_first_pass_searches_while_the_only_transfer_slot_is_busy(self, _):
+        tracks = self.distinct_songs('first', 'later')
+        runner = self.start(tracks=tracks, schedule_pass=1, concurrent_songs=1)
+        first, later = runner.state['tracks']
+        for _ in range(12):
+            self.tick(runner, 1)
+            if first.get('transfer'):
+                break
+        self.progress(first['transfer']['job'], 123)
+        for _ in range(12):
+            self.tick(runner, 1)
+            if later.get('candidates'):
+                break
+        self.assertTrue(later['candidates'])
+        self.assertNotIn('transfer', later)
+        self.assertEqual(first['status'], 'downloading')
+        self.assertFalse(self.daemon.cancellations)
+        self.assertEqual(runner.queue_progress()['searched'], 2)
+
+    @patch.object(audio, 'check_original', return_value={'duration': 240})
     def test_peer_cap_does_not_block_independent_songs(self, _):
         scheduler = self.start(tracks=self.distinct_songs('same', 'Same', 'SAME', 'other'), concurrent_songs=4)
         tracks = scheduler.state['tracks']
@@ -613,7 +633,7 @@ class OvernightTests(unittest.TestCase):
                  'transfer': {'peer': 'peer', 'submitted': self.now - 24, 'bytes': 0, 'size': 500}}
         settings = {'candidate_wait': 60}
         values = gui.track_values(track, self.now, settings)
-        self.assertEqual(values[2:7], ('Waiting for download', 'peer', '0m 24s', '0m 36s', 1))
+        self.assertEqual(values[2:7], ('Queued', 'peer', '0m 24s', '0m 36s', 1))
         track['status'] = 'downloading'
         track['transfer'].update(bytes=100, last_progress=self.now - 1, speed=1024)
         values = gui.track_values(track, self.now, settings)
