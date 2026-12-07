@@ -1174,8 +1174,6 @@ def _edit_changes(plan, mode, baseline):
                 changes.append({'row': index, 'video_id': decision, 'position': offset + index})
         elif decision or (row.get('available') and row['video_id']):
             changes.append({'row': index, 'video_id': decision or row['video_id']})
-        elif not plan.get('skip_unavailable'):
-            raise PlanError('Unavailable source entries require explicit Skip Unavailable approval')
     return changes
 
 
@@ -1330,7 +1328,7 @@ def _create_copy(api, plan, cancel, progress, retry_uncertain, use_recommendatio
         if finder_snapshot:
             matches = len(current) == len(expected) and all(
                 _video_id(item) == row['video_id'] or (
-                    row['video_id'] is None and not row.get('available') and plan.get('skip_unavailable'))
+                    row['video_id'] is None and not row.get('available'))
                 for item, row in zip(current, plan['rows']))
         else:
             matches = [(i.get('id'), _video_id(i)) for i in current] == expected
@@ -1351,8 +1349,6 @@ def _create_copy(api, plan, cancel, progress, retry_uncertain, use_recommendatio
             sequence.append(decision)
         elif row.get('available') and row['video_id']:
             sequence.append(row['video_id'])
-        elif not plan.get('skip_unavailable'):
-            raise PlanError('Unavailable source entries require explicit Skip Unavailable approval')
     if journal and journal['sequence'] != sequence:
         raise RecoveryRequired('Saved copy no longer matches the eligible tracks. Start a new scan and copy.')
     completed_count = len(journal.get('completed', []))

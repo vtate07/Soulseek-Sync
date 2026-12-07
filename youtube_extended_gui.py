@@ -335,7 +335,7 @@ class Window:
         copy_controls = frame(4)
         ttk.Label(copy_controls, text="New playlist title").grid(row=0, column=0)
         entry(copy_controls, self.title, 0)
-        skip = ttk.Checkbutton(copy_controls, text="Skip unavailable originals", variable=self.skip)
+        skip = ttk.Label(copy_controls, text="Unavailable originals are skipped")
         skip.grid(row=0, column=2, sticky="w")
         self.controls.append((skip, "normal"))
         button(copy_controls, "Connect Google", self.connect, 1, 0)

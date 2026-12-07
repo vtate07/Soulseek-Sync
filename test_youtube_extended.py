@@ -448,25 +448,20 @@ class ExtendedTests(unittest.TestCase):
         self.assertTrue(all(len(batch) <= 50 for batch in batches))
         self.assertTrue(any(len(batch) == 50 for batch in batches))
 
-    def test_unavailable_preserved_and_blocks_creation(self):
+    def test_unavailable_entries_are_skipped_when_creating_copy(self):
         self.api.items[SOURCE].append({'id': 'missing', 'snippet': {'title': 'Private video'}})
         plan = self.scan()
         self.assertEqual(plan['rows'][1]['state'], 'UNAVAILABLE')
-        with self.assertRaises(workflow.PlanError):
-            workflow.create_copy(self.api, plan)
-        self.assertEqual(self.api.posts(), [])
-        plan['skip_unavailable'] = True
-        workflow.save_plan(plan)
         self.assertEqual(workflow.create_copy(self.api, plan)['state'], 'complete')
+        self.assertEqual(len(self.api.posts('playlistItems')), 1)
 
-    def test_missing_video_metadata_blocks_creation(self):
+    def test_missing_video_metadata_skips_the_entry(self):
         for duration in (None, '', 'PT0S', 'invalid'):
             with self.subTest(duration=duration), tempfile.TemporaryDirectory() as directory:
                 self.api.videos['normal']['contentDetails'] = {'duration': duration}
                 plan = workflow.scan_playlist(self.api, SOURCE, directory)
-                with self.assertRaises(workflow.PlanError):
-                    workflow.create_copy(self.api, plan)
-                self.assertEqual(self.api.posts(), [])
+                self.assertEqual(workflow.create_copy(self.api, plan)['state'], 'complete')
+                self.assertEqual(self.api.posts('playlistItems'), [])
 
     def test_limit_prefix_comparison_and_warning(self):
         self.api.items[SOURCE].append(item('normal', 1))
