@@ -149,7 +149,7 @@ class EngineProtocolTests(unittest.TestCase):
                                      "state": "DOWNLOADING", "detail": "offline detail"})
         progress = [event for event in events if event["event"] == "progress"][-1]
         self.assertEqual(progress, {"event": "progress", "completed": 4, "active": 1,
-                                   "pending": 0, "failed": 1, "stopped": 1, "total": 7})
+                                   "pending": 0, "failed": 1, "unavailable": 0, "stopped": 1, "total": 7})
         summary = events[-1].copy()
         self.assertGreaterEqual(summary.pop("playlist_elapsed_seconds"), 0)
         self.assertEqual(summary, {"event": "summary", "accepted": 3, "review": 1,

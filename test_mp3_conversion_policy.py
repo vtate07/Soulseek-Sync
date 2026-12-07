@@ -162,6 +162,39 @@ class ConversionWorkflowTests(unittest.TestCase):
             sync.encode_mp3(native, self.root/'native.mp3')
         self.assertEqual(native.read_bytes(), (self.root/'native.mp3').read_bytes())
 
+    def test_universal_conversion_uses_codec_and_keeps_sources(self):
+        kinds = {
+            'wav': ['-c:a', 'pcm_s16le'],
+            'aiff': ['-c:a', 'pcm_s16be'],
+            'aifc': ['-f', 'aiff', '-c:a', 'pcm_s16le'],
+            'aac': ['-c:a', 'aac', '-b:a', '128k'],
+            'opus': ['-c:a', 'libopus', '-b:a', '160k'],
+            'ogg': ['-c:a', 'vorbis', '-strict', 'experimental', '-q:a', '5'],
+            'wma': ['-c:a', 'wmav2', '-b:a', '192k'],
+            'wv': ['-c:a', 'wavpack'],
+        }
+        library = self.root / 'universal'
+        library.mkdir()
+        for kind, opts in kinds.items():
+            source = library / f'Audio {kind}.{kind}'
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(self.fixtures/'Artist - Song.flac'),
+                            '-map', '0:a:0', '-map_metadata', '-1', *opts, str(source)], check=True, timeout=25)
+        native = library / 'Native.mp3'
+        shutil.copyfile(self.fixtures/'native.mp3', native)
+        before = {path: sync.audio_digest(path) for path in library.iterdir()}
+        rows = {path.suffix[1:]: (state, reason) for path, state, reason in sync.convert_library_mp3(library)}
+        self.assertEqual(rows['mp3'][0], 'Skipped')
+        for kind in kinds:
+            self.assertEqual(rows[kind][0], 'Converted', rows[kind])
+            source = library / f'Audio {kind}.{kind}'
+            meta = sync.probe(source)
+            output = sync.probe(source.with_suffix('.mp3'))
+            if sync.is_lossless_codec(meta['codec']):
+                self.assertEqual(output['kbps'], 320)
+            else:
+                self.assertLessEqual(output['kbps'], sync.measured_audio_bitrate(source))
+        self.assertEqual(before, {path: sync.audio_digest(path) for path in before})
+
     def test_youtube_and_soundcloud_publication_use_native_download_and_shared_encoder(self):
         for provider, filename, url in (
             ('youtube', 'source.opus', 'https://www.youtube.com/watch?v=abcdefghijk'),

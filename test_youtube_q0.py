@@ -92,7 +92,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.assertEqual(cmd[1:4], ["--newline", "--progress", "--progress-template"])
         self.assertTrue(cmd[4].startswith("download:DJ_SYNC_TRANSFER"))
         self.assertEqual([cmd[0], *cmd[5:]], ["yt-dlp", "--ignore-config", "--no-playlist", "--no-warnings",
-            "-f", "bestaudio[acodec=opus]", "-o",
+            "-f", "bestaudio[acodec=opus]/bestaudio", *sync.youtube_runtime_args(), "-o",
             str(stage / "%(title)s.%(ext)s"), self.item["uri"]])
         return stage
 
@@ -113,6 +113,48 @@ class YouTubeQ0Tests(unittest.TestCase):
     def assert_clean(self):
         self.assertEqual(list(sync.DATA.glob("playlist-track-*")), [])
         self.assertEqual(list(self.output.rglob(".dj-selected-*")), [])
+
+    def test_age_restricted_url_metadata_retries_with_selected_browser(self):
+        self.cfg[sync.YOUTUBE_AUTH_SETTING] = 'firefox'
+        age_error = 'ERROR: Sign in to confirm your age. See https://example.com/cookies ' + 'x' * 270
+        metadata = json.dumps({'title': 'Artist - Song', 'artist': 'Artist', 'track': 'Song', 'duration': 6})
+        commands = []
+
+        def runner(cmd, **_):
+            commands.append(cmd)
+            if len(commands) == 1:
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=age_error)
+            return subprocess.CompletedProcess(cmd, 0, stdout=metadata, stderr='')
+
+        item = sync.playlist_track({'id': self.item['id']}, runner=runner)
+        self.assertEqual((item['artist'], item['title']), ('Artist', 'Song'))
+        self.assertEqual(commands[1], [*commands[0][:-1], '--cookies-from-browser', 'firefox',
+                                       '--ignore-no-formats-error', commands[0][-1]])
+
+    def test_age_restricted_url_explains_setup_when_sign_in_is_off(self):
+        def runner(cmd, **_):
+            self.assertNotIn('--cookies-from-browser', cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='ERROR: Sign in to confirm your age.')
+
+        with self.assertRaisesRegex(RuntimeError, 'requires age verification.*Tool Paths'):
+            sync.playlist_track({'id': self.item['id']}, runner=runner)
+
+    def test_age_restricted_fallback_download_retries_with_same_browser(self):
+        self.cfg[sync.YOUTUBE_AUTH_SETTING] = 'firefox'
+        attempts = []
+
+        def runner(cmd, **kwargs):
+            attempts.append(cmd)
+            if len(attempts) == 1:
+                kwargs['stdout'].write(b'ERROR: Sign in to confirm your age.\n')
+                return subprocess.CompletedProcess(cmd, 1)
+            self.assertEqual(cmd[-3:-1], ['--cookies-from-browser', 'firefox'])
+            return self.runner([*cmd[:-3], cmd[-1]], **kwargs)
+
+        self.assertEqual(self.download(runner=runner)[1], 'PASS_BASIC_SCREEN')
+        self.assertEqual(attempts[1], [*attempts[0][:-1], '--cookies-from-browser', 'firefox', attempts[0][-1]])
+        self.encoder.assert_called_once()
+        self.assert_clean()
 
     def test_native_download_one_local_encode_atomic_publish_and_provenance(self):
         destination = self.output / "correct folder" / "selected.mp3"
@@ -166,7 +208,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         replacement = next(event['replacement'] for event in events if 'replacement' in event)
         return destination, replacement, events
 
-    def test_review_replacement_updates_audio_backup_provenance_and_finished_row(self):
+    def test_review_replacement_updates_audio_provenance_and_finished_row(self):
         destination, replacement, events = self.reviewed_download()
         self.mock('run_command', side_effect=self.runner)
         self.mock('verify_same_path_gain')
@@ -176,7 +218,8 @@ class YouTubeQ0Tests(unittest.TestCase):
             sync.main()
         self.assertEqual(destination.read_bytes(), self.staged_bytes)
         backups = list((sync.HOME / 'Music' / 'DJ Sync Backups' / 'YouTube Replacements').glob('*.mp3'))
-        self.assertEqual([backup.read_bytes() for backup in backups], [b'original review audio'])
+        self.assertEqual(backups, [])
+        self.assertFalse(list(destination.parent.glob('.dj-replacement-*')))
         with sync.db() as cx:
             audit = cx.execute('SELECT * FROM events WHERE output_file=? ORDER BY id DESC', (str(destination),)).fetchone()
             selection = cx.execute('SELECT * FROM playlist_selections').fetchone()

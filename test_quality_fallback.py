@@ -135,7 +135,7 @@ class QualityFallbackTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-c:a") + 1], "libmp3lame")
         self.assertEqual(cmd[cmd.index("-b:a") + 1], "320k")
 
-    def test_youtube_selector_is_opus_only_and_final_published_mp3_is_checked(self):
+    def test_youtube_selector_prefers_opus_and_final_published_mp3_is_checked(self):
         commands = []
         self.fake_encoding()
         destination = self.output / "selected.mp3"
@@ -144,8 +144,8 @@ class QualityFallbackTests(unittest.TestCase):
                                              runner=self.transfer_runner(".opus", commands))
         self.assertEqual(result[:2], (destination, "PASS_BASIC_SCREEN"))
         cmd = commands[0]
-        self.assertEqual(cmd[cmd.index("-f") + 1], "bestaudio[acodec=opus]")
-        self.assertNotIn("/", cmd[cmd.index("-f") + 1])
+        self.assertEqual(cmd[cmd.index("-f") + 1], "bestaudio[acodec=opus]/bestaudio")
+        self.assertIn('--no-playlist', cmd)
         self.assertIn("--ignore-config", cmd)
         self.assertIn("--no-playlist", cmd)
         self.assertNotIn('-x', cmd)
@@ -191,19 +191,19 @@ class QualityFallbackTests(unittest.TestCase):
         self.assertEqual(status, 'REVIEW_SPECTRUM')
         self.assertIn('Weak high band', sync.published_audio_quality(path)['reason'])
 
-    def test_three_different_normal_shares_then_youtube_and_no_fourth_share(self):
+    def test_bounded_attempts_before_youtube_fallback(self):
         candidates = [self.candidate(i) for i in range(7)]
         self.mock("search_normal_candidates", return_value=candidates)
         video = self.mock("youtube_source_for", return_value=self.item)
         destination = self.output / "selected.mp3"
-        transfer = self.mock("download_playlist_track", side_effect=[RuntimeError("low cutoff")] * 3 +
+        transfer = self.mock("download_playlist_track", side_effect=[RuntimeError("low cutoff")] * sync.MAX_SOURCE_ATTEMPTS +
                              [(destination, "PASS_BASIC_SCREEN", "")])
         result = sync.download_with_fallback(self.playlist, self.item, destination)
         self.assertEqual(result[:3], (destination, "PASS_BASIC_SCREEN", ""))
-        self.assertEqual(transfer.call_count, 4)
-        shares = [c.args[2] for c in transfer.call_args_list[:3]]
-        self.assertEqual(len(set(shares)), 3)
-        for call, candidate in zip(transfer.call_args_list[:3], candidates):
+        self.assertEqual(transfer.call_count, sync.MAX_SOURCE_ATTEMPTS + 1)
+        attempted = transfer.call_args_list[:-1]
+        self.assertEqual(len({c.args[2] for c in attempted}), sync.MAX_SOURCE_ATTEMPTS)
+        for call, candidate in zip(attempted, candidates):
             self.assertEqual(call.kwargs["candidate"], candidate)
             self.assertIs(call.kwargs["extended_candidate"], False)
         self.assertEqual(transfer.call_args.kwargs["provider"], "youtube")
@@ -218,6 +218,27 @@ class QualityFallbackTests(unittest.TestCase):
         sync.download_with_fallback(self.playlist, self.item, destination)
         self.assertEqual(transfer.call_count, 2)
         video.assert_not_called()
+
+    def test_same_size_is_skipped_after_audio_rejection_across_peers(self):
+        candidates = [self.candidate(index) for index in range(3)]
+        for candidate, size in zip(candidates, (100, 100, 101)):
+            candidate.size = size
+        destination = self.output / 'selected.mp3'
+
+        def download(*args, candidate, **kwargs):
+            if candidate is candidates[0]:
+                sync.require_soulseek_quality(self.item, candidate, {'status': 'FAIL', 'codes': ['truncation'],
+                                                                   'reason': 'Truncated audio'})
+            return destination, 'PASS_BASIC_SCREEN', ''
+
+        transfer = self.mock('download_playlist_track', side_effect=download)
+        result, _, _ = sync.download_soulseek_candidates(
+            self.playlist, self.item, destination, candidates, [], extended_candidate=False,
+            existing=None, progress=None, attempted=set())
+        self.assertEqual(result[0], destination)
+        self.assertEqual([call.kwargs['candidate'] for call in transfer.call_args_list],
+                         [candidates[0], candidates[2]])
+        self.assertEqual(sync.rejected_soulseek_sizes({**self.item, 'title': 'Different Song'}), {})
 
     def test_normal_search_deduplicates_shares_without_discarding_results(self):
         rows = [{"User": {"Username": f"peer{i}"},

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Soulseek DJ Sync -- YouTube/SoundCloud -> Soulseek/source fallback -> MP3.
+"""Soulseek Sync -- YouTube/SoundCloud -> Soulseek/source fallback -> MP3.
 
 macOS / Python 3.9+, only stdlib. Requires Sockseek 3.0.6, ffmpeg, ffprobe,
 yt-dlp (metadata, YouTube Opus and best-available SoundCloud fallback downloads).
@@ -67,7 +67,8 @@ SOULSEEK_FORMATS = 'mp3,' + ','.join(ext[1:] for ext in SOULSEEK_LOSSLESS) + ',m
 BAD_NAMES = {".incomplete", ".part"}
 TAGGED_BPM = re.compile(r'\s*[\[(]?\d{2,3}(?:\.\d+)?\s*bpm[\])]?\s*$', re.I)
 MIN_CUTOFF_HZ = int(DEFAULT_CUTOFF_HZ)
-MAX_SOURCE_ATTEMPTS = 3
+MAX_SOURCE_ATTEMPTS = 6
+SOULSEEK_READY_WAIT = 20
 DOWNLOAD_TIMING = {
     'download_started_at': 'TEXT',
     'download_completed_at': 'TEXT',
@@ -116,7 +117,7 @@ def slug(value, max_len=95):
 
 def default_config():
     return {"output_dir": str(DEST), "keep_lossless_sources": False,
-            "playlists": [dict(DEFAULT_PLAYLIST)],
+            "playlists": [dict(DEFAULT_PLAYLIST)], "youtube_sign_in_browser": "firefox",
             "soulseek_shorter_tolerance": 3, "soulseek_start_timeout": 45,
             "soulseek_inactivity_timeout": 120}
 
@@ -191,6 +192,10 @@ def db():
             retry_after REAL NOT NULL, reason TEXT NOT NULL,
             PRIMARY KEY (peer, share, size)
         )""")
+        cx.execute("""CREATE TABLE IF NOT EXISTS rejected_audio_sizes (
+            recording TEXT NOT NULL, size INTEGER NOT NULL, reason TEXT NOT NULL,
+            PRIMARY KEY (recording, size)
+        )""")
         cx.execute("""CREATE TABLE IF NOT EXISTS pcm_quality_references (
             rate INTEGER, channels INTEGER, frames INTEGER, digest TEXT, kbps REAL,
             PRIMARY KEY(rate, channels, frames, digest)
@@ -261,16 +266,22 @@ def probe(path, *, timeout=20, include_tags=False):
             return None
         return seconds if math.isfinite(seconds) and seconds > 0 else None
 
+    def integer(value):
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
     declared = duration_value(f.get('duration'))
     stream_duration = duration_value(s.get('duration'))
     duration = declared or stream_duration or 0
     if s.get('codec_tag_string', '').casefold() in ('enca', 'drms', 'drmi'):
         raise ValueError('Encrypted or DRM-protected audio is unsupported')
     metadata = {"codec": str(s.get("codec_name") or "").lower(),
-            "kbps": int(s.get("bit_rate") or f.get("bit_rate") or 0) / 1000,
-            "sample_rate": int(s.get("sample_rate") or 0),
-            "bit_depth": int(s.get("bits_per_raw_sample") or s.get("bits_per_sample") or 0),
-            "channels": int(s.get("channels") or 0), "duration": duration,
+            "kbps": (integer(s.get("bit_rate")) or integer(f.get("bit_rate"))) / 1000,
+            "sample_rate": integer(s.get("sample_rate")),
+            "bit_depth": integer(s.get("bits_per_raw_sample")) or integer(s.get("bits_per_sample")),
+            "channels": integer(s.get("channels")), "duration": duration,
             "declared_duration": declared, "stream_duration": stream_duration, "container": f.get("format_name"),
             "artwork_streams": artwork}
     if include_tags:
@@ -461,6 +472,16 @@ def measured_audio_bitrate(path):
         raise ValueError('Cannot establish a safe lossy source bitrate from audio packets') from exc
 
 
+def mp3_is_constant_rate(path):
+    result = run_command(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
+                          '-read_intervals', '0%+#180', '-show_entries', 'packet=size',
+                          '-of', 'json', str(path)], capture_output=True, text=True, timeout=15)
+    if result.returncode:
+        return False
+    sizes = [int(row['size']) for row in json.loads(result.stdout).get('packets', [])]
+    return len(sizes) >= 40 and max(sizes) - min(sizes) <= 1
+
+
 def mp3_encoding_settings(path, metadata, sample_rate=None):
     codec = metadata['codec']
     if not codec:
@@ -578,7 +599,9 @@ def published_audio_quality(path):
 def quality_rank(analysis):
     if analysis.get('native_low_bitrate'):
         return 3
-    if analysis.get('severity') == 'substantial':
+    shelf = analysis.get('spectral_ceiling') or {}
+    if analysis.get('severity') == 'substantial' or (
+            shelf.get('edge_hz', 99999) <= 17000 and shelf.get('drop_db', 0) >= 39):
         return 2
     return int(analysis['status'] == 'REVIEW')
 
@@ -665,6 +688,8 @@ def encode_mp3(source, destination, *, sample_rate=None, audio_filter=None):
         bitrate, rate, ceiling = mp3_encoding_settings(source, metadata, sample_rate)
         source_kbps = metadata['kbps'] if is_lossless_codec(codec) else float(ceiling)
         command += ['-c:a', 'libmp3lame', '-b:a', f'{bitrate}k', '-ar', str(rate)]
+        if metadata['channels'] > 2:
+            command += ['-ac', '2']
         if audio_filter is not None:
             command += ['-af', audio_filter]
     result = run_command(command + [str(destination)], capture_output=True, text=True, timeout=180)
@@ -709,6 +734,13 @@ def handle_audio(path, *, cfg=None, item_name='', artist='', title='', uri='', h
             # An unavailable measurement can go to review, but cannot be encoded safely.
             record(**context, output_file=str(src), status=QUALITY_AUDIT['REVIEW'], reason=source['reason'])
             return 'review', src
+        shelf = source.get('spectral_ceiling') or {}
+        codec = source['metadata'].get('codec') or ''
+        if (is_lossless_codec(codec) and shelf.get('edge_hz', 99999) <= 17000
+                and shelf.get('drop_db', 0) >= 39):
+            record(**context, status='REVIEW_SPECTRUM',
+                   reason='Lossless container shows a persistent low shelf. Source bitrate is uncertain.')
+            return 'review', src
         status, reason = source['status'], source['reason']
         out = src
         if src.suffix.lower() != '.mp3':
@@ -736,11 +768,17 @@ def handle_audio(path, *, cfg=None, item_name='', artist='', title='', uri='', h
                     raise RuntimeError('Converted MP3 length differs from the decoded source')
                 if encoded['status'] == 'REVIEW':
                     status, reason = 'REVIEW', reason + '; Converted MP3: ' + encoded['reason']
+                if hook:
+                    from download_metadata import strip_imported_cues
+                    strip_imported_cues(temp)
                 publish_new_download(temp, out)
             finally:
                 temp.unlink(missing_ok=True)
             if hook and (src.suffix.lower() == '.m4a' or not cfg.get('keep_lossless_sources')):
                 src.unlink()
+        elif hook:
+            from download_metadata import strip_imported_cues
+            strip_imported_cues(src)
         record(**context, output_file=str(out), status=QUALITY_AUDIT[status], reason=reason)
         print(f'{status}: {out.name} — {reason}', file=sys.stderr)
         return 'success', out
@@ -906,13 +944,78 @@ def destination_playlist(playlist, folder):
     return {**playlist, 'output_dir': str(folder), '_selection_key': 'destination:' + key}
 
 
+YOUTUBE_AUTH_BROWSERS = ('chrome', 'firefox', 'safari', 'brave', 'edge', 'chromium', 'opera', 'vivaldi', 'whale')
+YOUTUBE_AUTH_SETTING = 'youtube_sign_in_browser'
+
+
+def youtube_age_verification(error):
+    return bool(re.search(r'confirm your age|age[- ]restricted|age verification', error, re.I))
+
+
+def youtube_browser_retry(error, config=None):
+    if not (youtube_age_verification(error) or re.search(r'sign in|login required|bot check', error, re.I)):
+        return []
+    config = config_load() if config is None else config
+    browser = config.get(YOUTUBE_AUTH_SETTING)
+    if browser in YOUTUBE_AUTH_BROWSERS:
+        return ['--cookies-from-browser', browser]
+    return []
+
+
+def youtube_runtime_args(config=None):
+    config = config_load() if config is None else config
+    tools = config.get('tools', {})
+    for runtime_name in ('deno', 'node', 'bun', 'qjs'):
+        executable = tools.get(runtime_name) or shutil.which(runtime_name)
+        if not executable:
+            for folder in (Path('/opt/homebrew/bin'), Path('/usr/local/bin')):
+                path = folder / runtime_name
+                if path.is_file() and os.access(path, os.X_OK):
+                    executable = str(path)
+                    break
+        if executable:
+            name = 'quickjs' if runtime_name == 'qjs' else runtime_name
+            return ['--no-js-runtimes', '--js-runtimes', f'{name}:{executable}']
+    return []
+
+
+def youtube_error_detail(error, *, authenticated=False):
+    if youtube_age_verification(error):
+        guidance = ('Open the video in the browser selected in Tool Paths and complete YouTube’s age check, then retry.'
+                    if authenticated else
+                    'Choose your signed-in browser under Tool Paths → YouTube sign-in browser, then retry.')
+        return 'YouTube requires age verification. ' + guidance
+    if re.search(r'challenge|javascript|yt-dlp-ejs|po token|signature|nsig', error, re.I):
+        return ('YouTube challenge solving failed. Update yt-dlp with its EJS component and install Deno '
+                'or configure a supported JavaScript runtime in Tool Paths.')
+    if re.search(r'cookies?|sign in|login|keyring', error, re.I):
+        return 'YouTube sign-in failed. Check the selected browser session and cookie access in Tool Paths.'
+    if re.search(r'no formats|format.*not available|playable', error, re.I):
+        return 'YouTube did not offer a playable audio format.'
+    if match := re.search(r'HTTP Error\s+(\d{3})', error, re.I):
+        return f'YouTube returned HTTP {match[1]}.'
+    return 'YouTube could not provide this video. It may be unavailable, private or restricted.'
+
+
+def read_youtube_song_metadata(url, runner):
+    command = ['yt-dlp', '--ignore-config', '--no-warnings', '--no-playlist',
+               '--dump-single-json', '--skip-download', *youtube_runtime_args()]
+    options = dict(capture_output=True, text=True, timeout=90)
+    result = runner([*command, url], **options)
+    retry = youtube_browser_retry(result.stderr or '') if result.returncode else []
+    if retry:
+        # An authenticated page can expose song metadata even when YouTube
+        # offers no playable formats to yt-dlp.
+        result = runner([*command, *retry, '--ignore-no-formats-error', url], **options)
+    if result.returncode:
+        raise RuntimeError('Could not resolve song metadata. ' +
+                           youtube_error_detail(result.stderr or '', authenticated=bool(retry)))
+    return json.loads(result.stdout)
+
+
 def youtube_song_to_query(url):
     need_tools("yt-dlp")
-    cp = run_command(["yt-dlp", "--ignore-config", "--no-warnings", "--no-playlist",
-                         "--dump-single-json", "--skip-download", url], capture_output=True, text=True)
-    if cp.returncode:
-        raise RuntimeError("Could not read YouTube song metadata: " + cp.stderr[-350:])
-    item = json.loads(cp.stdout)
+    item = read_youtube_song_metadata(url, run_command)
     artist = item.get("artist") or item.get("creator") or ""
     track = item.get("track") or ""
     title = item.get("title") or ""
@@ -951,11 +1054,14 @@ def playlist_metadata(playlist, limit=None, runner=None, *, limit_from_end=False
     if extraction_limit is not None:
         cmd += ["--playlist-end", str(extraction_limit)]
     res = runner(cmd + [playlist["url"]], capture_output=True, text=True, timeout=180)
-    if res.returncode:
-        raise RuntimeError("Could not read playlist metadata: " + res.stderr.strip()[-350:])
-    data = json.loads(res.stdout)
-    entries = data.get("entries", [])
-    return [entry for entry in (entries[-tail:] if tail else entries) if isinstance(entry, dict)]
+    try:
+        data = json.loads(res.stdout)
+    except (TypeError, ValueError):
+        raise RuntimeError('Could not read playlist metadata. Check whether the playlist is accessible.') from None
+    if not isinstance(data.get('entries'), list):
+        raise RuntimeError('The source did not provide a readable playlist.')
+    entries = data['entries'][-tail:] if tail else data['entries'][:extraction_limit]
+    return [entry if isinstance(entry, dict) else {'title': '[Unavailable entry]'} for entry in entries]
 
 
 def playlist_track(entry, runner=None, *, enrich=True):
@@ -963,8 +1069,13 @@ def playlist_track(entry, runner=None, *, enrich=True):
     if entry.get('provider') == 'spotify':
         title, artists, seconds, available = spotify_source.track_metadata(entry)
         ident = str(entry.get('id') or '')
-        if not available or not re.fullmatch(r'[A-Za-z0-9]{22}', ident):
-            raise ValueError('Spotify entry has no usable track ID, artist or duration')
+        if not (title and artists):
+            raise ValueError('Spotify entry has no usable identifying information')
+        if not re.fullmatch(r'[A-Za-z0-9]{22}', ident):
+            if available:
+                raise ValueError('Spotify entry has no usable track ID')
+            return {'provider': 'spotify', 'id': '', 'uri': '', 'artist': ', '.join(artists),
+                    'artists': artists, 'title': title, 'seconds': seconds or 0}
         uri = f'https://open.spotify.com/track/{ident}'
         return {'provider': 'spotify', 'id': ident, 'uri': uri, 'media_id': 'spotify:' + ident,
                 'artist': ', '.join(artists), 'artists': artists, 'title': title, 'seconds': seconds}
@@ -982,17 +1093,13 @@ def playlist_track(entry, runner=None, *, enrich=True):
     needs_metadata = not ((data.get('artist') or data.get('artists')) and data.get('track') and data.get('duration'))
     if enrich and (needs_metadata or (ambiguous_credit and not data.get('artists'))):
         try:
-            res = runner(["yt-dlp", "--ignore-config", "--no-warnings", "--no-playlist",
-                          "--dump-single-json", "--skip-download", uri],
-                         capture_output=True, text=True, timeout=90)
-            if res.returncode:
-                raise RuntimeError("Could not resolve song metadata: " + res.stderr.strip()[-250:])
-            details = json.loads(res.stdout)
+            details = read_youtube_song_metadata(uri, runner)
             if not isinstance(details, dict):
                 raise ValueError('Unexpected song metadata format')
             data.update(details)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-            if needs_metadata:
+            if needs_metadata and not (' - ' in str(data.get('title') or '') or
+                                       (data.get('track') and (data.get('artist') or data.get('artists')))):
                 raise
             print('Could not enrich artist credits; retaining the complete provided credit: ' + str(exc)[-250:],
                   file=sys.stderr)
@@ -1031,7 +1138,7 @@ def playlist_track(entry, runner=None, *, enrich=True):
         artist = channel[:-8].strip()
     title = youtube_song_title(title)
     title = VIDEO_WORDS.sub(lambda m: m.group() if REMIX_LABEL.search(m.group()) else '', title).strip()
-    if not title or title.lower() in ("[deleted video]", "[private video]"):
+    if not title or title.lower() in ('[deleted video]', '[private video]', '[unavailable entry]', '[unavailable video]'):
         raise ValueError("Playlist entry is unavailable or has no song title")
     seconds = float(data.get("duration") or 0)
     if not math.isfinite(seconds) or seconds < 0:
@@ -1596,7 +1703,6 @@ RESULT = re.compile(r"^\[\s*(?P<secs>\d+)s/[^\]]*\]\s+(?P<path>.*?\.(?:flac|wave
 REPORT_NAME = "extended_mix_candidates.csv"
 MIN_EXTRA_SECONDS = 25
 MAX_EXTRA_SECONDS = 480
-MIN_EXTENDED_SECONDS = 180
 MAX_EXTENDED_SECONDS = 900
 # Each Sockseek CLI call is a fresh process, so a little cross-call pacing
 # helps protect against Soulseek server search-rate bans in long batches.
@@ -1786,8 +1892,10 @@ def library_duplicates(root, *, canceled=lambda: False, progress=lambda *_: None
                 exhaustive=exhaustive, duration_only=duration_only)
 
 
-def convert_library_flac(root, *, delete_sources=False):
-    """Convert FLAC and M4A, with optional deletion limited to verified FLAC originals."""
+def convert_library_mp3(root, *, delete_sources=False, legacy_formats=False):
+    """Convert compatible audio beside the original after verifying the staged MP3."""
+    from duplicate_scan import BASE_EXTENSIONS
+
     root = Path(root).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f'Library folder does not exist: {root}')
@@ -1798,10 +1906,27 @@ def convert_library_flac(root, *, delete_sources=False):
         occupied = {name.casefold() for name in filenames}
         for filename in sorted(filenames, key=str.casefold):
             source = Path(folder, filename)
-            if source.suffix.lower() not in ('.flac', '.m4a'):
+            suffix = source.suffix.lower()
+            if legacy_formats and suffix not in ('.flac', '.m4a'):
                 continue
+            if not source.is_file() or source.is_symlink():
+                continue
+            if not legacy_formats and suffix not in BASE_EXTENSIONS:
+                try:
+                    probe(source, timeout=5)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    continue
+            if suffix == '.mp3':
+                try:
+                    if probe(source)['codec'] == 'mp3':
+                        yield source, 'Skipped', 'Already native MP3.'
+                        continue
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                    yield source, 'Failed', str(exc)
+                    continue
             runtime.check_cancelled()
-            destination = source.with_suffix('.mp3')
+            destination = (source.with_name(source.stem + ' - converted.mp3') if suffix == '.mp3'
+                           else source.with_suffix('.mp3'))
             if destination.name.casefold() in occupied:
                 yield source, 'Skipped', 'An MP3 already exists beside this source.'
                 continue
@@ -1812,20 +1937,32 @@ def convert_library_flac(root, *, delete_sources=False):
                 remove_flac = delete_sources and source.suffix.lower() == '.flac'
                 source_identity = quality_identity(source)
                 analysis = analyze_audio(source)
-                metadata = analysis['metadata']
+                metadata = analysis.get('metadata') or {}
                 if analysis['status'] == 'FAIL' or analysis.get('upconversion') or not analysis.get('decoded_duration'):
                     raise ValueError(analysis.get('upconversion') or analysis['reason'])
-                if source.suffix.lower() == '.flac':
-                    if metadata['codec'] != 'flac':
-                        raise ValueError('This file does not contain FLAC audio.')
-                elif issue := validate_input(source, metadata, allow_vbr=True):
-                    raise ValueError(issue)
+                if metadata.get('codec') == 'mp3':
+                    yield source, 'Skipped', 'Already contains MP3 audio.'
+                    continue
+                shelf = analysis.get('spectral_ceiling') or {}
+                if (is_lossless_codec(metadata['codec']) and shelf.get('edge_hz', 99999) <= 17000
+                        and shelf.get('drop_db', 0) >= 39):
+                    yield source, 'Skipped', 'Lossless container has a persistent low shelf. Prior bitrate is unknown.'
+                    continue
+                if legacy_formats and suffix == '.flac' and metadata['codec'] != 'flac':
+                    raise ValueError('This file does not contain FLAC audio.')
+                original_tags = probe(source, include_tags=True).get('tags', {})
                 with tempfile.NamedTemporaryFile(suffix='.mp3', prefix='.dj-convert-',
                                                  dir=source.parent, delete=False) as temp:
                     pending = Path(temp.name)
                 try:
                     encoding = encode_mp3(source, pending)
-                    output = probe(pending)
+                    output = probe(pending, include_tags=True)
+                    output_tags = output.get('tags', {})
+                    for key in ('artist', 'title', 'album', 'track', 'comment', 'remixer', 'version'):
+                        if original_tags.get(key) and original_tags[key] != output_tags.get(key):
+                            raise ValueError(f'The converted MP3 could not retain its {key} tag.')
+                    if metadata.get('artwork_streams') and not output.get('artwork_streams'):
+                        raise ValueError('The converted MP3 could not retain artwork.')
                     if issue := validate_input(pending, output, allow_vbr=True):
                         raise ValueError(issue)
                     decoded = audio_quality.decode(pending, output)
@@ -1854,8 +1991,16 @@ def convert_library_flac(root, *, delete_sources=False):
                             raise ValueError('The source changed during conversion.')
                         if destination.is_symlink() or not os.path.samestat(encoded_stat, destination.stat()):
                             raise ValueError('The saved MP3 changed during conversion.')
-                        source.unlink()
-                        detail = f'FLAC deleted · {destination}'
+                        if legacy_formats:
+                            source.unlink()
+                        else:
+                            from duplicate_references import find_references
+
+                            references, warnings = find_references(source, root, config_load())
+                            if references or warnings:
+                                raise ValueError('The original may have DJ library references. Relink it before removal.')
+                            runtime.move_to_trash(source)
+                        detail = f'Original FLAC removed · {destination}'
                     except (OSError, ValueError) as exc:
                         detail = f'FLAC deletion skipped · {exc}'
                 yield source, 'Converted', detail
@@ -1865,6 +2010,12 @@ def convert_library_flac(root, *, delete_sources=False):
                 yield source, 'Failed', str(exc)
     for error in folder_errors:
         yield Path(error.filename or root), 'Failed', str(error)
+
+
+
+def convert_library_flac(root, *, delete_sources=False):
+    """Compatibility entry point for scripts using the former FLAC/M4A action."""
+    yield from convert_library_mp3(root, delete_sources=delete_sources, legacy_formats=True)
 
 
 def library_entries(path: Path | None = None, limit: int = 0):
@@ -2102,7 +2253,7 @@ def peer_failure_details(log_path, candidate):
 def run_peer_transfer(cmd, candidate, log_path, runner=None, *, cfg=None, progress=None):
     """Run one exact-share transfer, preserving attributed peer failures."""
     cfg = cfg if cfg is not None else config_load()
-    start = soulseek_setting(cfg, 'soulseek_start_timeout')
+    start = candidate_wait(candidate, soulseek_setting(cfg, 'soulseek_start_timeout'))
     inactive = soulseek_setting(cfg, 'soulseek_inactivity_timeout')
     username = candidate_username(candidate)
     custom_runner = runner is not None and runner is not run_command
@@ -2168,15 +2319,15 @@ def parse_results(output: str, query: str) -> list[Candidate]:
     return candidates
 
 
-def advertised_quality(cand):
+def advertised_quality(cand, *, allow_lower=False):
     if cand.extension.removeprefix('.') not in SOULSEEK_FORMATS.split(','):
         return 'Soulseek audio must be supported lossless, MP3 or AAC/ALAC M4A'
     if cand.extension == '.mp3' and cand.bitrate and not 8 <= cand.bitrate <= 325:
         return f'Reported MP3 bitrate {cand.bitrate} kbps is invalid'
     codec = str(cand.codec or '').casefold()
-    if (cand.bitrate and cand.bitrate < 320 and
+    if (cand.bitrate and cand.bitrate < (96 if allow_lower else 320) and
             (cand.extension == '.mp3' or (cand.extension == '.m4a' and codec == 'aac'))):
-        return f'Reported {cand.bitrate} kbps is below the 320 kbps Soulseek source minimum'
+        return f'Reported {cand.bitrate} kbps is below the {96 if allow_lower else 320} kbps Soulseek source minimum'
     rates = (*MP3_LOW_SAMPLE_RATES, *MP3_HIGH_SAMPLE_RATES) if cand.extension == '.mp3' else (44100, 48000)
     if cand.sample_rate and not (8000 <= cand.sample_rate <= 192000 if cand.extension == '.m4a'
                                  else cand.sample_rate in rates):
@@ -2193,16 +2344,22 @@ def soulseek_setting(cfg, key, *, allow_zero=False):
     return value
 
 
+def candidate_wait(candidate, maximum):
+    return min(maximum, SOULSEEK_READY_WAIT) if getattr(candidate, 'free_slot', None) is True else maximum
+
+
 def duration_match(expected, reported, original, proposed, *, require_extended, tolerance):
     if not reported or reported <= 0:
         return '', 0.86
     if require_extended:
-        if not MIN_EXTENDED_SECONDS <= reported <= MAX_EXTENDED_SECONDS:
+        if reported > MAX_EXTENDED_SECONDS:
             return 'Implausible extended-track duration', 0
+        labelled = bool(EXTENDED_LABEL.search(proposed))
+        minimum = 10 if labelled else MIN_EXTRA_SECONDS
         delta = reported - expected
-        if not MIN_EXTRA_SECONDS <= delta <= MAX_EXTRA_SECONDS:
-            return f'Extended duration difference {delta:+.1f}s outside {MIN_EXTRA_SECONDS}-{MAX_EXTRA_SECONDS}s', 0
-        return '', 1.0
+        if not minimum <= delta <= MAX_EXTRA_SECONDS:
+            return f'Extended duration difference {delta:+.1f}s outside {minimum}-{MAX_EXTRA_SECONDS}s', 0
+        return '', 1.0 if labelled else 0.92
     if not expected:
         return '', 1.0
     delta = reported - expected
@@ -2226,21 +2383,6 @@ def duration_match(expected, reported, original, proposed, *, require_extended, 
 def version_keys(labels, known):
     return {(kind.removesuffix('ed') if kind == 'remixed' else kind,
              frozenset(matching_credit_keys((name,), known=known))) for kind, name in labels}
-
-
-SOULSEEK_ORIGINAL_LABEL = re.compile(r'\boriginal\s+(?:mix|edit|version)\b', re.I)
-
-
-def soulseek_edition_issue(original, proposed, expected, seconds, tolerance):
-    has_extended = EXTENDED_LABEL.search(proposed)
-    if SOULSEEK_ORIGINAL_LABEL.search(original) and (has_extended or RADIO_LABEL.search(proposed)):
-        return 'Candidate is a different edit from the requested original mix'
-    if RADIO_LABEL.search(original) and not RADIO_LABEL.search(proposed) and expected and seconds:
-        if seconds - expected > tolerance:
-            return 'Longer candidate does not identify the requested short edit'
-    if not EXTENDED_LABEL.search(original) and has_extended and expected and seconds and seconds - expected >= 10:
-        return 'Candidate is a longer extended version of the requested track'
-    return ''
 
 
 def soulseek_match_credits(item):
@@ -2307,15 +2449,6 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3, c
         return 'Named remix, mix or edit identity differs from the reference', 0
     if {nrm(word) for word in _UNSAFE.findall(proposed)} != {nrm(word) for word in _UNSAFE.findall(original)}:
         return 'Candidate appears to be a different remix or edit', 0
-    if require_extended and not EXTENDED_LABEL.search(proposed):
-        return 'No explicit extended/12-inch/full-length version label', 0
-    release_variant = compare_release and release_form(proposed) and release_form(original) and not orig_versions
-    if not release_variant and not RADIO_LABEL.search(original) and RADIO_LABEL.search(proposed):
-        return 'Candidate is labeled as a radio or short edit', 0
-    if not require_extended and not release_variant:
-        issue = soulseek_edition_issue(original, proposed, item.get('seconds'), cand.seconds, tolerance)
-        if issue:
-            return issue, 0
     if not identity.artist_ok:
         if identity.reason != 'no primary artist evidence':
             return identity.reason, 0
@@ -2379,8 +2512,7 @@ def candidate_rank(candidate):
         format_rank = 3
     else:
         format_rank = 4
-    return (format_rank == 4, candidate.score < 0.95, candidate_backlogged(candidate),
-            format_rank, availability, queue,
+    return (candidate_backlogged(candidate), candidate.score < 0.95, format_rank, availability, queue,
             -candidate.score, -(candidate.upload_speed or 0), candidate.size or math.inf, candidate.remote_path)
 
 
@@ -2420,7 +2552,14 @@ def candidate_detail(candidate):
 
 
 def candidate_attempt_order(candidates):
-    candidates = list(candidates)
+    # Give other peers an opportunity before spending the budget on one peer's copies.
+    first, repeats = [], []
+    peers = set()
+    for candidate in candidates:
+        peer = candidate_username(candidate).casefold()
+        (repeats if peer in peers else first).append(candidate)
+        peers.add(peer)
+    candidates = first + repeats
     if any(candidate.extension == '.mp3' for candidate in candidates[:MAX_SOURCE_ATTEMPTS]):
         return candidates
     for index, candidate in enumerate(candidates[MAX_SOURCE_ATTEMPTS:], MAX_SOURCE_ATTEMPTS):
@@ -2456,11 +2595,10 @@ def confirm_downloaded_identity(item, candidate, path, *, compare_release=False)
             raise ValueError('Embedded metadata identifies a music-video version')
         if soulseek_content_rating(f'({label})')[1]:
             raise ValueError('Embedded version identifies a clean or censored edition')
-        _, tagged_versions = _title_parts(f'{core} ({label})', known)
-        if ((tagged_versions and version_keys(versions, known) != version_keys(tagged_versions, known))
-                or (versions and SOULSEEK_ORIGINAL_LABEL.search(label))
-                or (not compare_release and SOULSEEK_ORIGINAL_LABEL.search(original) and RADIO_LABEL.search(label))):
-            raise ValueError('Embedded version differs from the requested recording')
+        if label:
+            _, tagged_versions = _title_parts(f'Track ({label})', known)
+            if tagged_versions and version_keys(tagged_versions, known) != version_keys(versions, known):
+                raise ValueError('Embedded version identifies a different named mix')
     if nrm(title) in ('', 'unknown', 'unknown title', 'untitled track'):
         return embedded
     proposed, censored = soulseek_content_rating(source_title(credit_info({**item, 'title': title})))
@@ -2472,7 +2610,7 @@ def confirm_downloaded_identity(item, candidate, path, *, compare_release=False)
     return embedded
 
 
-def search_candidates(item, runner, *, require_extended, diagnostics=None, search_cache=None):
+def search_candidates(item, runner, *, require_extended, diagnostics=None, search_cache=None, allow_lower=False):
     runner = runner or run_command
     diagnostics = diagnostics if diagnostics is not None else []
     cache = search_cache if search_cache is not None else {}
@@ -2525,7 +2663,7 @@ def search_candidates(item, runner, *, require_extended, diagnostics=None, searc
                 version_rejected.add(key)
             if not issue:
                 matched.add(key)
-                quality = advertised_quality(candidate)
+                quality = advertised_quality(candidate, allow_lower=True) if allow_lower else advertised_quality(candidate)
                 if not quality:
                     quality_matched.add(key)
                 issue = quality or ('Peer excluded after confirmed transfer failure' if user_unavailable(candidate) else '')
@@ -2565,8 +2703,9 @@ def search_extended(item: dict, runner=None):
     return (candidates[0], "") if candidates else (None, reason)
 
 
-def search_normal_candidates(item, runner=None, *, diagnostics=None, search_cache=None):
-    return search_candidates(item, runner, require_extended=False, diagnostics=diagnostics, search_cache=search_cache)[0]
+def search_normal_candidates(item, runner=None, *, diagnostics=None, search_cache=None, allow_lower=False):
+    return search_candidates(item, runner, require_extended=False, diagnostics=diagnostics, search_cache=search_cache,
+                             allow_lower=allow_lower)[0]
 
 
 def youtube_source_for(item, runner=None):
@@ -2581,20 +2720,31 @@ def youtube_source_for(item, runner=None):
                 original = {}
         if original and not is_music_video(original.get('youtube_title') or original.get('title'),
                                            original.get('youtube_version')) and not is_music_video(original.get('title')):
-            return item
+            if original is item:
+                return item
+            wanted = soulseek_title(item)
+            offered = soulseek_title(original)
+            left = _title_parts(wanted, item.get('remixers') or ())
+            right = _title_parts(offered, original.get('remixers') or ())
+            if left == right and nrm(original.get('artist')) == nrm(item.get('artist')):
+                return {**item, 'youtube_title': original.get('youtube_title')}
     credits = credit_info(item)
     queries = [f'{artist} - {source_title(credits)}' for artist in artist_variants(item, limit=2)]
+    core, named = _title_parts(soulseek_title(item), item.get('remixers') or (), raw=True)
+    remixers = [name for _, name in named if name]
+    if remixers:
+        queries.append(f"{core} {' '.join(remixers)}")
     seen = set()
     matched = None
-    remaining = 5
+    remaining = 8 if remixers else 5
     for index, query in enumerate(queries):
         result = runner(['yt-dlp', '--ignore-config', '--no-warnings', '--flat-playlist',
-                         '--dump-single-json', '--skip-download', 'ytsearch5:' + query],
+                         '--dump-single-json', '--skip-download', *youtube_runtime_args(), 'ytsearch5:' + query],
                         capture_output=True, text=True, timeout=120)
         if result.returncode:
-            raise RuntimeError('YouTube fallback metadata search failed: ' + result.stderr[-250:])
+            continue
         # Reserve two metadata lookups for a second primary-artist query.
-        budget = min(3, remaining) if len(queries) > 1 and index == 0 else remaining
+        budget = min(3, remaining) if index < len(queries) - 1 else remaining
         assessed = 0
         for entry in json.loads(result.stdout).get('entries', [])[:5]:
             if not isinstance(entry, dict) or assessed >= budget:
@@ -2635,7 +2785,7 @@ def youtube_source_for(item, runner=None):
                     matched = source
         if matched is not None:
             return matched
-    raise RuntimeError('No matching YouTube audio version could be verified for Opus fallback')
+    raise RuntimeError('No matching YouTube audio version could be verified for fallback')
 
 
 def get_direct_link(item, candidate, runner=None):
@@ -2689,18 +2839,23 @@ def auto_upgrade(item: dict, candidate: Candidate, runner=None):
         confirm_downloaded_identity(item, candidate, source)
         analysis = sync.analyze_audio(source, policy='soulseek_candidate', expected_bytes=candidate.size,
                                       expected_duration=candidate.seconds)
+        try:
+            require_soulseek_quality(item, candidate, analysis)
+        except ConfirmedUpconversion as exc:
+            return 'FAKE_QUALITY_SKIPPED', str(exc), ''
+        except (AudioIntegrityFailure, SoulseekAudioRejected) as exc:
+            return 'BAD_QUALITY', str(exc), ''
         if analysis['status'] == 'FAIL':
             return 'BAD_QUALITY', analysis['reason'], ''
-        if analysis.get('upconversion'):
-            return 'FAKE_QUALITY_SKIPPED', analysis['upconversion'], ''
         if not analysis.get('decoded_duration'):
             return 'PROCESSING_FAILED', analysis['reason'], ''
         verify_soulseek_source(source, analysis)
         meta = {**analysis['metadata'], 'duration': analysis['decoded_duration']}
-        diff = meta["duration"] - float(item["seconds"])
-        if not (MIN_EXTENDED_SECONDS <= meta["duration"] <= MAX_EXTENDED_SECONDS and
-                MIN_EXTRA_SECONDS <= diff <= MAX_EXTRA_SECONDS):
-            return "DURATION_MISMATCH", "Decoded length didn't confirm a longer extended mix", ""
+        duration_issue, _ = duration_match(float(item['seconds']), meta['duration'], source_title(credit_info(item)),
+                                           candidate.matched_title or candidate.filename,
+                                           require_extended=True, tolerance=0)
+        if duration_issue:
+            return 'DURATION_MISMATCH', duration_issue, ''
         measurements = [analysis]
         outcome, converted = sync.handle_audio(source, cfg={**sync.config_load(), "keep_lossless_sources": True},
                                                 item_name="extended mix candidate", artist=item["artist"],
@@ -2761,16 +2916,20 @@ def extended_run(path: str | Path | None = None, *, auto=False, limit=0, runner=
             for share in candidate_attempt_order(candidates):
                 if user_unavailable(share):
                     continue
+                if share.size and share.size in rejected_soulseek_sizes(item):
+                    diagnostics.append(f'Skipped {share.remote_path}: {share.size} bytes matches rejected audio')
+                    continue
                 if attempts >= MAX_SOURCE_ATTEMPTS:
                     diagnostics.append(f'Attempt limit reached ({MAX_SOURCE_ATTEMPTS}); additional eligible shares remain')
                     break
                 attempts += 1
                 candidate = share
-                diagnostics.append(f'Attempt {attempts}: {candidate_detail(candidate)}, start timeout={start:g}s, '
+                diagnostics.append(f'Attempt {attempts}: {candidate_detail(candidate)}, '
+                                   f'start timeout={candidate_wait(candidate, start):g}s, '
                                    f'inactivity timeout={inactive:g}s')
                 status, why, backup = auto_upgrade(item, candidate, runner=runner)
                 diagnostics.append(f'{status}: {why}')
-                if status == "UPGRADED":
+                if status in ('UPGRADED', 'REVIEW'):
                     diagnostics.append('Selected ' + soulseek_selection_reason(candidate))
                     break
         elif candidate:
@@ -2805,6 +2964,9 @@ COLUMNS = ['playlist', 'type', 'track', 'status', 'details', 'local_file', 'spec
 
 def ensure_tables():
     with sync.db() as cx:
+        cx.execute('''CREATE TABLE IF NOT EXISTS overnight_manual_replacements (
+            path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL
+        )''')
         cx.execute('''CREATE TABLE IF NOT EXISTS extended_smart_checks (
             path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
             checked_at TEXT NOT NULL, playlist TEXT, artist TEXT, title TEXT,
@@ -2929,7 +3091,50 @@ class ConfirmedUpconversion(RuntimeError):
     pass
 
 
-def verify_soulseek_source(path, analysis):
+class SoulseekAudioRejected(RuntimeError):
+    """A complete Soulseek file did not meet the requested audio quality."""
+
+
+def soulseek_recording_key(item):
+    title, _ = soulseek_content_rating(source_title(credit_info(item)))
+    _, versions = _title_parts(title, item.get('remixers') or ())
+    return json.dumps((nrm(soulseek_query(item)), sorted((kind, nrm(name)) for kind, name in versions)))
+
+
+def rejected_soulseek_sizes(item):
+    with db() as cx:
+        rows = cx.execute("SELECT size, reason FROM rejected_audio_sizes WHERE recording=? "
+                          "AND reason NOT LIKE 'Audio has a sharp cutoff near %'", (soulseek_recording_key(item),))
+        return {row['size']: row['reason'] for row in rows}
+
+
+def remember_rejected_size(item, size, reason):
+    if not size:
+        return
+    with db() as cx:
+        cx.execute('INSERT OR REPLACE INTO rejected_audio_sizes VALUES (?, ?, ?)',
+                   (soulseek_recording_key(item), size, reason))
+
+
+def require_soulseek_quality(item, candidate, analysis):
+    """Remember intrinsic defects only after the transfer has completed."""
+    codes = set(analysis.get('codes', ()))
+    size = analysis.get('size_bytes') or (candidate.size if candidate else None)
+    if 'transfer_size' in codes:
+        raise AudioIntegrityFailure(analysis['reason'])
+    if analysis.get('upconversion'):
+        error = ConfirmedUpconversion(analysis['upconversion'])
+    elif analysis['status'] == 'FAIL' and codes & {'decode', 'truncation', 'probe'}:
+        error = AudioIntegrityFailure(analysis['reason'])
+    elif codes & {'format_policy', 'layout'}:
+        error = SoulseekAudioRejected(analysis['reason'])
+    else:
+        return
+    remember_rejected_size(item, size, str(error))
+    raise error
+
+
+def verify_soulseek_source(path, analysis, *, allow_lower=False):
     """Admit downloaded sources independently of share metadata and output encoding."""
     if analysis.get('decode_error'):
         raise AudioIntegrityFailure(analysis['reason'])
@@ -2941,9 +3146,9 @@ def verify_soulseek_source(path, analysis):
     # frame-padding variation around nominal 320; lower VBR averages do not qualify.
     bitrate = (meta.get('kbps', 0) if codec == 'mp3' and meta.get('container') != 'mp3'
                else float(measured_audio_bitrate(path)))
-    minimum = 319.9 if codec == 'mp3' else 320
+    minimum = 95.9 if allow_lower else 319.9 if codec == 'mp3' else 320
     if bitrate < minimum:
-        raise ValueError(f'{codec.upper()} source measures {bitrate:g} kbps, below the 320 kbps Soulseek source minimum')
+        raise ValueError(f'{codec.upper()} source measures {bitrate:g} kbps, below the {96 if allow_lower else 320} kbps Soulseek source minimum')
     return bitrate
 
 
@@ -3050,7 +3255,7 @@ def source_transfer_timing(log):
 
 
 def download_playlist_track(playlist, item, source, destination, *, candidate=None, existing=None, runner=None, progress=None,
-                            extended_candidate=True, provider='soulseek', review_replacement=False, consider=None):
+                            extended_candidate=True, provider='soulseek', review_replacement=False, consider=None, allow_lower=False):
     """Validate in staging, then publish atomically; never overwrite an untracked file."""
     cfg = config_load()
     destination = Path(destination)
@@ -3073,9 +3278,10 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
             if not maybe_youtube_video(source):
                 raise ValueError('Verified YouTube video URL required for Opus fallback')
             cmd = ['yt-dlp', '--ignore-config', '--no-playlist', '--no-warnings',
-                   '-f', 'bestaudio[acodec=opus]', '-o', str(stage / '%(title)s.%(ext)s'), source]
+                   '-f', 'bestaudio[acodec=opus]/bestaudio', *youtube_runtime_args(cfg),
+                   '-o', str(stage / '%(title)s.%(ext)s'), source]
         elif provider == 'soundcloud':
-            if not soundcloud.is_soundcloud_url(source):
+            if not soundcloud.is_soundcloud_track(source):
                 raise ValueError('Verified SoundCloud track URL required for fallback')
             cmd = ['yt-dlp', '--ignore-config', '--no-playlist', '--no-warnings',
                    '-f', SOUNDCLOUD_AUDIO_FORMAT, '-o', str(stage / '%(title)s.%(ext)s'), source]
@@ -3093,19 +3299,27 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
         else:
             template = 'download:DJ_SYNC_TRANSFER\t%(progress.status)s\t%(progress.elapsed)s\t%(progress.downloaded_bytes)s'
             cmd[1:1] = ['--newline', '--progress', '--progress-template', template]
-            with tempfile.TemporaryFile(mode='w+b') as log:
-                res = (runner or run_command)(cmd, timeout=900, stdout=log, stderr=subprocess.STDOUT)
-                log.seek(max(0, log.tell() - 65536))
-                tail = log.read().decode('utf-8', errors='replace')
+
+            def transfer(command):
+                with tempfile.TemporaryFile(mode='w+b') as log:
+                    result = (runner or run_command)(command, timeout=900, stdout=log, stderr=subprocess.STDOUT)
+                    log.seek(max(0, log.tell() - 65536))
+                    return result, log.read().decode('utf-8', errors='replace')
+
+            res, tail = transfer(cmd)
+            if provider == 'youtube' and res.returncode:
+                retry = youtube_browser_retry(tail, cfg)
+                if retry:
+                    res, tail = transfer([*cmd[:-1], *retry, cmd[-1]])
+                if res.returncode:
+                    raise RuntimeError(youtube_error_detail(tail, authenticated=bool(retry)))
             res.transfer_timing = source_transfer_timing(tail)
-            if res.returncode and tail.strip():
-                print(tail.strip()[-1000:], file=sys.stderr, flush=True)
         timing = download_timing(res, started_at, started)
         if res.returncode:
             if extracted:
                 raise RuntimeError(f'{provider.title()} fallback exited with code {res.returncode}')
             raise SockseekError(f'Sockseek download exited with code {res.returncode}', res.returncode)
-        extensions = OPUS_EXTS if provider == 'youtube' else SOUNDCLOUD_SOURCE_EXTS if extracted else AUDIO_EXTS
+        extensions = SOUNDCLOUD_SOURCE_EXTS if extracted else AUDIO_EXTS
         files = [p for p in stage.rglob('*') if p.is_file() and p.suffix.lower() in extensions]
         if candidate:
             files = [res.download_path] if hasattr(res, 'download_path') else [p for p in files if p.name == candidate.filename]
@@ -3115,16 +3329,27 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
         confirm_downloaded_identity(item, candidate, src)
         if progress:
             progress('VALIDATING', 'Transfer finished; checking the original audio and duration')
-        policy = 'opus' if provider == 'youtube' else 'source' if extracted else 'soulseek_candidate'
+        policy = 'source' if extracted else 'soulseek_candidate'
         analysis = analyze_audio(src, policy=policy,
                                  expected_bytes=candidate.size if candidate else None,
                                  expected_duration=candidate.seconds if candidate else item.get('seconds'))
+        if candidate and not extracted:
+            try:
+                require_soulseek_quality(item, candidate, analysis)
+            except (AudioIntegrityFailure, ConfirmedUpconversion, SoulseekAudioRejected) as exc:
+                record(source_ref=item['uri'], source_file=str(src), source_title=item['title'],
+                       status='FAKE_QUALITY_SKIPPED' if isinstance(exc, ConfirmedUpconversion) else 'BAD_QUALITY',
+                       reason=str(exc), **audit_quality(analysis))
+                raise
         if analysis['status'] == 'FAIL':
             record(source_ref=item['uri'], source_file=str(src), source_title=item['title'],
                    status='BAD_QUALITY', reason=analysis['reason'], **audit_quality(analysis))
             error = (AudioIntegrityFailure if set(analysis['codes']) & {'decode', 'truncation', 'probe', 'transfer_size'}
                      else RuntimeError)
             raise error(analysis['reason'])
+        if extracted and analysis.get('severity') == 'substantial' and any(
+                key.startswith('clip_') for key in analysis.get('codes', ())):
+            raise ValueError('Fallback recording contains severe clipping')
         if analysis.get('upconversion'):
             record(source_ref=item['uri'], source_file=str(src), source_title=item['title'],
                    status='FAKE_QUALITY_SKIPPED', reason=analysis['upconversion'], **audit_quality(analysis))
@@ -3132,7 +3357,10 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
         if not analysis.get('decoded_duration'):
             raise RuntimeError('Audio verification could not finish: ' + analysis['reason'])
         if not extracted:
-            verify_soulseek_source(src, analysis)
+            native_rate = (verify_soulseek_source(src, analysis, allow_lower=True) if allow_lower
+                           else verify_soulseek_source(src, analysis))
+            if allow_lower and native_rate is not None and native_rate < 319.9:
+                analysis.update(native_low_bitrate=native_rate, severity='substantial')
         md = {**analysis['metadata'], 'duration': analysis['decoded_duration']}
         if item.get('matched_platform') and abs(md['duration'] - item['seconds']) > 3:
             raise RuntimeError('Decoded audio duration differs from the approved platform match')
@@ -3167,6 +3395,10 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
             raise RuntimeError('Candidate did not complete audio verification')
         quality_status = event['status']
         quality_reason = event['reason']
+        if candidate and extended_candidate and not EXTENDED_LABEL.search(candidate.matched_title or candidate.filename):
+            quality_reason = 'Extended length inferred from duration. ' + quality_reason
+            if existing:
+                quality_status = 'REVIEW_SPECTRUM'
         if review_replacement:
             quality_reason = f'Manual YouTube replacement ({source}). ' + quality_reason
         audit = dict(source_ref=item['uri'], item_name=playlist['name'], source_artist=item['artist'],
@@ -3219,6 +3451,9 @@ def publish_prepared_download(converted, destination, audit, quality, *, extract
             verify_same_path_gain(destination, pending, quality)
             publish_review_replacement(destination, pending, existing['fingerprint'], audit)
         else:
+            if not existing:
+                from download_metadata import strip_imported_cues
+                strip_imported_cues(pending)
             publish_new_download(pending, destination)
             record(**audit)
     finally:
@@ -3228,9 +3463,11 @@ def publish_prepared_download(converted, destination, audit, quality, *, extract
         cx.execute('INSERT OR REPLACE INTO published_audio_quality VALUES (?, ?, ?)',
                    (str(destination), quality_identity(destination), json.dumps(quality)))
         cx.execute('DELETE FROM audio_review_queue WHERE destination=?', (str(destination),))
-    if audit.get('download_started_at'):
+    if EVENT_FILE is not None:
         provider = {'youtube_opus_q0': 'YouTube', 'soundcloud_best_q0': 'SoundCloud'}.get(audit['audio_source'], 'Soulseek')
+        encoding = quality['measurements'][-1].get('encoding') or {}
         emit_event('source', final_filename=destination.name, source=provider,
+                   **download_result_fields(destination, encoding),
                    **{key: audit[key] for key in DOWNLOAD_TIMING if key in audit})
     return destination, 'LAST_RESORT' if quality['last_resort'] else audit['status'], audit['spectrum_png'] or ''
 
@@ -3267,31 +3504,27 @@ def check_review_destination(path, expected):
 
 
 def publish_review_replacement(destination, pending, expected, audit):
-    backup = None
-    published = False
-    try:
-        with db() as cx:
-            cx.execute('BEGIN IMMEDIATE')
-            check_review_destination(destination, expected)
-            backup_dir = HOME / 'Music' / 'DJ Sync Backups' / 'YouTube Replacements'
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            backup = backup_dir / (slug(destination.stem) + '-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '.mp3')
-            shutil.copy2(destination, backup)
-            record(connection=cx, **audit)
-            cx.execute('UPDATE playlist_selections SET fingerprint=?, selection=?, checked_at=? '
-                       'WHERE output_file=? AND fingerprint=?',
-                       (fingerprint(pending), 'normal', dt.datetime.now(dt.timezone.utc).isoformat(),
-                        str(destination), expected))
-            check_review_destination(destination, expected)
-            runtime.check_cancelled()
-            pending.replace(destination)
-            published = True
-    except BaseException:
-        if published:
-            shutil.copy2(backup, pending)
-            pending.replace(destination)
-        raise
-    print('Original backed up:', backup, flush=True)
+    with tempfile.TemporaryDirectory(prefix='.dj-replacement-', dir=destination.parent) as folder:
+        backup = Path(folder) / 'original.mp3'
+        published = False
+        try:
+            with db() as cx:
+                cx.execute('BEGIN IMMEDIATE')
+                check_review_destination(destination, expected)
+                shutil.copy2(destination, backup)
+                record(connection=cx, **audit)
+                cx.execute('UPDATE playlist_selections SET fingerprint=?, selection=?, checked_at=? '
+                           'WHERE output_file=? AND fingerprint=?',
+                           (fingerprint(pending), 'normal', dt.datetime.now(dt.timezone.utc).isoformat(),
+                            str(destination), expected))
+                check_review_destination(destination, expected)
+                runtime.check_cancelled()
+                pending.replace(destination)
+                published = True
+        except BaseException:
+            if published:
+                backup.replace(destination)
+            raise
 
 
 def replace_review_with_youtube(track):
@@ -3371,6 +3604,13 @@ def recover_review_candidate(destination, item, extended):
         measurements.insert(0, analyze_audio(source, policy='source' if extracted else 'soulseek_candidate'))
     if not extracted:
         try:
+            require_soulseek_quality(item, None, measurements[0])
+            if len(measurements) > 1:
+                require_soulseek_quality(item, None, {**measurements[1], 'size_bytes': None})
+        except (AudioIntegrityFailure, ConfirmedUpconversion, SoulseekAudioRejected):
+            return None
+    if not extracted:
+        try:
             verify_soulseek_source(source, measurements[0])
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             return None
@@ -3396,7 +3636,7 @@ def remember_rejected_share(key, size, reason):
 
 
 def download_soulseek_candidates(playlist, item, destination, candidates, diagnostics, *,
-                                 extended_candidate, existing, progress, attempted):
+                                 extended_candidate, existing, progress, attempted, defer=None):
     attempts = failures = 0
     cfg = config_load()
     start = soulseek_setting(cfg, 'soulseek_start_timeout')
@@ -3445,6 +3685,10 @@ def download_soulseek_candidates(playlist, item, destination, candidates, diagno
                 continue
             size = candidate.size
             if size:
+                rejected = rejected_soulseek_sizes(item).get(size)
+                if rejected:
+                    diagnostics.append(f'Skipped {candidate.remote_path}: {size} bytes matches rejected audio. {rejected}')
+                    continue
                 with db() as cx:
                     old = cx.execute("""SELECT reason FROM rejected_audio_shares
                                         WHERE peer=? AND share=? AND size=? AND retry_after>?""",
@@ -3459,12 +3703,14 @@ def download_soulseek_candidates(playlist, item, destination, candidates, diagno
                 break
             attempts += 1
             attempted.add(key)
-            diagnostics.append(f'Attempt {attempts}: {candidate_detail(candidate)}, start timeout={start:g}s, '
+            diagnostics.append(f'Attempt {attempts}: {candidate_detail(candidate)}, '
+                               f'start timeout={candidate_wait(candidate, start):g}s, '
                                f'inactivity timeout={inactive:g}s')
             try:
                 result = download_playlist_track(playlist, item, get_direct_link(item, candidate), destination,
                                                  candidate=candidate, extended_candidate=extended_candidate,
-                                                 existing=existing, progress=progress, consider=consider)
+                                                 existing=existing, progress=progress, consider=consider,
+                                                 **({'allow_lower': True} if defer is not None else {}))
             except ConfirmedUpconversion as exc:
                 remember_rejected_share(key, size, str(exc))
                 diagnostics.append('Skipped — Confirmed fake-quality transcode: ' + str(exc))
@@ -3490,6 +3736,9 @@ def download_soulseek_candidates(playlist, item, destination, candidates, diagno
                 return result, candidate, ''
         if best:
             saved, audit, quality, extracted, selected = best
+            if defer is not None and quality['rank'] >= 2:
+                defer(saved, audit, quality, extracted, selected)
+                return None, None, 'Soulseek found only lower-quality audio'
             result = publish_prepared_download(saved, Path(audit['output_file']), audit, quality,
                                                extracted=extracted, existing=existing, progress=progress,
                                                custom=bool(playlist.get('_custom_destination')))
@@ -3519,11 +3768,25 @@ def download_with_fallback(playlist, item, destination, *, existing=None, progre
         search_cache = {}
     if progress:
         progress('SEARCHING', 'Searching Soulseek for the requested version')
+    last_resort = None
+    staging = ExitStack()
+
+    def remember_lower(path, audit, quality, extracted, candidate):
+        nonlocal last_resort
+        if last_resort and last_resort[2]['rank'] <= quality['rank']:
+            return
+        DATA.mkdir(parents=True, exist_ok=True)
+        folder = Path(staging.enter_context(tempfile.TemporaryDirectory(prefix='fallback-', dir=DATA)))
+        saved = folder / 'candidate.mp3'
+        shutil.copy2(path, saved)
+        last_resort = saved, audit, quality, extracted, candidate
+
     try:
         targets = (preferred, item) if preferred else (item,)
         for target in targets:
             try:
-                candidates = search_normal_candidates(target, diagnostics=diagnostics, search_cache=search_cache)
+                candidates = search_normal_candidates(target, diagnostics=diagnostics, search_cache=search_cache,
+                                                      allow_lower=True)
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                 diagnostics.append(f'Soulseek search failed: {exc}')
                 if isinstance(exc, SockseekError) and exc.fatal:
@@ -3535,7 +3798,8 @@ def download_with_fallback(playlist, item, destination, *, existing=None, progre
                               -tolerance <= candidate.seconds - preferred['seconds'] <= 3]
             result, candidate, outcome = download_soulseek_candidates(
                 playlist, target, destination, candidates, diagnostics,
-                extended_candidate=False, existing=existing, progress=progress, attempted=attempted)
+                extended_candidate=False, existing=existing, progress=progress, attempted=attempted,
+                defer=remember_lower)
             if result:
                 return (*result, publication.get(result[1], 'Downloaded') + '; query: ' + candidate.query)
             if target is preferred and preferred['matched_platform'] == 'youtube':
@@ -3551,7 +3815,8 @@ def download_with_fallback(playlist, item, destination, *, existing=None, progre
         outcome = outcome or (diagnostics[-1] if diagnostics else 'No Soulseek search results')
         from_soundcloud = item.get('provider') == 'soundcloud'
         provider = 'soundcloud' if from_soundcloud else 'youtube'
-        fallback_label = 'SoundCloud best available audio' if from_soundcloud else 'YouTube Opus converted within the source bitrate'
+        fallback_label = ('SoundCloud best available audio' if from_soundcloud else
+                          'YouTube best available audio within the source bitrate')
         if progress:
             progress(provider.upper(), f'{outcome}. Trying {fallback_label}')
         try:
@@ -3561,11 +3826,34 @@ def download_with_fallback(playlist, item, destination, *, existing=None, progre
                                              provider=provider, existing=existing, progress=progress)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             diagnostics.append(f'{fallback_label} failed: {exc}')
+            if last_resort:
+                saved, audit, quality, extracted, selected = last_resort
+                result = publish_prepared_download(saved, Path(audit['output_file']), audit, quality,
+                                                   extracted=extracted, existing=existing, progress=progress,
+                                                   custom=bool(playlist.get('_custom_destination')))
+                return (*result, 'Soulseek last resort; query: ' + selected.query)
             raise RuntimeError(f'No acceptable source: {outcome} | {fallback_label} failed: {exc}') from exc
         diagnostics.append(f'{fallback_label} selected ({result[1]})')
         return (*result, f'{fallback_label}; ' + publication.get(result[1], 'Downloaded'))
     finally:
+        staging.close()
         record_soulseek_report(playlist, item, 'SOULSEEK_REQUESTED', diagnostics)
+
+
+def download_result_fields(path, encoding=None):
+    fields = {'file_type': Path(path).suffix[1:].upper()}
+    try:
+        meta = probe(path)
+        fields.update(kbps=meta.get('kbps'), duration=meta.get('duration'))
+        if encoding is None:
+            quality = published_audio_quality(path) or {}
+            measurements = quality.get('measurements') or []
+            encoding = measurements[-1].get('encoding') if measurements else None
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        pass
+    if encoding and encoding.get('mode') == 'lossy source':
+        fields['source_kbps'] = encoding.get('source_kbps')
+    return fields
 
 
 class PlaylistTracker:
@@ -3587,7 +3875,7 @@ class PlaylistTracker:
         self.render(queue=True)
 
     def update(self, index, state, detail='', *, label=None, **fields):
-        if state not in self.FINISHED and state not in ('FAILED', 'STOPPED'):
+        if state not in self.FINISHED and state not in ('FAILED', 'STOPPED', 'UNAVAILABLE'):
             runtime.check_cancelled()
         self.current = index
         if label:
@@ -3603,9 +3891,10 @@ class PlaylistTracker:
         failed = self.states.count('FAILED')
         pending = self.states.count('PENDING')
         stopped = self.states.count('STOPPED')
-        active = len(self.states) - completed - failed - pending - stopped
+        unavailable = self.states.count('UNAVAILABLE')
+        active = len(self.states) - completed - failed - pending - stopped - unavailable
         emit_event('progress', completed=completed, active=active, pending=pending, failed=failed,
-                   stopped=stopped, total=len(self.states))
+                   stopped=stopped, unavailable=unavailable, total=len(self.states))
         print(f'TRACKER | {completed}/{len(self.states)} completed/kept | {active} active | '
               f'{pending} pending | {failed} failed | {stopped} stopped', flush=True)
         if queue:
@@ -3783,11 +4072,21 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                            'EXISTING' if cached else 'FALLBACK' if normal and not from_soundcloud else 'COMPLETED',
                            (report_reason or path.name) if quality in ('REVIEW_SPECTRUM', 'LAST_RESORT') else path.name,
                            track_elapsed_seconds=track_elapsed,
+                           **(download_result_fields(path) if EVENT_FILE is not None else {}),
                            **({'replacement': replacement} if replacement else {}))
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             failures += 1
-            tracker.update(number - 1, 'FAILED', str(exc))
-            print('TRACK FAILED:', exc, file=sys.stderr)
+            state = 'FAILED' if item else 'UNAVAILABLE'
+            if state == 'UNAVAILABLE' and len(entries) > 1:
+                failures -= 1
+            query = item and (' - '.join(filter(None, (item.get('artist'), item.get('title')))))
+            tracker.update(number - 1, state, str(exc), retry_query=query or entry.get('webpage_url') or '',
+                           retry_folder=str(Path(playlist.get('output_dir') or
+                                                 Path(config_load()['output_dir']) / slug(playlist['name']))))
+            rows.append({'playlist': playlist['name'], 'type': 'selection',
+                         'track': item['title'] if item else entry.get('title') or f'Track {number}',
+                         'status': state, 'details': str(exc)})
+            print('TRACK ' + state + ':', exc, file=sys.stderr)
             uri = item['uri'] if item else str(entry.get('url') or entry.get('id') or '')
             failure_event(uri, playlist['name'], item['artist'] if item else '',
                           item['title'] if item else str(entry.get('title') or ''), str(exc),
@@ -4116,7 +4415,6 @@ def print_summary(rows, exit_codes, report_path):
         section('EXTENDED VERSIONS SELECTED AND DOWNLOADED', upgrades)
     print('\nFull CSV:', report_path)
     print('Spectrograms: open Audio Quality to render one on demand.')
-    print('Original backups:', sync.HOME / 'Music' / 'DJ Sync Backups' / 'Extended Mixes')
     print('NOTE: Spectrum analysis can flag cuts; it cannot prove a source is authentic.')
     print('NOTE: Reanalyze BPM/beatgrid/cues in DJ software after extended upgrades.')
     return len(failures) + len(flagged_audio) + len(other_extended) + len(unconfirmed)

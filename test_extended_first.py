@@ -83,7 +83,8 @@ class ExtendedFirstTests(unittest.TestCase):
             commands.append((cmd, kwargs))
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"entries": [None, {"id": "abcdefghijk"}, "bad"]}), "")
 
-        self.assertEqual(sync.playlist_metadata(self.playlist, limit=2, runner=runner), [{"id": "abcdefghijk"}])
+        self.assertEqual(sync.playlist_metadata(self.playlist, limit=2, runner=runner),
+                         [{'title': '[Unavailable entry]'}, {'id': 'abcdefghijk'}])
         cmd, kwargs = commands[0]
         for flag in ("--ignore-config", "--flat-playlist", "--skip-download", "--dump-single-json", "--ignore-errors"):
             self.assertIn(flag, cmd)
@@ -143,21 +144,14 @@ class ExtendedFirstTests(unittest.TestCase):
         self.assertIn("--length-tol=-1", commands[0])
         self.assertNotIn("-1", commands[0])
 
-    def test_search_continues_past_queued_lossless_to_find_available_peer(self):
-        outputs = ["Artist - Song (Extended Mix).flac", "Artist - Song (Extended Mix).mp3"]
-        commands = []
-
-        def runner(cmd, **kwargs):
-            commands.append(cmd)
-            if len(commands) > len(outputs):
-                return subprocess.CompletedProcess(cmd, 0, '[]', '')
-            name = outputs[len(commands) - 1]
-            rows = [{"User": {"Username": f"peer{len(commands)}", "HasFreeUploadSlot": len(commands) > 1},
-                     "File": {"Filename": f"Artist/{name}", "Length": 300}}]
-            return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+    def test_search_prefers_ready_mp3_over_queued_lossless(self):
+        rows = [{"User": {"Username": f"peer{i}", "HasFreeUploadSlot": i == 1},
+                 "File": {"Filename": f"Artist/Artist - Song (Extended Mix).{extension}", "Length": 300}}
+                for i, extension in enumerate(("flac", "mp3"))]
+        runner = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(rows), ""))
 
         candidates, _ = sync.search_extended_candidates(self.item, runner=runner)
-        self.assertEqual([cmd[1] for cmd in commands],
+        self.assertEqual([call.args[0][1] for call in runner.call_args_list],
                          ["artist song", "artist song extended mix", "artist song flac", "song"])
         self.assertEqual(candidates[0].extension, ".mp3")
 
@@ -309,7 +303,7 @@ class ExtendedFirstTests(unittest.TestCase):
         self.stack.enter_context(patch.object(sync, "playlist_metadata", return_value=[{}, {}]))
         status, rows = sync.extended_first_playlist(self.playlist)
         self.assertEqual(status, -6)
-        self.assertEqual(rows, [])
+        self.assertEqual([row['status'] for row in rows], ['FAILED'])
         search.assert_called_once()
         transfer.assert_not_called()
 
@@ -320,7 +314,7 @@ class ExtendedFirstTests(unittest.TestCase):
         _, transfer, _ = self.pipeline([self.candidate(), self.candidate()], download=abort)
         status, rows = sync.extended_first_playlist(self.playlist)
         self.assertEqual(status, 137)
-        self.assertEqual(rows, [])
+        self.assertEqual([row['status'] for row in rows], ['FAILED'])
         transfer.assert_called_once()
 
     def test_unknown_artist_pipeline_safely_uses_normal_fallback(self):

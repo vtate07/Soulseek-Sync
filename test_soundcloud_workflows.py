@@ -395,9 +395,9 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         transfer.assert_called_once()
         self.assertEqual(transfer.call_args.args[1]["title"], item["title"])
 
-    def test_three_normal_shares_then_exact_original_soundcloud_url_never_youtube(self):
+    def test_bounded_shares_then_exact_original_soundcloud_url(self):
         candidates = [sync.Candidate(200, f"peer{i}/Artist - Song.mp3", "Artist - Song.mp3",
-                                     ".mp3", "offline query") for i in range(5)]
+                                     ".mp3", "offline query") for i in range(sync.MAX_SOURCE_ATTEMPTS + 1)]
         normal = self.mock("search_normal_candidates", return_value=candidates)
         self.mock("user_unavailable", return_value=False)
         self.mock("get_direct_link", side_effect=lambda item, candidate: "slsk://" + candidate.remote_path)
@@ -416,8 +416,8 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         progress = Mock()
         result = sync.download_with_fallback(self.playlist, self.item, destination, progress=progress)
         self.assertEqual(result[0], destination)
-        self.assertEqual(len(calls), 4)
-        self.assertTrue(all(not call[2].get("extended_candidate", True) for call in calls[:3]))
+        self.assertEqual(len(calls), sync.MAX_SOURCE_ATTEMPTS + 1)
+        self.assertTrue(all(not call[2].get("extended_candidate", True) for call in calls[:-1]))
         self.assertEqual(calls[-1][1], self.original_url)
         self.assertEqual(calls[-1][2]["provider"], "soundcloud")
         self.assertTrue(any(c.args[0] == "SOUNDCLOUD" for c in progress.call_args_list))
@@ -447,9 +447,9 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         self.mock('search_extended_candidates', side_effect=AssertionError('No extended discovery'))
         transfer = self.mock('download_with_fallback', side_effect=self.fake_pipeline_download)
         code, rows = sync.extended_first_playlist(sync.destination_playlist(self.playlist, self.target_b))
-        self.assertEqual(code, 1)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]['status'], 'SOURCE_DOWNLOADED')
+        self.assertEqual(code, 0)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([row['status'] for row in rows], ['UNAVAILABLE', 'SOURCE_DOWNLOADED'])
         transfer.assert_called_once()
         with sync.db() as cx:
             failure = cx.execute("SELECT media_id FROM events WHERE status='DOWNLOAD_FAILED'").fetchone()

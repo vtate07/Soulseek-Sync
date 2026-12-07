@@ -140,13 +140,15 @@ def clean_title(text: str) -> str:
 def _version_suffix(text):
     """Read a suffix once it has been delimited from the song title."""
     text = text.strip()
-    if _GENERIC_VERSION.fullmatch(text) or _PROMO.fullmatch(text):
+    if text.casefold() == 'radio' or _GENERIC_VERSION.fullmatch(text) or _PROMO.fullmatch(text):
         return '', ''
     clean = clean_title(text)
     match = _NAMED_VERSION.fullmatch(clean)
     if match:
         name, kind, by = match.groups()
-        return normalize(kind), (by or name or '').strip()
+        credit = by or name or ''
+        credit = re.sub(r'^(?:extended|radio)\s+|\s+(?:extended|radio)$', '', credit, flags=re.I)
+        return normalize(kind), credit.strip()
     match = _NAMED_MIX.fullmatch(text)
     if match:
         # Peel the generic modifier from the credit, e.g. Jaxx Radio Mix.
@@ -227,7 +229,8 @@ def _title_parts(title, remixers=(), *, raw=False):
         break
     # For unbracketed named remixes, only remove a name already known from credits.
     for name in sorted(remixers, key=lambda value: (len(value), value), reverse=True):
-        match = re.search(r'\s+' + re.escape(name) + r'\s+(remix|rework|bootleg|vip|dub)\s*$', core, re.I)
+        match = re.search(r'\s+(?:(?:extended|radio)\s+)?' + re.escape(name)
+                          + r'\s+(?:(?:extended|radio)\s+)?(remix|rework|bootleg|vip|dub)\s*$', core, re.I)
         if match:
             versions.add((match[1].lower(), name))
             core = core[:match.start()]

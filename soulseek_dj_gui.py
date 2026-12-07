@@ -1,6 +1,5 @@
 """Small Tk frontend for the existing CLI; importing this module needs no display."""
 import json
-from datetime import datetime
 import os
 from pathlib import Path
 import queue
@@ -11,11 +10,12 @@ import tempfile
 import threading
 
 import quality_scan_gui
+from quality_display import bitrate_label, duration_label
 
 
 TOOLS = ("sockseek", "ffmpeg", "ffprobe", "yt-dlp")
 PLAYLIST_FOLDER_SETTING = 'last_custom_playlist_folder'
-TERMINAL = {"COMPLETED", "EXISTING", "FALLBACK", "REVIEW", "LAST_RESORT", "FAILED", "STOPPED"}
+TERMINAL = {"COMPLETED", "EXISTING", "FALLBACK", "REVIEW", "LAST_RESORT", "FAILED", "STOPPED", "UNAVAILABLE"}
 STATE_LABELS = {'METADATA': 'Reading metadata', 'CHECKING': 'Checking', 'SEARCHING': 'Searching',
                 'DOWNLOADING': 'Downloading', 'VALIDATING': 'Validating', 'ANALYZING': 'Analyzing',
                 'SAVING': 'Saving', 'RETRYING': 'Failed — trying another candidate',
@@ -24,7 +24,7 @@ STATE_LABELS = {'METADATA': 'Reading metadata', 'CHECKING': 'Checking', 'SEARCHI
                 'SOUNDCLOUD': 'SoundCloud fallback',
                 'COMPLETED': 'Downloaded — Passed', 'EXISTING': 'Already downloaded', 'FALLBACK': 'Downloaded — Passed',
                 'REVIEW': 'Downloaded — Review suggested', 'LAST_RESORT': 'Downloaded — Last resort, upgrade prioritized',
-                'FAILED': 'Failed — no usable candidate', 'STOPPED': 'Stopped', 'PENDING': 'Waiting'}
+                'UNAVAILABLE': 'Unavailable / skipped', 'FAILED': 'Failed — no usable candidate', 'STOPPED': 'Stopped', 'PENDING': 'Waiting'}
 
 
 def add_playlist(cfg, name, url, validate):
@@ -119,7 +119,11 @@ class JobModel:
         derived = {"completed": sum(s in {"COMPLETED", "EXISTING", 'FALLBACK'} for s in states),
                    "active": sum(s not in TERMINAL | {"PENDING"} for s in states),
                    "pending": states.count("PENDING"), "review": states.count("REVIEW") + states.count("LAST_RESORT"),
-                   "failed": states.count("FAILED")}
+                   "failed": states.count("FAILED"), "unavailable": states.count("UNAVAILABLE"),
+                   "already present": states.count("EXISTING"),
+                   "fallback sources": sum(t.get('source') in ('YouTube', 'SoundCloud') and
+                                           t.get('state') in TERMINAL - {'FAILED', 'STOPPED', 'UNAVAILABLE', 'EXISTING'}
+                                           for t in self.tracks.values())}
         for key in ("completed", "active", "pending", "failed"):
             if key in self.progress:
                 derived[key] = self.progress[key]
@@ -401,10 +405,12 @@ class Application:
         ttk.Label(frame, textvariable=self.status, wraplength=850).grid(row=6, column=0, columnspan=3, sticky="w")
         table = ttk.Frame(frame)
         table.grid(row=7, column=0, columnspan=3, sticky="nsew", pady=8)
-        self.tree = ttk.Treeview(table, columns=("song", "state", "source", "details", "timing"),
+        self.tree = ttk.Treeview(table, columns=("song", "source", "type", "bitrate", "length", "status"),
                                  show="headings", selectmode="browse")
         self.tree.bind('<<TreeviewSelect>>', self._update_replace_button)
-        for name, width in (("song", 210), ("state", 210), ("source", 80), ("details", 205), ("timing", 260)):
+        self.tree.tag_configure("not_downloaded", foreground="#dc8f65")
+        for name, width in (("song", 230), ("source", 92), ("type", 55), ("bitrate", 102),
+                            ("length", 61), ("status", 310)):
             self.tree.heading(name, text=name.title())
             self.tree.column(name, width=width, minwidth=60)
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
@@ -419,23 +425,20 @@ class Application:
         table_actions.grid(row=8, column=0, columnspan=3, sticky="w")
         self.replace_button = ttk.Button(table_actions, text="Replace with YouTube", command=self.replace_review)
         self.replace_button.pack(side="left", padx=(0, 10))
+        ttk.Button(table_actions, text='Review / Retry missed', command=self.review_missed).pack(side='left', padx=(0, 8))
         self.show_details = tk.BooleanVar(value=False)
         ttk.Checkbutton(table_actions, text="Details (last 2000 lines)", variable=self.show_details,
                         command=self.toggle_details).pack(side="left")
-        duplicates = ttk.Button(table_actions, text='Check Library Duplicates', command=self.check_library_duplicates)
-        duplicates.pack(side='left', padx=(10, 0))
-        self.controls.append(duplicates)
         artwork = ttk.Menubutton(table_actions, text='Library Cleanup & Artwork')
         library_menu = tk.Menu(artwork, tearoff=False)
         library_menu.add_command(label='Artwork Review', command=self.artwork_review)
         library_menu.add_command(label='Standardize Filenames', command=self.standardize_filenames)
         library_menu.add_command(label='Check Playlist Downloads', command=self.check_playlist_downloads)
+        library_menu.add_command(label='Check Library Duplicates', command=self.check_library_duplicates)
+        library_menu.add_command(label='Convert audio to MP3', command=self.convert_all_flac)
         artwork.configure(menu=library_menu)
         artwork.pack(side='left', padx=(10, 0))
         self.controls.append(artwork)
-        convert = ttk.Button(table_actions, text='Convert FLAC and M4A to MP3', command=self.convert_all_flac)
-        convert.pack(side='left', padx=(10, 0))
-        self.controls.append(convert)
         self.log = tk.Text(frame, height=9, state="disabled", wrap="word")
         self._refresh_playlists()
         self._states()
@@ -691,15 +694,15 @@ class Application:
             return
         tk, ttk = self.tk, self.ttk
         window = self.flac_window = tk.Toplevel(self.root)
-        window.title('Convert FLAC and M4A to MP3')
+        window.title('Convert audio to MP3')
         window.geometry('900x480')
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill='both', expand=True)
         ttk.Label(frame, text=folder, wraplength=850).pack(anchor='w')
-        ttk.Label(frame, text='Saves verified MP3s beside FLAC and M4A sources. Lossy sources keep their bitrate limit.',
+        ttk.Label(frame, text='Converts compatible FFmpeg audio to MP3 beside the source, preserving the measured bitrate limit.',
                   wraplength=850).pack(anchor='w', pady=4)
         delete_sources = tk.BooleanVar(value=False)
-        delete_option = ttk.Checkbutton(frame, text='Permanently delete each FLAC after successful conversion',
+        delete_option = ttk.Checkbutton(frame, text='Move each verified FLAC original to Trash after conversion',
                                         variable=delete_sources)
         delete_option.pack(anchor='w', pady=(0, 4))
         status = tk.StringVar(value='Ready to convert.')
@@ -725,7 +728,7 @@ class Application:
             try:
                 with self.runtime.use_tools(self.engine.config_load().get('tools', {})), \
                         self.runtime.use_cancellation(canceled.is_set):
-                    for row in self.engine.convert_library_flac(folder, delete_sources=remove_originals):
+                    for row in self.engine.convert_library_mp3(folder, delete_sources=remove_originals):
                         results.put(('row', row))
                 results.put(('done', 'Stopped' if canceled.is_set() else 'Finished'))
             except KeyboardInterrupt:
@@ -744,21 +747,24 @@ class Application:
                     if sum(counts.values()):
                         status.set(f'{value} · {summary}')
                     else:
-                        status.set('No FLAC files found.' if value == 'Finished' else value)
+                        status.set('No compatible audio files found.' if value == 'Finished' else value)
                     stop.configure(text='Close', command=window.destroy)
                     return
                 path, state, detail = value
                 counts[state] += 1
                 tree.insert('', 'end', values=(str(path), state, detail))
             if sum(counts.values()):
-                status.set(f'Processed {sum(counts.values())} FLAC entries…')
+                status.set(f'Processed {sum(counts.values())} audio entries…')
             window.after(100, poll)
 
         def start():
             remove_originals = delete_sources.get()
+            if remove_originals and not self.messagebox.askyesno('Confirm conversion',
+                    'Move verified FLAC originals to Trash after saving their MP3 copies?', parent=window):
+                return
             delete_option.configure(state='disabled')
             stop.configure(text='Stop', command=canceled.set)
-            status.set('Finding FLAC files…')
+            status.set('Finding audio files…')
             # Allow cancellation to clean up the partial MP3 even if the app closes.
             threading.Thread(target=convert, args=(remove_originals,), daemon=False).start()
             window.after(100, poll)
@@ -827,7 +833,7 @@ class Application:
         if tools:
             variables = {}
             cfg = self.engine.config_load()
-            for row, name in enumerate((*TOOLS, 'fpcalc')):
+            for row, name in enumerate((*TOOLS, 'fpcalc', 'deno')):
                 value = tk.StringVar(value=cfg.get("tools", {}).get(name, ""))
                 variables[name] = value
                 ttk.Label(body, text=name).grid(row=row, column=0, sticky="w")
@@ -837,6 +843,16 @@ class Application:
                     if path:
                         value.set(path)
                 ttk.Button(body, text="Browse", command=browse).grid(row=row, column=2)
+            browser_setting = self.engine.YOUTUBE_AUTH_SETTING
+            browsers = self.engine.YOUTUBE_AUTH_BROWSERS
+            browser = tk.StringVar(value=cfg.get(browser_setting) or 'Off')
+            ttk.Label(body, text='YouTube sign-in browser').grid(row=6, column=0, sticky='w')
+            ttk.Combobox(body, textvariable=browser, values=('Off', *browsers), state='readonly').grid(
+                row=6, column=1, sticky='ew')
+            ttk.Label(body, text='Sign in to YouTube in your browser first. DJ Sync uses that existing '
+                                 'session when YouTube requests sign-in. Install yt-dlp with EJS and Deno for JavaScript challenges.',
+                      wraplength=475).grid(row=7, column=0, columnspan=3, sticky='w', pady=5)
+
             def save():
                 cfg = self.engine.config_load()
                 tools = cfg.setdefault('tools', {})
@@ -845,12 +861,16 @@ class Application:
                         tools[key] = value.get().strip()
                     else:
                         tools.pop(key, None)
+                if browser.get() in browsers:
+                    cfg[browser_setting] = browser.get()
+                else:
+                    cfg[browser_setting] = False
                 self.engine.config_save(cfg)
                 dialog.destroy()
                 self.check_tools()
             ttk.Label(body, text="Blank uses automatic discovery. fpcalc is optional.").grid(
-                row=5, column=0, columnspan=3, pady=8)
-            ttk.Button(body, text="Save", command=lambda: self._guard(save, dialog)).grid(row=6, column=1)
+                row=8, column=0, columnspan=3, pady=8)
+            ttk.Button(body, text="Save", command=lambda: self._guard(save, dialog)).grid(row=9, column=0)
         else:
             listing = tk.Listbox(body, width=60, exportselection=False)
             listing.grid(row=0, column=0, columnspan=3, sticky="ew")
@@ -885,7 +905,7 @@ class Application:
             ttk.Button(body, text="Add", command=lambda: self._guard(add, dialog)).grid(row=3, column=1)
             ttk.Button(body, text="Remove Selected", command=lambda: self._guard(remove, dialog)).grid(row=3, column=2)
             refresh()
-        ttk.Button(body, text="Close", command=dialog.destroy).grid(row=6, column=1, pady=8)
+        ttk.Button(body, text="Close", command=dialog.destroy).grid(row=8 if tools else 6, column=1, pady=8)
 
     def _guard(self, callback, parent=None):
         try:
@@ -911,6 +931,34 @@ class Application:
             return False
         self.status.set("Ready. Sockseek uses its existing external login configuration.")
         return True
+
+    def review_missed(self):
+        missed = [t for t in self.model.tracks.values() if t.get('state') in ('FAILED', 'UNAVAILABLE')]
+        dialog = self.tk.Toplevel(self.root)
+        dialog.title('Songs not downloaded')
+        dialog.geometry('750x380')
+        table = self.ttk.Treeview(dialog, columns=('song', 'reason'), show='headings')
+        for key, width in (('song', 260), ('reason', 475)):
+            table.heading(key, text=key.title())
+            table.column(key, width=width)
+        table.pack(fill='both', expand=True)
+        for i, row in enumerate(missed):
+            table.insert('', 'end', iid=str(i), values=(row.get('title'), row.get('detail')))
+        def retry():
+            selected = table.selection()
+            if not selected or self.worker.busy:
+                return
+            row = missed[int(selected[0])]
+            query = row.get('retry_query') or row.get('title')
+            if not query or query.startswith('['):
+                self.messagebox.showinfo('Retry', 'Enter the artist and title in Single Song to retry this entry.')
+                return
+            dialog.destroy()
+            self.model = JobModel()
+            self.tree.delete(*self.tree.get_children())
+            self.worker.start(self.engine.__file__, 'Single Song', query, row.get('retry_folder') or self.folder.get())
+            self._states()
+        self.ttk.Button(dialog, text='Retry selected', command=lambda: self._guard(retry)).pack(pady=5)
 
     def start(self):
         self._guard(self._start)
@@ -1021,26 +1069,20 @@ class Application:
                 detail = str(track.get('detail', ''))
                 if track.get('final_filename') and track['final_filename'] not in detail:
                     detail = ' · '.join(filter(None, (track['final_filename'], detail)))
-                timing = []
-                if track.get('download_elapsed_seconds') is not None:
-                    timing.append(f"{track['download_elapsed_seconds']:.0f}s download")
-                if track.get('avg_transfer_bytes_per_second'):
-                    timing.append(f"{track['avg_transfer_bytes_per_second'] / 1048576:.1f} MiB/s")
-                if track.get('download_completed_at'):
-                    try:
-                        start = datetime.fromisoformat(track['download_started_at']).astimezone().strftime('%H:%M:%S')
-                        end = datetime.fromisoformat(track['download_completed_at']).astimezone().strftime('%H:%M:%S')
-                        timing.append(f'{start}–{end}')
-                    except (KeyError, TypeError, ValueError):
-                        pass
-                if track.get('track_elapsed_seconds') is not None:
-                    timing.append(f"{track['track_elapsed_seconds']:.0f}s total")
-                values = (track.get("title", ""), STATE_LABELS.get(state, state),
-                          track.get("source", ""), detail, ' · '.join(timing))
+                if state == 'DOWNLOADING' and track.get('avg_transfer_bytes_per_second'):
+                    detail += f" · {track['avg_transfer_bytes_per_second'] / 1048576:.1f} MiB/s"
+                label = STATE_LABELS.get(state, state)
+                if state in ('COMPLETED', 'FALLBACK', 'REVIEW', 'LAST_RESORT') and track.get('source') in ('YouTube', 'SoundCloud'):
+                    label = 'Fallback' if state in ('COMPLETED', 'FALLBACK') else 'Fallback · ' + label
+                status = ' · '.join(filter(None, (label, detail)))
+                values = (track.get('title', ''), track.get('source', ''), track.get('file_type', '—'),
+                          bitrate_label(track, {'estimated_source_kbps': track.get('source_kbps')}),
+                          duration_label(track.get('duration')), status)
+                tags = ('not_downloaded',) if state in ('FAILED', 'UNAVAILABLE') else ()
                 if self.tree.exists(str(index)):
-                    self.tree.item(str(index), values=values)
+                    self.tree.item(str(index), values=values, tags=tags)
                 else:
-                    self.tree.insert("", "end", iid=str(index), values=values)
+                    self.tree.insert('', 'end', iid=str(index), values=values, tags=tags)
             counts = " | ".join(f"{k.title()}: {v}" for k, v in self.model.counters().items())
             self.status.set(counts + (f" | {self.notice}" if self.notice else ""))
         if code is not None:
@@ -1049,9 +1091,6 @@ class Application:
             self._states()
             suffix = "" if replacing else self.model.summary.get("report_path", "")
             outcome = 'Finished' if code == 0 else 'Cancelled' if code == 130 else 'Finished with errors; see Details'
-            elapsed = self.model.summary.get('playlist_elapsed_seconds')
-            if elapsed is not None:
-                outcome += f' in {elapsed:.0f}s'
             self.status.set(outcome + ' | ' + self.status.get() + (f" | Report: {suffix}" if suffix else ""))
             if self.closing:
                 self.root.destroy()

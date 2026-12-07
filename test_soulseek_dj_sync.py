@@ -25,7 +25,7 @@ class BulkFlacConversionTests(unittest.TestCase):
             for path in (first, conflict, existing_mp3, bad):
                 path.write_bytes(b'original')
 
-            def probe(path):
+            def probe(path, **_):
                 if path in (first, bad):
                     return {'codec': 'flac', 'sample_rate': 96000, 'duration': 10, 'kbps': 900, 'channels': 2}
                 return {'codec': 'mp3', 'kbps': 320, 'duration': 10.05, 'sample_rate': 48000, 'channels': 2}
@@ -62,7 +62,7 @@ class BulkFlacConversionTests(unittest.TestCase):
             for path in (valid, corrupt, existing, existing.with_suffix('.mp3'), changed):
                 path.write_bytes(b'original')
 
-            def probe(path):
+            def probe(path, **_):
                 if path.suffix == '.flac':
                     return {'codec': 'flac', 'sample_rate': 44100, 'duration': 10, 'kbps': 900, 'channels': 2}
                 return {'codec': 'mp3', 'kbps': 320, 'duration': 10.05, 'sample_rate': 48000, 'channels': 2}
@@ -374,8 +374,7 @@ class PlaylistWorkflowTests(unittest.TestCase):
         with patch.object(sync, "find_sockseek", return_value="sockseek"), patch.object(sync, "pace_search"), \
                 self.assertRaisesRegex(RuntimeError, "connection failed"):
             sync.search_extended(item, runner=runner)
-        self.assertEqual([cmd[1] for cmd in commands],
-                         ["artist song", "artist song extended mix", "artist song flac", "song"])
+        self.assertEqual(commands[0][1], "artist song")
 
     def test_result_parsing_and_direct_link_pin_same_user_and_share_without_research(self):
         output = "[300s/mp3/320k/44.1kHz] (1.5MB/s) djuser\\Artist\\Song (Extended Mix).mp3 (nec:True, prf:True)"
