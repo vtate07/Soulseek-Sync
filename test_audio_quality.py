@@ -341,6 +341,51 @@ class NativeQualityTests(unittest.TestCase):
             self.assertEqual(candidates[0]['priority_bandwidth'], 19500 - ceiling['edge_hz'])
         self.assertEqual(sync.audio_digest(track), digest)
 
+    def test_overnight_inventory_uses_current_audio_and_documented_conversion_bitrate(self):
+        import overnight_quality
+
+        for name in ('direct.mp3', 'dark-320.mp3', 'master.flac', 'filtered.flac', 'limited-320.mp3', 'wide-128.mp3'):
+            shutil.copyfile(self.file(name), self.library / name)
+        self.make('high-vbr.mp3', '-filter_complex',
+                  'anoisesrc=r=48000:d=24:seed=59:a=0.3[l];'
+                  'anoisesrc=r=48000:d=24:seed=72:a=0.3[r];[l][r]amerge=inputs=2[out]',
+                  '-map', '[out]', '-c:a', 'libmp3lame', '-q:a', '0')
+        shutil.copyfile(self.file('high-vbr.mp3'), self.library / 'high-vbr.mp3')
+        self.make('encoded.opus', '-i', self.file('master.flac'), '-c:a', 'libopus', '-b:a', '128k')
+        shutil.copyfile(self.file('encoded.opus'), self.library / 'encoded.opus')
+        self.make('intermittent.flac', '-i', self.file('filtered.flac'), '-filter_complex',
+                  'aevalsrc=0.035*sin(2*PI*20500*t)*lt(mod(t\\,2)\\,0.35):s=48000:d=24[high];'
+                  '[0:a][high]amix=inputs=2:normalize=0[out]', '-map', '[out]', '-t', '24')
+        shutil.copyfile(self.file('intermittent.flac'), self.library / 'intermittent.flac')
+        inflated = self.library / 'limited-320.mp3'
+        clean = self.library / 'direct.mp3'
+        sync.record(output_file=str(inflated), status='PASS_BASIC_SCREEN', audio_source='soulseek_native')
+        sync.record(output_file=str(clean), status='REVIEW_SPECTRUM', audio_source='youtube_opus_q0')
+        def rows():
+            return {Path(row['path']).name: row for row in overnight_quality.scan_library(self.cfg)}
+
+        first = rows()
+        for name in ('direct.mp3', 'dark-320.mp3', 'master.flac', 'high-vbr.mp3'):
+            self.assertEqual(first[name]['priority'], 0, name)
+        for name in ('filtered.flac', 'limited-320.mp3', 'wide-128.mp3'):
+            self.assertGreater(first[name]['priority'], 0, name)
+        self.assertTrue(first['limited-320.mp3']['suspected_inflation'])
+        self.assertAlmostEqual(first['wide-128.mp3']['encoded_audio_kbps'], 128, delta=1)
+        self.assertEqual(first['encoded.opus']['bitrate_method'], 'Audio packets')
+        self.assertGreater(first['encoded.opus']['current_kbps'], 0)
+        self.assertLess(first['encoded.opus']['current_kbps'], 256)
+        self.assertTrue(first['intermittent.flac']['analysis']['shelf'])
+        quality = {'measurements': [{'metadata': {'codec': 'aac'}},
+                                    {'encoding': {'source_kbps': 128, 'mode': 'lossy source'}}]}
+        with sync.db() as db:
+            db.execute('INSERT INTO published_audio_quality VALUES (?, ?, ?)',
+                       (str(clean), sync.quality_identity(clean), json.dumps(quality)))
+        self.assertEqual(rows()['direct.mp3']['estimated_source_kbps'], 128)
+        replacement = self.library / 'fresh-copy.mp3'
+        shutil.copyfile(self.file('direct.mp3'), replacement)
+        replacement.replace(clean)
+        self.assertIsNone(rows()['direct.mp3']['estimated_source_kbps'])
+
     def test_clipping_channels_and_loud_clean_control(self):
         row = self.analyze('clipped.flac')
         self.assertEqual(row['status'], 'REVIEW')

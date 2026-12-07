@@ -285,6 +285,8 @@ def probe(path, *, timeout=20, include_tags=False):
             "declared_duration": declared, "stream_duration": stream_duration, "container": f.get("format_name"),
             "artwork_streams": artwork}
     if include_tags:
+        metadata['stream_kbps'] = integer(s.get('bit_rate')) / 1000
+        metadata['container_kbps'] = integer(f.get('bit_rate')) / 1000
         metadata['tags'] = {str(k).lower(): str(v) for entry in (f, s)
                             for k, v in (entry.get('tags') or {}).items()}
     return metadata

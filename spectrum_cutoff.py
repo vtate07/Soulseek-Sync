@@ -160,19 +160,48 @@ def _moderate_ceiling(bands):
     return None
 
 
-def sustained_ceiling(segments):
+def _window_ceiling(frames):
+    """Measure a shelf in active frames even when treble transients lift the mean."""
+    normalized = []
+    for bands in frames:
+        reference = statistics.median(bands[43:71])
+        if reference > 1e-8 and reference > max(bands) * 1e-5:
+            normalized.append([value / reference for value in bands])
+    if len(normalized) < math.ceil(.6 * len(frames)):
+        return None
+    profile = [statistics.median(values) for values in zip(*normalized)]
+    edge = _ceiling(profile) or _moderate_ceiling(profile)
+    if edge:
+        return edge
+    # A broad slope can straddle the fine bins. Require a populated shoulder
+    # and a sustained drop over multiple wider bands, even on the upper side.
+    power = [10 * math.log10(max(value, 1e-15)) for value in profile]
+    for i in range(74, 91):
+        shoulder = statistics.median(power[i-7:i-2])
+        above = statistics.median(power[i+2:i+7])
+        tail = statistics.median(power[i+7:108])
+        if shoulder >= -27 and shoulder - above >= 18 and shoulder - tail >= 26 and tail <= -43:
+            return {'edge_hz': i * BAND_HZ, 'drop_db': shoulder - above, 'stopband_db': tail}
+    return None
+
+
+def sustained_ceiling(segments, *, possible=False):
     """Summarize a consistent ceiling, without inferring encoder ancestry."""
     populated = [row for row in segments if row.get('edge_hz')]
     if not populated:
         return None
     cluster = max(([row for row in populated if abs(row['edge_hz'] - center['edge_hz']) <= 2 * BAND_HZ]
                    for center in populated), key=len)
-    if len(cluster) < 5 or len(cluster) < .70 * len(segments):
+    persistent = len(cluster) >= 5 and len(cluster) >= .70 * len(segments)
+    if not persistent and not (possible and len(cluster) >= max(3, math.ceil(.55 * len(segments)))):
         return None
-    return dict(edge_hz=statistics.median(row['edge_hz'] for row in cluster),
+    result = dict(edge_hz=statistics.median(row['edge_hz'] for row in cluster),
                 matching=len(cluster), sampled=len(segments),
                 drop_db=round(statistics.median(row['drop_db'] for row in cluster), 1),
                 stopband_db=round(statistics.median(row['stopband_db'] for row in cluster), 1))
+    if possible:
+        result['persistent'] = persistent
+    return result
 
 
 def measure_spectrum(path, duration, *, ceiling_segments=None, moderate_ceiling=False):
@@ -247,9 +276,12 @@ def measure_spectrum(path, duration, *, ceiling_segments=None, moderate_ceiling=
         position_edges, ceilings = [], []
         for channel in (0, 1):
             bands = [0.0] * (FFT_SIZE // 2 // BAND_BINS)
+            frame_bands = []
             for offset in offsets:
                 samples = pcm[2 * offset + channel:2 * (offset + FFT_SIZE):2]
                 power = _power_bands(samples)
+                if moderate_ceiling:
+                    frame_bands.append(power)
                 for i, value in enumerate(power):
                     bands[i] += value / count
             # Track the band ratio even when there is no measurable edge.
@@ -262,7 +294,8 @@ def measure_spectrum(path, duration, *, ceiling_segments=None, moderate_ceiling=
                 if edge is not None:
                     position_edges.append(edge)
             if ceiling_segments is not None:
-                ceilings.append(_ceiling(bands) or (_moderate_ceiling(bands) if moderate_ceiling else None))
+                ceilings.append(_ceiling(bands) or
+                                (_window_ceiling(frame_bands) if moderate_ceiling else None))
         if position_edges:
             edges.append(max(position_edges))
         if (ceilings and all(ceilings)

@@ -127,17 +127,23 @@ class ManualLibrary:
                 if not all(term in haystack for term in terms):
                     continue
                 status, metadata = current_quality(path)
-                if not metadata and not probed:
+                if (not metadata or not metadata.get('kbps') or not metadata.get('duration')) and not probed:
                     try:
-                        probed = sync.probe(path, timeout=12)
+                        from overnight_quality import bitrate_metadata
+
+                        probed = bitrate_metadata(path, sync.probe(path, timeout=12, include_tags=True))
                     except (OSError, RuntimeError, ValueError, TimeoutExpired):
                         pass
                     self.metadata[path] = fingerprint, tags, probed
+                kbps = probed.get('kbps') or (metadata or {}).get('kbps')
+                length = probed.get('duration') or (metadata or {}).get('duration')
                 results.append({'path': str(path), 'fingerprint': fingerprint, 'item': item,
                                 'playlists': sorted({name for name, folder in self.playlists
                                                      if path.is_relative_to(folder)}),
                                 'current_format': path.suffix[1:].upper(),
-                                'current_kbps': (metadata or probed).get('kbps'),
+                                'current_kbps': kbps, 'current_duration': length,
+                                'bitrate_method': probed.get('bitrate_method') or
+                                ('Cached stream measurement' if kbps else 'Unknown: no readable audio bitrate'),
                                 'current_quality': status, 'manual_request': True})
             except OSError as exc:
                 errors.append(str(exc))
