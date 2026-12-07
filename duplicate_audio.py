@@ -234,15 +234,29 @@ def summarize(left, right, a, b, match_type, rate):
         return None
     # Find the longest contiguous run supported by overlapping windows.
     runs = np.split(good, np.flatnonzero(np.diff(good) > 1) + 1)
-    run = max(runs, key=lambda section: (len(section), scores[section].mean()))
-    start, end = run[0], run[-1] + width
-    if (np.unique(left[a[start:end]]).size < width // 3
-            or np.unique(right[b[start:end]]).size < width // 3):
-        return None
-    step = FRAME_SECONDS[match_type]
-    return AudioMatch(match_type, float(scores[run].mean() * 100), float(a[start] * step),
-                      float(b[start] * step), (end - start) * step, rate,
-                      (end - start) / max(len(left), len(right)))
+    def strength(section):
+        return len(section), scores[section].mean()
+
+    best = max(runs, key=strength)
+
+    def recording_match(run):
+        start, end = run[0], run[-1] + width
+        if (np.unique(left[a[start:end]]).size < width // 3
+                or np.unique(right[b[start:end]]).size < width // 3):
+            return None
+        step = FRAME_SECONDS[match_type]
+        return AudioMatch(match_type, float(scores[run].mean() * 100), float(a[start] * step),
+                          float(b[start] * step), (end - start) * step, rate,
+                          (end - start) / max(len(left), len(right)))
+
+    if match := recording_match(best):
+        return match
+    # A long, repetitive section can score well and fail the diversity test.
+    # Try the remaining sections at this offset before discarding the pair.
+    for run in sorted((run for run in runs if run is not best), key=strength, reverse=True):
+        if match := recording_match(run):
+            return match
+    return None
 
 
 def coordinates(left_length, right_length, offset, rate):

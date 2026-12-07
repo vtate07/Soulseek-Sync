@@ -7,7 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from itertools import combinations
+from hashlib import sha256
 import json
 import math
 import os
@@ -21,6 +23,7 @@ import zlib
 import audio_quality
 import dj_sync_runtime as runtime
 import duplicate_audio as acoustics
+import duplicate_waveform as waveform
 from duplicate_names import Name, representation, similarity, title_match, title_representations, fuzz
 
 EXACT = 'Exact duplicate'
@@ -39,6 +42,7 @@ BASE_EXTENSIONS = {'.aac', '.ac3', '.aif', '.aifc', '.aiff', '.alac', '.ape', '.
                    '.oga', '.ogg', '.opus', '.ra', '.spx', '.tak', '.tta', '.wav', '.wave',
                    '.webm', '.wma', '.wv'}
 AUDIO_METHODS = (CHROMA, LANDMARKS)
+FINGERPRINT_METHODS = (*AUDIO_METHODS, waveform.PEAKS)
 QUALITY = 'Quality'
 BASE_TITLE = 'Base title'
 TITLE_ALGORITHM_VERSION = 4
@@ -130,6 +134,10 @@ class Cache:
                 path TEXT, method TEXT, identity TEXT, version TEXT, payload BLOB,
                 PRIMARY KEY (path, method)
             );
+            CREATE TABLE IF NOT EXISTS duplicate_waveform_checks (
+                left_path TEXT, right_path TEXT, signature TEXT, result TEXT,
+                PRIMARY KEY (left_path, right_path)
+            );
             CREATE TABLE IF NOT EXISTS duplicate_decisions (
                 left_path TEXT, right_path TEXT, left_digest TEXT, right_digest TEXT, action TEXT,
                 PRIMARY KEY (left_path, right_path)
@@ -150,7 +158,7 @@ class Cache:
             return None
         try:
             payload = zlib.decompress(row[0])
-            if method in AUDIO_METHODS:
+            if method in FINGERPRINT_METHODS:
                 return acoustics.np.frombuffer(payload, dtype='<u4')
             value = json.loads(payload)
             if method == METADATA:
@@ -165,9 +173,25 @@ class Cache:
             return None
 
     def put(self, track, method, version, value):
-        payload = value.tobytes() if method in AUDIO_METHODS else json.dumps(value).encode()
+        payload = value.tobytes() if method in FINGERPRINT_METHODS else json.dumps(value).encode()
         self.db.execute('INSERT OR REPLACE INTO duplicate_measurements VALUES (?, ?, ?, ?, ?)',
                         (str(track.path), method, track.identity, version, zlib.compress(payload, level=1)))
+
+    def waveform_check(self, left, right, signature):
+        row = self.db.execute('SELECT result FROM duplicate_waveform_checks WHERE '
+                              'left_path=? AND right_path=? AND signature=?',
+                              (str(left.path), str(right.path), signature)).fetchone()
+        if row:
+            try:
+                value = json.loads(row[0])
+                return (waveform.WaveformMatch(**value) if value else None,)
+            except (ValueError, TypeError):
+                pass
+        return ()
+
+    def put_waveform_check(self, left, right, signature, match):
+        self.db.execute('INSERT OR REPLACE INTO duplicate_waveform_checks VALUES (?, ?, ?, ?)',
+                        (str(left.path), str(right.path), signature, json.dumps(asdict(match) if match else None)))
 
     def decisions(self, tracks):
         by_path = {str(track.path): (i, track.digest) for i, track in enumerate(tracks)
@@ -323,7 +347,16 @@ def compare_pair(a, b, left, right, *, frequency, population, audio, duration_on
         evidence[PCM_HASH] = ['Identical decoded PCM (SHA-256)']
         exact = True
     complete_audio = any(match.coverage >= .78 for match in audio)
+    waveform_confirmed = False
     for match in audio:
+        if isinstance(match, waveform.WaveformMatch):
+            polarity = ' · opposite polarity' if match.inverted else ''
+            waveform_confirmed |= match.coverage >= .90 and match.score >= 88
+            evidence[match.method] = [
+                f'{match.score:.0f}/100 waveform correlation score · '
+                f'{match.sections} aligned sections ({match.seconds:.0f} seconds verified) from '
+                f'{match.left_start:.2f}s in A and {match.right_start:.2f}s in B{polarity}']
+            continue
         note = f'{match.score:.0f}/100 bit similarity score'
         time = f'{match.seconds:.1f} seconds from {match.left_start:.1f}s in A and {match.right_start:.1f}s in B'
         if match.rate != 1:
@@ -355,6 +388,8 @@ def compare_pair(a, b, left, right, *, frequency, population, audio, duration_on
     # version conflicts still warrant review, even if much of the audio matches.
     if exact:
         tier = EXACT
+    elif waveform_confirmed:
+        tier = HIGH
     elif alternate and (title or strong >= 2):
         tier = POSSIBLE_ALTERNATE
     elif complete_audio:
@@ -489,7 +524,9 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
          'It needs two temporally separated supporting projections, or three for rate changes. '
          'Use Exhaustive to search unseeded fixed offsets.'),
         'No maximum number of candidate pairs. Minimum acoustic evidence is about 12–14 seconds, '
-        'or 16 seconds for a time-scale change.',
+        'or 16 seconds for a time-scale change for the original fingerprints.',
+        'Waveform landmarks independently propose offsets. Two non-overlapping five-second sections must '
+        'agree on the sample offset and polarity. Waveform correlation may match inverted polarity.',
     ]
     progress('Enumerating library', 0, None)
     tracks, walk_errors, excluded = enumerate_tracks(root, extensions | BASE_EXTENSIONS,
@@ -516,7 +553,7 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
             except ANALYSIS_ERRORS as exc:
                 return None, str(exc) or type(exc).__name__
             except ACOUSTIC_ERRORS as exc:
-                if method not in AUDIO_METHODS:
+                if method not in FINGERPRINT_METHODS:
                     raise
                 return None, str(exc) or type(exc).__name__
 
@@ -544,7 +581,7 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
                         value, error = job.result()
                         if error:
                             track.errors[method] = error
-                        elif method in AUDIO_METHODS:
+                        elif method in FINGERPRINT_METHODS:
                             value, warning = value
                             if warning:
                                 track.errors[method] = warning
@@ -596,10 +633,12 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
                   lambda track, value: setattr(track, 'pcm', value))
         if acoustics.np is not None:
             for method, tool, operation in ((CHROMA, 'fpcalc', acoustics.chromaprint),
-                                            (LANDMARKS, 'ffmpeg', acoustics.spectral_landmarks)):
+                                            (LANDMARKS, 'ffmpeg', acoustics.spectral_landmarks),
+                                            (waveform.PEAKS, 'ffmpeg', waveform.landmarks)):
                 if tool in found:
+                    algorithm = waveform.VERSION if method == waveform.PEAKS else acoustics.VERSION
                     stage(f'Generating {method} fingerprints', method,
-                          f'{acoustics.VERSION}:{versions[tool]}', tracks,
+                          f'{algorithm}:{versions[tool]}', tracks,
                           lambda path, _: operation(path),
                           lambda track, value: track.fingerprints.update({method: value}))
 
@@ -626,9 +665,67 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
                 proposals[method] = set()
         comparison_errors = Counter()
         stats['acoustic_proposals'] = {method: len(pairs) for method, pairs in proposals.items()}
+        wave_fingerprints = {i: track.fingerprints[waveform.PEAKS] for i, track in enumerate(tracks)
+                             if waveform.PEAKS in track.fingerprints}
+        wave_proposals = {}
+        if wave_fingerprints:
+            progress('Indexing waveform landmarks', 0, None)
+            try:
+                wave_proposals = waveform.index_offsets(wave_fingerprints, check_cancelled=check)
+            except ACOUSTIC_ERRORS as exc:
+                stats['warnings'].append(f'Could not index waveform landmarks: {exc}')
+        stats['acoustic_proposals'][waveform.METHOD] = len(wave_proposals)
+        wave_matches = {}
+        evaluated = stats['pair_methods_evaluated']
+
+        @lru_cache(maxsize=24)
+        def wave_samples(index):
+            track = tracks[index]
+            value, error = run_operation(track, lambda path, _: waveform.decode(path), waveform.PEAKS)
+            if error or value and value[1]:
+                track.errors[waveform.METHOD] = error or value[1]
+            return value[0] if value is not None else None
+
+        if wave_proposals:
+            progress('Verifying decoded waveform sections', 0, len(wave_proposals))
+        wave_results = []
+        for number, (key, offsets) in enumerate(sorted(wave_proposals.items()), 1):
+            check()
+            left, right = (tracks[i] for i in key)
+            signature = sha256(json.dumps([waveform.VERSION, versions['ffmpeg'], left.identity,
+                                           right.identity, sorted(offsets)]).encode()).hexdigest()
+            cached = cache.waveform_check(left, right, signature) if left.identity and right.identity else ()
+            verified = None
+            if cached:
+                stats['cache_hits'][waveform.METHOD] += 1
+                verified, = cached
+            else:
+                samples = tuple(wave_samples(i) for i in key)
+                if all(data is not None for data in samples):
+                    evaluated[waveform.METHOD] += 1
+                    try:
+                        verified = waveform.verify(*samples, offsets, check_cancelled=check)
+                    except ACOUSTIC_ERRORS as exc:
+                        comparison_errors[waveform.METHOD] += 1
+                        if comparison_errors[waveform.METHOD] == 1:
+                            stats['warnings'].append(f'{waveform.METHOD} comparison failed: {exc}')
+                    else:
+                        if not any(waveform.METHOD in track.errors for track in (left, right)):
+                            wave_results.append((left, right, signature, verified))
+            if verified:
+                wave_matches[key] = verified
+            progress('Verifying decoded waveform sections', number, len(wave_proposals))
+        if wave_results and not cache_write_failed:
+            try:
+                with cache.db:
+                    for values in wave_results:
+                        cache.put_waveform_check(*values)
+            except sqlite3.Error as exc:
+                stats['warnings'].append(f'Could not save waveform comparisons: {exc}')
+        wave_samples.cache_clear()
+
 
         candidates = {}
-        evaluated = stats['pair_methods_evaluated']
         total_pairs = stats['possible_pairs']
         progress('Comparing file pairs', 0, total_pairs)
         for number, (left, right) in enumerate(combinations(range(len(tracks)), 2), 1):
@@ -640,7 +737,10 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
             evaluated[FILE_HASH] += int(bool(a.digest and b.digest))
             evaluated[PCM_HASH] += int(bool(a.pcm and b.pcm))
             evaluated['Duration only'] += int(bool(duration_only and a.duration and b.duration))
-            audio, audio_status = [], []
+            wave_match = wave_matches.get((left, right))
+            audio, audio_status = ([wave_match] if wave_match else []), []
+            if (left, right) in wave_proposals and not wave_match:
+                audio_status.append(f'{waveform.METHOD}: no qualifying alignment')
             for method in AUDIO_METHODS:
                 values = fingerprints[method]
                 if left in values and right in values:
@@ -703,7 +803,7 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
         fingerprints={method: {'successes': len(usable), 'unavailable_or_too_short': len(tracks) - len(usable),
                                'missing_fingerprints': sum(method not in track.fingerprints for track in tracks),
                                'analysis_warnings': sum(method in track.errors for track in tracks)}
-                      for method, usable in fingerprints.items()},
+                      for method, usable in {**fingerprints, waveform.PEAKS: wave_fingerprints}.items()},
         fingerprint_comparison_errors=comparison_errors,
         quality_available_at_scan=sum(bool(track.quality) for track in tracks),
         quality_analysis='Reuse existing measurements at scan time. Analyze remaining files when a pair is opened.',
@@ -714,10 +814,10 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
         title_match_candidates=len(title_matches),
         title_only_candidates=sum(BASE_TITLE in pair.evidence and not pair.evidence.keys() & {
             'Filename', 'Filename ↔ metadata', 'Metadata title or credits', FILE_HASH, PCM_HASH,
-            CHROMA, LANDMARKS, 'Duration only'} for pair in candidates.values()),
+            CHROMA, LANDMARKS, waveform.METHOD, 'Duration only'} for pair in candidates.values()),
     )
     for method in ('Filename', BASE_TITLE, 'Filename ↔ metadata', 'Metadata title or credits', FILE_HASH, PCM_HASH,
-                   CHROMA, LANDMARKS, 'Duration only'):
+                   CHROMA, LANDMARKS, waveform.METHOD, 'Duration only'):
         stats['pair_methods_evaluated'].setdefault(method, 0)
         stats['matches_by_method'].setdefault(method, 0)
     if tracks and (stats['metadata_failures'] or stats['pcm_hash_successes'] < len(tracks)

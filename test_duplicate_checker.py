@@ -15,8 +15,9 @@ from unittest.mock import patch
 import wave
 
 import duplicate_audio
+import duplicate_waveform
 from duplicate_references import find_references
-from duplicate_review_gui import DISMISSED, UNMATCHED, DuplicateReview, review_rows
+from duplicate_review_gui import DISMISSED, REVIEWED_AUDIO, UNMATCHED, DuplicateReview, review_rows
 from duplicate_scan import (EXACT, POSSIBLE, SAME_TITLE, POSSIBLE_ALTERNATE, quality_recommendation, measure_quality,
                             review_decision, trash_candidate)
 import soulseek_dj_sync as sync
@@ -496,6 +497,88 @@ class AcousticTests(unittest.TestCase):
         self.assertIn('Identical normalized base titles', review.evidence.get('1.0', 'end'))
         self.assertTrue(all(widget.tag_ranges('track_summary') for widget in review.detail))
         review.window.destroy()
+
+    def test_inverted_recording_with_offset_reaches_review_by_waveform(self):
+        # The audited FLAC/MP3 recordings had a sample offset and opposite
+        # polarity, with waveform evidence spread beyond the legacy match.
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            root = workspace / 'library'
+            root.mkdir()
+            first = root / 'Crescent Dispatch.flac'
+            second = root / 'Daybreak Archive.mp3'
+            raw = workspace / 'source.wav'
+            recording(raw, 34, 35013)
+            self.convert(raw, first, '-metadata', 'title=Unrelated tags')
+            self.convert(raw, second, '-af', 'volume=-0.78,adelay=261:all=1', '-b:a', '256k',
+                         '-metadata', 'title=Different metadata')
+            before = {p: sync.quality_identity(p) for p in (first, second)}
+            with app_sandbox(directory) as cache, patch.object(duplicate_audio, 'compare', return_value=None):
+                result = sync.library_duplicates(root)
+                pair = mapped_pairs(result)[frozenset((first.name, second.name))]
+                a, b = (result.tracks[i] for i in pair.key)
+                review_decision(cache, a, b, 'Dismissed as not a duplicate', identity=sync.quality_identity)
+                again = sync.library_duplicates(root)
+            self.assertFalse(list(review_rows(again)))
+            self.assertEqual([pair.key], [item.key for item in review_rows(again, REVIEWED_AUDIO)])
+            self.assertEqual(again.decisions[pair.key], 'Dismissed as not a duplicate')
+            match, = pair.audio
+            self.assertEqual(match.method, duplicate_waveform.METHOD)
+            self.assertTrue(match.inverted)
+            self.assertGreaterEqual(match.sections, 3)
+            self.assertAlmostEqual(match.right_start - match.left_start, .261, delta=.03)
+            self.assertEqual(len(result.groups), 2)
+            self.assertEqual(result.stats['matches_by_method'][duplicate_waveform.METHOD], 1)
+            self.assertEqual(again.stats['cache_hits'][duplicate_waveform.PEAKS], 2)
+            self.assertEqual(again.stats['cache_hits'][duplicate_waveform.METHOD], 1)
+            self.assertEqual(again.stats['pair_methods_evaluated'][duplicate_waveform.METHOD], 0)
+            self.assertEqual(before, {p: sync.quality_identity(p) for p in before})
+            second.write_bytes(b'invalid replacement fixture')
+            with app_sandbox(directory):
+                replaced = sync.library_duplicates(root)
+            self.assertEqual(replaced.stats['cache_hits'][duplicate_waveform.METHOD], 0)
+            self.assertFalse(replaced.decisions)
+            self.assertNotIn(frozenset((first.name, second.name)), mapped_pairs(replaced))
+
+    def test_shared_passage_in_two_otherwise_different_arrangements(self):
+        # The audited mashup reused a passage at different positions.
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            root = workspace / 'library'
+            root.mkdir()
+            shared = workspace / 'motif.wav'
+            sections = [workspace / f'section-{i}.wav' for i in range(4)]
+            for path, seconds, seed in zip((shared, *sections), (12, 33, 27, 27, 33), (74203, 751, 999, 381, 70)):
+                recording(path, seconds, seed)
+            first = root / 'Paradise.flac'
+            second = root / 'Montane.mp3'
+            command = [self.ffmpeg, '-nostdin', '-v', 'error']
+            subprocess.run([*command, '-i', str(sections[0]), '-i', str(shared), '-i', str(sections[1]),
+                            '-filter_complex', 'concat=n=3:v=0:a=1', str(first)], check=True)
+            subprocess.run([*command, '-i', str(sections[2]), '-i', str(shared), '-i', str(sections[3]),
+                            '-filter_complex', 'concat=n=3:v=0:a=1', '-b:a', '256k', str(second)], check=True)
+            with app_sandbox(directory), patch.object(duplicate_audio, 'compare', return_value=None):
+                result = sync.library_duplicates(root)
+            pair = mapped_pairs(result)[frozenset((first.name, second.name))]
+            match, = pair.audio
+            self.assertEqual(match.method, duplicate_waveform.METHOD)
+            self.assertEqual(match.seconds, 10)
+            self.assertLess(match.coverage, .35)
+            self.assertAlmostEqual(abs(match.right_start - match.left_start), 6, delta=.05)
+            self.assertEqual(len(set(result.groups.values())), 1)
+
+    def test_repetitive_longest_run_cannot_hide_shorter_distinct_audio(self):
+        np = duplicate_audio.np
+        rng = np.random.default_rng(609)
+        duplicate = rng.integers(0, 2 ** 32, size=136, dtype=np.uint32)
+        filler = rng.integers(0, 2 ** 32, size=160, dtype=np.uint32)
+        repetitive = np.tile(np.array([0xFA4200, 0x54304A77], dtype=np.uint32), 150)
+        left = np.r_[repetitive, filler, duplicate]
+        right = np.r_[repetitive, ~filler, duplicate]
+        positions = np.arange(len(left))
+        match = duplicate_audio.summarize(left, right, positions, positions, 'Chromaprint', 1)
+        self.assertIsNotNone(match)
+        self.assertGreater(match.left_start, 400 * duplicate_audio.FRAME_SECONDS['Chromaprint'])
 
     def test_exhaustive_search_works_without_anchor_votes(self):
         np = duplicate_audio.np

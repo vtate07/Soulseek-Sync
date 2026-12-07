@@ -10,6 +10,7 @@ import sys
 import threading
 
 from duplicate_references import find_references
+from duplicate_waveform import METHOD as WAVEFORM
 from duplicate_scan import TIERS, measure_quality, quality_recommendation, review_decision, trash_candidate
 
 
@@ -18,6 +19,7 @@ HIGH_RECALL = 'High recall'
 EXHAUSTIVE = 'Exhaustive'
 CANDIDATES = 'Candidates'
 DISMISSED = 'Dismissed / kept'
+REVIEWED_AUDIO = 'Reviewed with waveform'
 UNMATCHED = 'Unmatched'
 
 
@@ -58,9 +60,10 @@ def review_rows(result, view=CANDIDATES, tier='All confidence tiers', search='',
                 removed=frozenset()):
     """Feed every detected pair into the default review, including weak evidence."""
     search = search.casefold().strip()
-    for pair in result.pairs(dismissed=view == DISMISSED, unmatched=view == UNMATCHED):
+    for pair in result.pairs(dismissed=view in (DISMISSED, REVIEWED_AUDIO), unmatched=view == UNMATCHED):
         if (pair.left in removed or pair.right in removed or
                 view == CANDIDATES and pair.key in skipped or
+                view == REVIEWED_AUDIO and WAVEFORM not in pair.evidence or
                 view != UNMATCHED and tier != 'All confidence tiers' and pair.tier != tier):
             continue
         if search and not any(search in str(result.tracks[i].path).casefold() for i in pair.key):
@@ -127,7 +130,7 @@ class DuplicateReview:
         self.sort = tk.StringVar(value='Confidence')
         self.search = tk.StringVar()
         for variable, values, width in (
-                (self.view, (CANDIDATES, DISMISSED, UNMATCHED), 17),
+                (self.view, (CANDIDATES, DISMISSED, REVIEWED_AUDIO, UNMATCHED), 21),
                 (self.tier, ('All confidence tiers', *TIERS), 27),
                 (self.sort, ('Confidence', 'Group', 'Similarity score', 'Duration difference', 'Filename'), 20)):
             widget = ttk.Combobox(filters, values=values, width=width, textvariable=variable, state='readonly')
@@ -146,6 +149,9 @@ class DuplicateReview:
             button = ttk.Button(confidence_controls, command=lambda value=tier: self.show_tier(value), state='disabled')
             button.grid(row=i // 5, column=i % 5, padx=(0, 4), sticky='w')
             self.confidence_buttons.append(button)
+        self.reviewed_audio_button = ttk.Button(confidence_controls, text='Reviewed with waveform (0)',
+                                                state='disabled', command=self.show_reviewed_audio)
+        self.reviewed_audio_button.grid(row=1, column=4, sticky='w')
 
         table = ttk.Frame(main)
         table.pack(fill='both', expand=True, pady=(5, 2))
@@ -240,6 +246,7 @@ class DuplicateReview:
         self.app.messagebox.showinfo(
             'Duplicate checker setup',
             'Both modes compare all base titles, filenames and available tags. High recall searches indexed audio alignments.\n\n'
+            'Waveform alignment also checks sampled sections, including recordings with opposite polarity.\n\n'
             'Exhaustive also searches fixed offsets for unseeded audio pairs. Large libraries can take hours.\n\n'
             'Install FFmpeg and Chromaprint (on macOS: brew install ffmpeg chromaprint). '
             'Install Python dependencies into the app environment with '
@@ -332,6 +339,9 @@ class DuplicateReview:
         dismissed = sum(key in self.result.candidates for key in self.result.decisions)
         if dismissed:
             parts.append(f'{dismissed:,} dismissed or kept (see review filter)')
+        reviewed = sum(1 for _ in review_rows(self.result, REVIEWED_AUDIO, removed=self.removed))
+        self.reviewed_audio_button.configure(text=f'Reviewed with waveform ({reviewed:,})',
+                                             state='normal' if reviewed else 'disabled')
         parts.extend(f"{method} {counts['successes']:,}/{stats['discovered']:,}"
                      for method, counts in stats['fingerprints'].items())
         if stats['warnings']:
@@ -346,6 +356,12 @@ class DuplicateReview:
         quantities = (len(active), *(counts[tier] for tier in TIERS))
         for button, title, count in zip(self.confidence_buttons, labels, quantities):
             button.configure(text=f'{title} ({count:,})', state='normal')
+
+    def show_reviewed_audio(self):
+        self.view.set(REVIEWED_AUDIO)
+        self.tier.set('All confidence tiers')
+        self.search.set('')
+        self.refresh(reset=True)
 
     def show_tier(self, tier):
         self.view.set(CANDIDATES)
