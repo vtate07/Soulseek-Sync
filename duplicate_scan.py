@@ -861,6 +861,20 @@ def reuse_quality(database, tracks, stats, preset):
                                          "AND status='PASS_BASIC_SCREEN' GROUP BY output_file"):
                 if path in by_path:
                     by_path[path].downloaded = date or ''
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='published_audio_quality'").fetchone():
+                paths = list(by_path)
+                for start in range(0, len(paths), 400):
+                    batch = paths[start:start + 400]
+                    placeholders = ','.join('?' for _ in batch)
+                    for path, identity, payload in db.execute(
+                            f'SELECT path,identity,payload FROM published_audio_quality WHERE path IN ({placeholders})', batch):
+                        track = by_path[path]
+                        if identity != track.identity:
+                            continue
+                        measurements = json.loads(payload).get('measurements') or ()
+                        encoding = (measurements[-1].get('encoding') or {}) if measurements else {}
+                        if encoding.get('mode') == 'lossy source' and encoding.get('source_kbps'):
+                            track.quality['estimated_source_kbps'] = encoding['source_kbps']
     except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error) as exc:
         stats['warnings'].append(f'Could not read existing quality history: {exc}')
 

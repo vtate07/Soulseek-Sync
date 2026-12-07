@@ -319,7 +319,7 @@ class DuplicateReview:
             elif kind == 'quality':
                 self.quality_busy = False
                 track, measured = payload
-                track.quality = measured
+                track.quality.update(measured)
                 self.refresh_file_rows(set(i for i, row in enumerate(self.result.tracks) if row is track))
                 self.show_details()
             elif kind == 'confirmation':
@@ -387,8 +387,11 @@ class DuplicateReview:
 
     def values(self, index):
         track = self.result.tracks[index]
+        quality = track.quality
+        if (quality.get('spectral_ceiling') or quality.get('upconversion')) and not quality.get('estimated_source_kbps'):
+            quality = {**quality, 'estimated_source_label': 'suspect source'}
         return ('Remove' if index in self.marked else 'Keep',
-                track.path.suffix[1:].upper(), bitrate_label(track.metadata, track.quality),
+                track.path.suffix[1:].upper(), bitrate_label(track.metadata, quality),
                 duration_label(track.duration), f'{track.size / 1_000_000:.1f} MB' if track.size else '—')
 
     def refresh_file_rows(self, indices):
@@ -631,4 +634,3 @@ class DuplicateReview:
             self.runtime.open_folder(path)
 
         self.background(render)
-
