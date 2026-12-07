@@ -19,6 +19,13 @@ CLUTTER = re.compile(
 VERSION = re.compile(
     r'\b(?:(?:original|extended|radio|club|intro|outro|clean|dirty)\s+(?:mix|edit|version)|'
     r'remix(?:ed)?|flip|vip|bootleg|remaster(?:ed)?|rework|mashup|edit|mix|version)\b', re.I)
+TITLE_PREFIX = re.compile(r'^\s*(?:\d{1,3}\s+of\s+\d{1,3}|\d{1,3}(?:[.-]\d{1,3})?)[\s._–—-]+(?=\S)', re.I)
+TITLE_SEPARATOR = re.compile(r'\s+[-−|:]\s*|\s*[-−|:]\s+|\s*[–—｜]\s*|\s*__+\s*')
+NUMBERED_VERSION = re.compile(r'\b(?:v(?:er(?:sion)?)?\.?\s*\d+(?:\.\d+)*|(?:19|20)\d{2})\b', re.I)
+SUFFIX_VERSION = re.compile(
+    rf'(?:{VERSION.pattern}|{NUMBERED_VERSION.pattern})(?:\s+{NUMBERED_VERSION.pattern})?\s*$', re.I)
+SOURCE = re.compile(r'^(?:www\.|https?://)|\.(?:com|net|org|io)\b', re.I)
+FEATURE = re.compile(r'\b(?:feat(?:uring)?|ft)\.?\s+\S', re.I)
 BRACKETS = re.compile(r'[\[(]([^\])]+)[\])]')
 CONNECTORS = {'and', 'x', 'vs', 'with', 'featuring', 'feat', 'ft', 'by'}
 COMMON = CONNECTORS | {'a', 'an', 'the', 'of', 'to', 'at', 'in', 'on', 'it', 'is', 'i', 'you',
@@ -56,6 +63,99 @@ class Name:
     versions: frozenset
     remixers: frozenset
 
+@dataclass(frozen=True)
+class Title:
+    normalized: str
+    compact: str
+    source: str
+
+
+@dataclass(frozen=True)
+class TitleMatch:
+    score: float
+    left: Title
+    right: Title
+
+
+def title_representations(value, *, filename=False, artist=''):
+    """Keep literal and simplified readings of ambiguous filenames and tags."""
+    literal = unicodedata.normalize('NFKC', value)
+    raw = literal
+    raw = re.sub(r'\[[A-Za-z0-9_-]{11}\]\s*$', '', raw)
+    raw = BRACKETS.sub(lambda m: ' ' if SOURCE.search(m[1].strip()) else m[0], raw)
+    raw = CLUTTER.sub(' ', re.sub(r'(?<!_)_(?!_)', ' _ ', raw))
+    raw = re.sub(r'\[\s*\]|\(\s*\)', ' ', raw)
+    source = 'filename' if filename else 'metadata'
+    titles = {}
+
+    def add(phrase):
+        normalized = normalize(phrase)
+        if not normalized:
+            # Connector words can themselves be real titles (e.g. "With").
+            normalized = ' '.join(re.findall(r'[^\W_]+', phrase.casefold()))
+        if normalized:
+            titles.setdefault(normalized, Title(normalized, compact(normalized), source))
+
+    def strip_prefix(phrase):
+        # Strip repeated album/track indices while keeping the literal title too.
+        while match := TITLE_PREFIX.match(phrase):
+            phrase = phrase[match.end():]
+        return phrase
+
+    def strip_versions(phrase):
+        phrase = BRACKETS.sub(
+            lambda m: ' ' if (VERSION.search(m[1]) or NUMBERED_VERSION.fullmatch(m[1].strip())
+                              or FEATURE.match(m[1].strip())) else m[0], phrase)
+        phrase = re.sub(r'\s_\s+([^_]+)$',
+                        lambda m: ' ' if VERSION.search(m[1]) else m[0], phrase)
+        phrase = phrase.strip(' -_–—')
+        while match := SUFFIX_VERSION.search(phrase):
+            phrase = phrase[:match.start()].strip(' -_–—')
+        return phrase
+
+    for text in dict.fromkeys((strip_versions(raw), raw)):
+        clean = strip_prefix(text)
+        # Try the whole string and either side of ambiguous artist separators.
+        for piece in reversed(TITLE_SEPARATOR.split(clean)):
+            if not SUFFIX_VERSION.fullmatch(piece.strip()):
+                add(piece)
+                add(strip_versions(piece))
+        add(clean)
+        add(text)
+        credit = normalize(artist)
+        if credit:
+            plain = normalize(clean)
+            for prefix, suffix in ((credit + ' ', ''), ('', ' ' + credit)):
+                if plain.startswith(prefix) and plain.endswith(suffix):
+                    add(plain[len(prefix):len(plain) - len(suffix)])
+    add(strip_prefix(literal))
+    add(literal)
+    return tuple(titles.values())
+
+
+def title_match(left, right, minimum=70):
+    """Exhaustive search, skipping only comparisons that cannot meet the score."""
+    exact = {title.compact: title for title in reversed(right)}
+    for title in left:
+        if title.compact in exact:
+            return TitleMatch(100, title, exact[title.compact])
+    best = None
+    for first in left:
+        for second in right:
+            threshold = best.score if best else minimum
+            points = 0
+            forms = [(first.compact, second.compact)]
+            if (first.normalized, second.normalized) != forms[0]:
+                forms.append((first.normalized, second.normalized))
+            for a, b in forms:
+                # Indel similarity and SequenceMatcher cannot match more than
+                # the length of the shorter string.
+                if 200 * min(len(a), len(b)) >= threshold * (len(a) + len(b)):
+                    points = max(points, ratio(a, b))
+            if points >= minimum and (best is None or points > best.score):
+                best = TitleMatch(points, first, second)
+    return best
+
 
 def representation(value, artist='', tag_version='', *, filename=False):
     value = LEADING.sub('', value) if filename else value
@@ -67,9 +167,10 @@ def representation(value, artist='', tag_version='', *, filename=False):
     def version(match):
         phrase = match[1]
         labels = VERSION.findall(phrase)
-        if labels:
+        if labels or NUMBERED_VERSION.fullmatch(phrase.strip()):
             versions.update(normalize(label) for label in labels)
-            credit = normalize(re.sub(r'\b\d{4}\b', ' ', VERSION.sub(' ', phrase)))
+            versions.update(normalize(m[0]) for m in NUMBERED_VERSION.finditer(phrase))
+            credit = normalize(NUMBERED_VERSION.sub(' ', VERSION.sub(' ', phrase)))
             if credit:
                 remixers.add(credit)
             return ' '
@@ -80,7 +181,10 @@ def representation(value, artist='', tag_version='', *, filename=False):
     # A download often uses underscores in place of parentheses around version credits.
     core = re.sub(r'\s_\s+([^_]+)$', version, core)
     versions.update(normalize(label) for label in VERSION.findall(core + ' ' + tag_version))
+    if match := SUFFIX_VERSION.search(core):
+        versions.update(normalize(m[0]) for m in NUMBERED_VERSION.finditer(match[0]))
     if tag_version:
+        versions.update(normalize(m[0]) for m in NUMBERED_VERSION.finditer(tag_version))
         credit = normalize(VERSION.sub(' ', tag_version))
         if credit:
             remixers.add(credit)

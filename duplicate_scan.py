@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from itertools import combinations
@@ -21,14 +21,17 @@ import zlib
 import audio_quality
 import dj_sync_runtime as runtime
 import duplicate_audio as acoustics
-from duplicate_names import Name, representation, similarity, fuzz
+from duplicate_names import Name, representation, similarity, title_match, title_representations, fuzz
 
 EXACT = 'Exact duplicate'
-HIGH = 'High-confidence duplicate'
+HIGH = 'Confirmed audio match'
 LIKELY = 'Likely duplicate'
 POSSIBLE = 'Possible duplicate'
-ALTERNATE = 'Alternate version or partial audio match'
-TIERS = (EXACT, HIGH, LIKELY, POSSIBLE, ALTERNATE)
+ALTERNATE = 'Partial audio match'
+SAME_TITLE = 'Same title / possible duplicate'
+POSSIBLE_ALTERNATE = 'Possible alternate version'
+WEAK = 'Weak match'
+TIERS = (EXACT, HIGH, LIKELY, POSSIBLE, SAME_TITLE, ALTERNATE, POSSIBLE_ALTERNATE, WEAK)
 FILE_HASH, PCM_HASH, METADATA, CHROMA, LANDMARKS = (
     'File hash', 'Decoded PCM hash', 'Metadata', 'Chromaprint', 'Spectral landmarks')
 BASE_EXTENSIONS = {'.aac', '.ac3', '.aif', '.aifc', '.aiff', '.alac', '.ape', '.au', '.caf', '.dff',
@@ -37,7 +40,10 @@ BASE_EXTENSIONS = {'.aac', '.ac3', '.aif', '.aifc', '.aiff', '.alac', '.ape', '.
                    '.webm', '.wma', '.wv'}
 AUDIO_METHODS = (CHROMA, LANDMARKS)
 QUALITY = 'Quality'
+BASE_TITLE = 'Base title'
+TITLE_ALGORITHM_VERSION = 4
 ANALYSIS_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+ACOUSTIC_ERRORS = (RuntimeError, ValueError, TypeError, ArithmeticError, AttributeError, IndexError)
 GROUP_SIZE = 16
 
 
@@ -58,6 +64,7 @@ class Track:
     errors: dict = field(default_factory=dict)
     name: Name | None = None
     tagged_name: Name | None = None
+    titles: tuple = ()
 
     @property
     def duration(self):
@@ -73,6 +80,8 @@ class Candidate:
     name_score: float
     duration_difference: float | None
     audio: tuple = ()
+    title_score: float | None = None
+    audio_status: tuple = ()
 
     @property
     def key(self):
@@ -109,6 +118,13 @@ class Cache:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path, timeout=30)
+        try:
+            self.initialize()
+        except sqlite3.Error:
+            self.db.close()
+            raise
+
+    def initialize(self):
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS duplicate_measurements (
                 path TEXT, method TEXT, identity TEXT, version TEXT, payload BLOB,
@@ -136,8 +152,16 @@ class Cache:
             payload = zlib.decompress(row[0])
             if method in AUDIO_METHODS:
                 return acoustics.np.frombuffer(payload, dtype='<u4')
-            return json.loads(payload)
-        except (ValueError, zlib.error):
+            value = json.loads(payload)
+            if method == METADATA:
+                if not (isinstance(value, list) and len(value) == 2 and all(isinstance(part, dict) for part in value)):
+                    return None
+            elif method == QUALITY and not isinstance(value, dict):
+                return None
+            elif method in (FILE_HASH, PCM_HASH) and not isinstance(value, str):
+                return None
+            return value
+        except (TypeError, ValueError, zlib.error):
             return None
 
     def put(self, track, method, version, value):
@@ -146,12 +170,25 @@ class Cache:
                         (str(track.path), method, track.identity, version, zlib.compress(payload, level=1)))
 
     def decisions(self, tracks):
-        by_path = {str(track.path): (i, track.digest) for i, track in enumerate(tracks) if track.digest}
+        by_path = {str(track.path): (i, track.digest) for i, track in enumerate(tracks)
+                   if track.digest and 'File status' not in track.errors}
         decisions = {}
         for a, b, da, db, action in self.db.execute('SELECT * FROM duplicate_decisions'):
             if a in by_path and b in by_path and by_path[a][1] == da and by_path[b][1] == db:
                 decisions[tuple(sorted((by_path[a][0], by_path[b][0])))] = action
         return decisions
+
+
+@contextmanager
+def scan_cache(path, warnings):
+    """Allow a scan to finish when the on-disk cache cannot be opened."""
+    try:
+        cache = Cache(path)
+    except (OSError, sqlite3.Error) as exc:
+        warnings.append(f'Duplicate cache unavailable. Scan will run without saved review decisions: {exc}')
+        cache = Cache(':memory:')
+    with cache:
+        yield cache
 
 
 def review_decision(cache_path, left, right, action, *, identity):
@@ -190,6 +227,8 @@ def trash_candidate(result, candidate, selected, *, cache_path, identity, move):
         raise ValueError('This file was marked Keep both. Restore that pair before moving this file.')
     if not unchanged(track, identity) or not unchanged(keeper, identity):
         raise ValueError('Both copies must still be present and unchanged. Rescan the library.')
+    if candidate.key in decisions:
+        raise ValueError('Restore this reviewed pair before moving either file.')
     move(track.path)
     result.keepers.add(other)
 
@@ -220,6 +259,7 @@ def enumerate_tracks(root, extensions, *, progress, check_cancelled, identity):
             except OSError as exc:
                 track.errors['File status'] = str(exc)
             track.name = representation(path.stem, filename=True)
+            track.titles = title_representations(path.stem, filename=True)
             tracks.append(track)
         progress('Enumerating library', len(tracks), None)
     return sorted(tracks, key=lambda track: str(track.path)), errors, excluded
@@ -264,13 +304,17 @@ def text_evidence(a, b, difference, frequency, population):
     return evidence, strongest, score
 
 
-def compare_pair(a, b, left, right, *, frequency, population, audio, duration_only):
+def compare_pair(a, b, left, right, *, frequency, population, audio, duration_only, title=None, audio_status=()):
     difference = duration_difference(a, b)
     evidence, strong, name_score = text_evidence(a, b, difference, frequency, population)
     versions_a = a.name.versions | (a.tagged_name.versions if a.tagged_name else frozenset())
     versions_b = b.name.versions | (b.tagged_name.versions if b.tagged_name else frozenset())
-    remixes_differ = bool(a.name.remixers and b.name.remixers and not (a.name.remixers & b.name.remixers))
-    alternate = bool((versions_a and versions_b and not (versions_a & versions_b)) or remixes_differ)
+    remixers_a = a.name.remixers | (a.tagged_name.remixers if a.tagged_name else frozenset())
+    remixers_b = b.name.remixers | (b.tagged_name.remixers if b.tagged_name else frozenset())
+    remixes_differ = remixers_a != remixers_b
+    generic = {'original mix', 'extended mix', 'mix', 'version'}
+    alternate = bool(remixes_differ or (versions_a ^ versions_b) - generic
+                     or versions_a and versions_b and not (versions_a & versions_b))
     exact = False
     if a.digest and a.digest == b.digest:
         evidence[FILE_HASH] = ['Identical file contents (SHA-256)']
@@ -287,7 +331,11 @@ def compare_pair(a, b, left, right, *, frequency, population, audio, duration_on
         evidence[match.method] = [f'{note}. Matching audio over {time}']
     if not evidence and duration_only and difference is not None and difference <= 2:
         evidence['Duration only'] = ['Durations within two seconds']
-        strong = 1
+    if title:
+        reason = 'Identical normalized base titles' if title.score == 100 else 'Similar normalized base titles'
+        evidence[BASE_TITLE] = [f'{reason} · {title.score:.1f}/100 score · '
+                                f'A {title.left.source} “{title.left.normalized}” · '
+                                f'B {title.right.source} “{title.right.normalized}”']
     if not evidence:
         return None
     if difference is not None:
@@ -298,12 +346,33 @@ def compare_pair(a, b, left, right, *, frequency, population, audio, duration_on
     if versions_a or versions_b:
         evidence['Version labels'] = [f"A: {', '.join(sorted(versions_a)) or 'unlabeled'} · "
                                       f"B: {', '.join(sorted(versions_b)) or 'unlabeled'}"]
+    if remixers_a or remixers_b:
+        evidence['Version credits'] = [f"A: {', '.join(sorted(remixers_a)) or 'unlabeled'} · "
+                                      f"B: {', '.join(sorted(remixers_b)) or 'unlabeled'}"]
     if alternate:
         evidence['Version comparison'] = ['Different version labels or remixer credits']
-    duration_trim = difference is not None and difference > 15 and not complete_audio
-    tier = (EXACT if exact else HIGH if complete_audio else ALTERNATE if audio or alternate or
-            (duration_trim and strong >= 2) else (POSSIBLE, POSSIBLE, LIKELY, HIGH)[strong])
-    return Candidate(left, right, tier, evidence, name_score, difference, tuple(audio))
+    # Recording evidence takes precedence over a matching title. Explicit
+    # version conflicts still warrant review, even if much of the audio matches.
+    if exact:
+        tier = EXACT
+    elif alternate and (title or strong >= 2):
+        tier = POSSIBLE_ALTERNATE
+    elif complete_audio:
+        tier = HIGH
+    elif audio:
+        tier = ALTERNATE
+    elif title and title.score >= 85:
+        tier = SAME_TITLE
+    elif title:
+        tier = LIKELY if strong >= 2 else POSSIBLE
+    elif strong >= 2:
+        tier = LIKELY
+    elif 'Duration only' in evidence:
+        tier = POSSIBLE
+    else:
+        tier = WEAK
+    return Candidate(left, right, tier, evidence, name_score, difference, tuple(audio),
+                     title.score if title else None, tuple(audio_status))
 
 
 def connected_groups(candidates, check_cancelled):
@@ -328,23 +397,24 @@ def connected_groups(candidates, check_cancelled):
 
 
 def quality_recommendation(a, b, candidate):
+    if candidate.tier not in (EXACT, HIGH):
+        return 'Compare the recordings before choosing a copy. Quality alone does not establish a duplicate.'
+    if candidate.tier == EXACT:
+        return 'Identical contents or decoded samples. Choose based on library references, tags or location.'
     first, second = a.quality, b.quality
     if not first.get('decoded_duration') or not second.get('decoded_duration'):
         return 'Quality recommendation unavailable until both files have decoded measurements.'
-    if candidate.tier == EXACT:
-        return 'Identical contents or decoded samples. Choose based on library references, tags or location.'
-    lead = 'For the shared recording, ' if candidate.tier == ALTERNATE else ''
     forward = audio_quality.compare_quality(first, second)
     reverse = audio_quality.compare_quality(second, first)
     improvements = ('Strong improvement', 'Likely improvement')
     if forward[0] in improvements and reverse[0] not in improvements:
-        return f'{lead}B appears better. {forward[1]}'
+        return f'B appears better. {forward[1]}'
     if reverse[0] in improvements and forward[0] not in improvements:
-        return f'{lead}A appears better. {reverse[1]}'
+        return f'A appears better. {reverse[1]}'
     if (forward[0] == 'Worse candidate') != (reverse[0] == 'Worse candidate'):
         worse, reason = ('B', forward[1]) if forward[0] == 'Worse candidate' else ('A', reverse[1])
-        return f'{lead}review {worse} first. {reason}'
-    return f'{lead}no clear quality preference. {forward[1]}.'
+        return f'Review {worse} first. {reason}'
+    return f'No clear quality preference. {forward[1]}.'
 
 
 def executable_identity(path):
@@ -388,13 +458,17 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
         runtime.check_cancelled()
 
     stats = {'mode': 'Exhaustive' if exhaustive else 'High recall (indexed acoustic alignment)',
+             'title_algorithm_version': TITLE_ALGORITHM_VERSION,
              'exhaustive': exhaustive, 'duration_only_enabled': duration_only, 'dependencies': {}, 'warnings': [],
              'pair_methods_evaluated': Counter(), 'matches_by_method': Counter(), 'cache_hits': Counter()}
-    found = {}
+    found, versions = {}, {}
     for tool in ('ffprobe', 'ffmpeg', 'fpcalc'):
         try:
-            found[tool] = runtime.find_executable(tool, explicit=tools.get(tool) or None)
-        except RuntimeError as exc:
+            executable = runtime.find_executable(tool, explicit=tools.get(tool) or None)
+            version = executable_identity(executable)
+            found[tool] = executable
+            versions[tool] = version
+        except (OSError, RuntimeError) as exc:
             stats['warnings'].append(str(exc))
     if acoustics.np is None:
         stats['warnings'].append('NumPy is missing. See Duplicate Checker setup for local acoustic analysis.')
@@ -403,6 +477,8 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
     stats['dependencies'] = {**found, 'numpy': acoustics.np is not None, 'rapidfuzz': fuzz is not None}
     stats['pair_rules'] = [
         'Every distinct regular audio-file pair receives filename comparison. Available tags are cross-compared.',
+        'Exhaustive base-title comparison uses filename and available tag titles before audio analysis. '
+        'Artist, duration, bitrate, codec, quality and fingerprint results cannot exclude a title pair.',
         'File SHA-256 and decoded PCM SHA-256 compare across the whole library.',
         'No artist, duration, codec, format, bitrate, folder or size gate on candidate eligibility.',
         ('All available fingerprint pairs receive raw bitwise comparisons. If seeded offsets do not verify, '
@@ -423,14 +499,11 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
     if walk_errors or excluded:
         stats['warnings'].append(f'{len(walk_errors)} enumeration errors and {len(excluded)} excluded paths.')
 
-    def tool_version(name):
-        return executable_identity(found[name])
-
     def metadata(path):
-        details = probe(path)
-        return details, details.pop('tags', {})
+        details = dict(probe(path))
+        return details, details.pop('tags', {}) or {}
 
-    def run_operation(track, operation):
+    def run_operation(track, operation, method):
         with runtime.use_tools(found), runtime.use_cancellation(canceled):
             check()
             try:
@@ -441,11 +514,18 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
                     raise ValueError('File changed during analysis.')
                 return value, ''
             except ANALYSIS_ERRORS as exc:
-                return None, str(exc)
+                return None, str(exc) or type(exc).__name__
+            except ACOUSTIC_ERRORS as exc:
+                if method not in AUDIO_METHODS:
+                    raise
+                return None, str(exc) or type(exc).__name__
 
     workers = min(6, max(2, (os.cpu_count() or 2) // 2))
-    with Cache(cache_path) as cache, ThreadPoolExecutor(max_workers=workers) as pool:
+    with scan_cache(cache_path, stats['warnings']) as cache, ThreadPoolExecutor(max_workers=workers) as pool:
+        cache_write_failed = False
+
         def stage(label, method, version, selected, operation, apply):
+            nonlocal cache_write_failed
             total = len(selected)
             progress(label, 0, total)
             for start in range(0, total, GROUP_SIZE):
@@ -457,7 +537,7 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
                         stats['cache_hits'][method] += 1
                         pending.append((track, value, None))
                     else:
-                        pending.append((track, None, pool.submit(run_operation, track, operation)))
+                        pending.append((track, None, pool.submit(run_operation, track, operation, method)))
                 completed = []
                 for track, value, job in pending:
                     if job is not None:
@@ -474,9 +554,14 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
                         apply(track, value)
                 # A decoder can take minutes. Hold the SQLite write lock only
                 # after the batch finishes, so other scans can use the cache.
-                with cache.db:
-                    for track, value in completed:
-                        cache.put(track, method, version, value)
+                if not cache_write_failed:
+                    try:
+                        with cache.db:
+                            for track, value in completed:
+                                cache.put(track, method, version, value)
+                    except sqlite3.Error as exc:
+                        cache_write_failed = True
+                        stats['warnings'].append(f'Could not save duplicate measurements: {exc}')
                 progress(label, min(start + GROUP_SIZE, total), total)
 
         def apply_metadata(track, value):
@@ -484,14 +569,29 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
             if track.tags.get('title'):
                 track.tagged_name = representation(track.tags.get('title', ''), track.tags.get('artist', ''),
                                                    track.tags.get('version') or track.tags.get('mix') or '')
+                track.titles += title_representations(track.tags['title'], artist=track.tags.get('artist', ''))
 
         if 'ffprobe' in found:
-            stage('Reading metadata and duration', METADATA, '2:' + tool_version('ffprobe'), tracks,
+            stage('Reading metadata and duration', METADATA, '2:' + versions['ffprobe'], tracks,
                   lambda path, _: metadata(path), apply_metadata)
+        # Rebuild pair results on every scan. The disk cache holds only file
+        # measurements and explicit review decisions.
+        total_pairs = stats['possible_pairs']
+        title_matches = {}
+        progress('Comparing normalized titles', 0, total_pairs)
+        for number, (left, right) in enumerate(combinations(range(len(tracks)), 2), 1):
+            check()
+            match = title_match(tracks[left].titles, tracks[right].titles)
+            if match:
+                title_matches[left, right] = match
+            if number % 256 == 0 or number == total_pairs:
+                progress('Comparing normalized titles', number, total_pairs)
+        stats['pair_methods_evaluated'][BASE_TITLE] = total_pairs
+
         stage('Hashing file contents', FILE_HASH, '1', tracks,
               lambda path, _: digest(path), lambda track, value: setattr(track, 'digest', value))
         if 'ffmpeg' in found:
-            stage('Hashing decoded audio', PCM_HASH, '1:' + tool_version('ffmpeg'), tracks,
+            stage('Hashing decoded audio', PCM_HASH, '1:' + versions['ffmpeg'], tracks,
                   lambda path, track: acoustics.pcm_hash(path, track.metadata),
                   lambda track, value: setattr(track, 'pcm', value))
         if acoustics.np is not None:
@@ -499,21 +599,32 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
                                             (LANDMARKS, 'ffmpeg', acoustics.spectral_landmarks)):
                 if tool in found:
                     stage(f'Generating {method} fingerprints', method,
-                          f'{acoustics.VERSION}:{tool_version(tool)}', tracks,
+                          f'{acoustics.VERSION}:{versions[tool]}', tracks,
                           lambda path, _: operation(path),
                           lambda track, value: track.fingerprints.update({method: value}))
 
         frequency = Counter(word for track in tracks
                             for word in track.name.words | (track.tagged_name.words if track.tagged_name else frozenset()))
-        fingerprints = {method: {i: acoustics.prepare(track.fingerprints[method]) for i, track in enumerate(tracks)
-                                 if method in track.fingerprints and
-                                 len(track.fingerprints[method]) >= acoustics.MIN_FRAMES[method]}
-                        for method in AUDIO_METHODS}
+        fingerprints = {method: {} for method in AUDIO_METHODS}
         proposals = {}
-        for method, fingerprints_by_index in fingerprints.items():
+        for method, prepared in fingerprints.items():
+            for i, track in enumerate(tracks):
+                check()
+                frames = track.fingerprints.get(method)
+                if frames is None or len(frames) < acoustics.MIN_FRAMES[method]:
+                    continue
+                try:
+                    prepared[i] = acoustics.prepare(frames)
+                except ACOUSTIC_ERRORS as exc:
+                    track.errors[method] = f'Could not prepare fingerprint: {exc}'
             progress(f'Indexing {method}', 0, None)
-            proposals[method] = (set() if exhaustive else
-                                 acoustics.indexed_pairs(fingerprints_by_index, check_cancelled=check))
+            try:
+                proposals[method] = (set() if exhaustive else
+                                     acoustics.indexed_pairs(prepared, check_cancelled=check))
+            except ACOUSTIC_ERRORS as exc:
+                stats['warnings'].append(f'Could not index {method}: {exc}')
+                proposals[method] = set()
+        comparison_errors = Counter()
         stats['acoustic_proposals'] = {method: len(pairs) for method, pairs in proposals.items()}
 
         candidates = {}
@@ -529,19 +640,33 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
             evaluated[FILE_HASH] += int(bool(a.digest and b.digest))
             evaluated[PCM_HASH] += int(bool(a.pcm and b.pcm))
             evaluated['Duration only'] += int(bool(duration_only and a.duration and b.duration))
-            audio = []
+            audio, audio_status = [], []
             for method in AUDIO_METHODS:
                 values = fingerprints[method]
                 if left in values and right in values:
                     evaluated[f'{method} eligible'] += 1
                     if exhaustive or (left, right) in proposals[method]:
                         evaluated[method] += 1
-                        match = acoustics.compare(values[left], values[right], method, exhaustive=exhaustive,
-                                                  check_cancelled=check)
-                        if match:
-                            audio.append(match)
+                        try:
+                            match = acoustics.compare(values[left], values[right], method, exhaustive=exhaustive,
+                                                      check_cancelled=check)
+                        except ACOUSTIC_ERRORS as exc:
+                            comparison_errors[method] += 1
+                            if comparison_errors[method] == 1:
+                                stats['warnings'].append(f'{method} comparison failed: {exc}')
+                            audio_status.append(f'{method}: comparison failed')
+                        else:
+                            if match:
+                                audio.append(match)
+                            else:
+                                audio_status.append(f'{method}: no qualifying alignment')
+                    else:
+                        audio_status.append(f'{method}: pair not selected by audio index')
+                else:
+                    audio_status.append(f'{method}: fingerprint unavailable or too short')
             candidate = compare_pair(a, b, left, right, frequency=frequency, population=len(tracks),
-                                     audio=audio, duration_only=duration_only)
+                                     audio=audio, duration_only=duration_only,
+                                     title=title_matches.get((left, right)), audio_status=audio_status)
             if candidate:
                 candidates[candidate.key] = candidate
                 stats['matches_by_method'].update(candidate.evidence.keys())
@@ -551,10 +676,9 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
         progress('Grouping candidate pairs', 0, len(candidates))
         membership = connected_groups(candidates, check)
         progress('Grouping candidate pairs', len(candidates), len(candidates))
-        decisions = cache.decisions(tracks)
         quality_tracks = [tracks[i] for i in sorted(membership) if tracks[i].metadata]
         if 'ffmpeg' in found and quality_tracks:
-            version = quality_version(preset, found['ffmpeg'])
+            version = f"{audio_quality.VERSION}:{preset}:{versions['ffmpeg']}"
             for track in quality_tracks:
                 check()
                 previous = cache.get(track, QUALITY, version)
@@ -565,6 +689,7 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
         for track in tracks:
             if track.identity and not unchanged(track, identity):
                 track.errors['File status'] = 'File changed during the scan. Rescan before reviewing or moving it.'
+        decisions = cache.decisions(tracks)
 
     stats.update(
         analyzed=sum(bool(track.digest or track.metadata or track.fingerprints) for track in tracks),
@@ -579,14 +704,19 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
                                'missing_fingerprints': sum(method not in track.fingerprints for track in tracks),
                                'analysis_warnings': sum(method in track.errors for track in tracks)}
                       for method, usable in fingerprints.items()},
+        fingerprint_comparison_errors=comparison_errors,
         quality_available_at_scan=sum(bool(track.quality) for track in tracks),
         quality_analysis='Reuse existing measurements at scan time. Analyze remaining files when a pair is opened.',
         unique_candidate_pairs=len(candidates), groups=len(set(membership.values())),
         unmatched_pairs=stats['possible_pairs'] - len(candidates),
         confidence_tiers={tier: sum(pair.tier == tier for pair in candidates.values()) for tier in TIERS},
         dismissed=sum(key in decisions for key in candidates),
+        title_match_candidates=len(title_matches),
+        title_only_candidates=sum(BASE_TITLE in pair.evidence and not pair.evidence.keys() & {
+            'Filename', 'Filename ↔ metadata', 'Metadata title or credits', FILE_HASH, PCM_HASH,
+            CHROMA, LANDMARKS, 'Duration only'} for pair in candidates.values()),
     )
-    for method in ('Filename', 'Filename ↔ metadata', 'Metadata title or credits', FILE_HASH, PCM_HASH,
+    for method in ('Filename', BASE_TITLE, 'Filename ↔ metadata', 'Metadata title or credits', FILE_HASH, PCM_HASH,
                    CHROMA, LANDMARKS, 'Duration only'):
         stats['pair_methods_evaluated'].setdefault(method, 0)
         stats['matches_by_method'].setdefault(method, 0)
@@ -596,7 +726,10 @@ def scan(root, *, cache_path, report_dir, tools, preset, quality_database, exten
         stats['warnings'].append('Some metadata or decoded audio evidence was incomplete. See the per-file report.')
     result = ScanResult(root, tracks, candidates, membership, decisions, stats)
     if report_dir is not None:
-        result.report = write_report(result, report_dir)
+        try:
+            result.report = write_report(result, report_dir)
+        except (OSError, ValueError) as exc:
+            stats['warnings'].append(f'Could not write duplicate report: {exc}')
     return result
 
 
@@ -624,7 +757,7 @@ def reuse_quality(database, tracks, stats, preset):
                                          "AND status='PASS_BASIC_SCREEN' GROUP BY output_file"):
                 if path in by_path:
                     by_path[path].downloaded = date or ''
-    except (OSError, ValueError, sqlite3.Error) as exc:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error) as exc:
         stats['warnings'].append(f'Could not read existing quality history: {exc}')
 
 
@@ -635,6 +768,7 @@ def write_report(result, directory):
     temporary = path.with_suffix('.tmp')
     data = {**result.stats, 'root': str(result.root),
             'files': [{'path': str(track.path), 'metadata': track.metadata, 'tags': track.tags,
+                       'normalized_titles': [asdict(title) for title in track.titles],
                        'errors': track.errors, 'fingerprints': {key: len(fp) for key, fp in track.fingerprints.items()},
                        'file_hash_available': bool(track.digest), 'pcm_hash_available': bool(track.pcm)}
                       for track in result.tracks],

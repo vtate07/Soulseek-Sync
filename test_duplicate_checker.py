@@ -3,10 +3,12 @@
 from contextlib import closing, contextmanager
 from itertools import combinations
 from pathlib import Path
+import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -14,8 +16,9 @@ import wave
 
 import duplicate_audio
 from duplicate_references import find_references
-from duplicate_review_gui import DISMISSED, UNMATCHED, review_rows
-from duplicate_scan import EXACT, POSSIBLE, measure_quality, review_decision, trash_candidate
+from duplicate_review_gui import DISMISSED, UNMATCHED, DuplicateReview, review_rows
+from duplicate_scan import (EXACT, POSSIBLE, SAME_TITLE, POSSIBLE_ALTERNATE, quality_recommendation, measure_quality,
+                            review_decision, trash_candidate)
 import soulseek_dj_sync as sync
 
 
@@ -64,6 +67,96 @@ def only_probe(tool, **_):
 
 
 class FilenameAndReviewTests(unittest.TestCase):
+    def test_independent_title_pass_reaches_review_despite_conflicting_signals(self):
+        specs = {
+            '16 Freed From Desire.mp3': {'duration': 233, 'kbps': 128,
+                                         'tags': {'title': 'Wrong Song', 'artist': 'Nobody'}},
+            '16 16 Freed From Desire.aiff': {'duration': 231},
+            'Freed from desire (Extended mix).mp3': {'duration': 278, 'kbps': 320,
+                                                    'tags': {'title': 'Different', 'artist': 'Else'}},
+            'Freed From Desire (Original Mix).mp3': {'duration': 233},
+            'Gala - Freed From Desire.mp3': {'duration': 233},
+            'Freed_From_Desire.mp3': {'duration': 233},
+            'FreedFromDesire.mp3': {'duration': 233},
+            'Freed From Desire (2024 Version) (Diplo Extended Mix).mp3': {'duration': 260},
+            'Freed From Desire (Hsp Club Mix).mp3': {'duration': 260},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'Updated Mixxx'
+            root.mkdir()
+            for index, name in enumerate(specs):
+                (root / name).write_bytes(f'unrelated encoded audio bytes {index}'.encode())
+            with app_sandbox(directory, probe=lambda path, **_: dict(specs[path.name]), tool_lookup=only_probe):
+                result = sync.library_duplicates(root)
+            rows = mapped_pairs(result)
+            first = '16 Freed From Desire.mp3'
+            pair = frozenset((first, 'Freed from desire (Extended mix).mp3'))
+            self.assertEqual(rows[pair].tier, SAME_TITLE)
+            self.assertIn('Identical normalized base titles', rows[pair].evidence['Base title'][0])
+            for name in list(specs)[1:]:
+                with self.subTest(name=name):
+                    self.assertEqual(rows[frozenset((first, name))].title_score, 100)
+            for name in list(specs)[-2:]:
+                self.assertEqual(rows[frozenset((first, name))].tier, POSSIBLE_ALTERNATE)
+            self.assertEqual(result.stats['matches_by_method']['Base title'],
+                             sum('Base title' in item.evidence for item in result.candidates.values()))
+            self.assertIn(pair, mapped_pairs(result, review_rows(result)))
+
+    def test_title_only_matches_with_no_tools_and_a_failed_report_write(self):
+        fixtures = (
+            ('Completely Different Artist - Éon - Radio Edit.opus', 'Eon.m4b', 100),
+            ('Long Artist Credit - Luminous Waterfall - More Credit.spx',
+             'Different Long Credit - Luminous Waterfal.aac', 96),
+            ('02-16 Late Night Stars v2.ogg', 'LateNightStars.flac', 100),
+            ('[ClubSource.net] Paper Mountains [2017 Remaster].tak',
+             'Paper Mountains (2024 Version).wv', 100),
+            ('7 - I.aif', 'Another Credit - I.mka', 100),
+        )
+
+        def missing(tool, **kwargs):
+            raise RuntimeError(f'{tool} unavailable')
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'tracks'
+            root.mkdir()
+            for left, right, _ in fixtures:
+                for name in (left, right):
+                    # Unique, unsupported bytes force a genuine title route.
+                    (root / name).write_bytes(name.encode())
+            report_path = Path(directory) / 'DJ Sync Reports'
+            report_path.write_text('A file already occupies the report directory')
+            with app_sandbox(directory, tool_lookup=missing):
+                result = sync.library_duplicates(root)
+                rescanned = sync.library_duplicates(root)
+            rows = mapped_pairs(result)
+            for left, right, minimum in fixtures:
+                with self.subTest(left=left, right=right):
+                    pair = rows[frozenset((left, right))]
+                    self.assertGreaterEqual(pair.title_score, minimum)
+                    self.assertEqual(pair.audio, ())
+                    self.assertNotIn('Metadata title or credits', pair.evidence)
+            self.assertGreaterEqual(result.stats['title_only_candidates'], 1)
+            self.assertEqual(result.stats['pair_methods_evaluated']['Base title'], 45)
+            self.assertEqual(result.stats['metadata_failures'], 10)
+            self.assertTrue(any('Could not write duplicate report' in warning for warning in result.stats['warnings']))
+            self.assertEqual(set(rows), set(mapped_pairs(rescanned)))
+            self.assertEqual(rescanned.stats['cache_hits']['File hash'], 10)
+
+    def test_corrupt_measurement_database_does_not_block_title_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            root = workspace / 'library'
+            root.mkdir()
+            names = ('Early Flight.mp3', '13 EarlyFlight (VIP).opus')
+            for name in names:
+                (root / name).write_bytes(name.encode())
+            with app_sandbox(directory, tool_lookup=only_probe, probe=lambda *_a, **_kw: {}) as cache:
+                cache.write_bytes(b'invalid SQLite header')
+                result = sync.library_duplicates(root)
+            self.assertEqual(mapped_pairs(result)[frozenset(names)].title_score, 100)
+            self.assertTrue(any('Duplicate cache unavailable' in warning for warning in result.stats['warnings']))
+            self.assertEqual(cache.read_bytes(), b'invalid SQLite header')
+
     def test_nine_reported_pairs_and_real_name_aliases_reach_default_review(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'Updated Mixxx'
@@ -143,6 +236,9 @@ class FilenameAndReviewTests(unittest.TestCase):
                         trash_candidate(second, second.candidates[(1, 2)], 1, cache_path=cache,
                                         identity=sync.quality_identity, move=move)
                     review_decision(cache, a, b, 'Dismissed as not a duplicate', identity=sync.quality_identity)
+                    with self.assertRaisesRegex(ValueError, 'Restore this reviewed pair'):
+                        trash_candidate(second, pair, 0, cache_path=cache,
+                                        identity=sync.quality_identity, move=move)
                     a.path.write_bytes(b'updated source')
                     with self.assertRaisesRegex(ValueError, 'unchanged'):
                         trash_candidate(second, pair, 0, cache_path=cache, identity=sync.quality_identity, move=move)
@@ -336,6 +432,70 @@ class AcousticTests(unittest.TestCase):
             pair = mapped_pairs(result)[frozenset((a.name, b.name))]
             self.assertIn('Chromaprint', pair.evidence)
             self.assertTrue(any(min(match.left_start, match.right_start) > 120 for match in pair.audio))
+
+    def test_same_title_with_two_genuinely_different_recordings_and_real_tags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            music = workspace / 'library'
+            music.mkdir()
+            a, b = (music / name for name in
+                    ('16 Freed From Desire.mp3', 'Freed from desire (Extended mix).mp3'))
+            for i, (target, duration, seed, rate) in enumerate(((a, 23, 249, '128k'), (b, 71, 92375, '320k'))):
+                staging = workspace / f'input-{i}.wav'
+                recording(staging, duration, seed)
+                self.convert(staging, target, '-b:a', rate, '-metadata', f'title=Conflicting Tag {i}',
+                             '-metadata', f'artist=Artist {i}')
+            before = {path: (sync.quality_identity(path), sync.audio_digest(path)) for path in (a, b)}
+            with app_sandbox(directory):
+                result = sync.library_duplicates(music, exhaustive=True)
+                pair = mapped_pairs(result)[frozenset((a.name, b.name))]
+                self.assertEqual(pair.tier, SAME_TITLE)
+                self.assertEqual(pair.title_score, 100)
+                self.assertEqual(pair.audio, ())
+                self.assertGreater(pair.duration_difference, 45)
+                self.assertEqual([track.metadata['kbps'] for track in result.tracks], [128, 320])
+                self.assertEqual(result.stats['pair_methods_evaluated']['Chromaprint'], 1)
+                self.assertEqual(result.stats['pair_methods_evaluated']['Spectral landmarks'], 1)
+                self.assertTrue(all('no qualifying alignment' in status for status in pair.audio_status))
+                for track in result.tracks:
+                    track.quality = {'decoded_duration': track.duration}
+                self.assertIn('Compare the recordings', quality_recommendation(*result.tracks, pair))
+
+                with patch.object(duplicate_audio, 'compare', side_effect=AttributeError('simulated audio failure')):
+                    failed_audio = sync.library_duplicates(music, exhaustive=True)
+                self.assertEqual(failed_audio.stats['fingerprint_comparison_errors'], {
+                    'Chromaprint': 1, 'Spectral landmarks': 1})
+                self.assertEqual(mapped_pairs(failed_audio)[frozenset((a.name, b.name))].tier, SAME_TITLE)
+
+                if os.environ.get('DJ_SYNC_TEST_TK') == '1':
+                    self.verify_tk_review(music, a, b)
+            self.assertEqual(before, {path: (sync.quality_identity(path), sync.audio_digest(path)) for path in (a, b)})
+
+    def verify_tk_review(self, music, a, b):
+        import tkinter as tk
+        from tkinter import ttk
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        app = SimpleNamespace(root=root, tk=tk, ttk=ttk, runtime=sync.runtime, engine=sync)
+        review = DuplicateReview(app, music)
+        review.window.withdraw()
+        # Let the production worker, queue and Treeview render the scan.
+        deadline = time.monotonic() + 15
+        while review.busy and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.01)
+        self.assertFalse(review.busy, review.status.get())
+        self.assertEqual(review.tier.get(), 'All confidence tiers')
+        rows = review.tree.get_children()
+        self.assertEqual(len(rows), 1)
+        values = review.tree.item(rows[0], 'values')
+        self.assertEqual(values[1:4], (SAME_TITLE, a.name, b.name))
+        self.assertEqual(str(values[-1]), '100')
+        self.assertIn('Identical normalized base titles', review.evidence.get('1.0', 'end'))
+        self.assertTrue(all(widget.tag_ranges('track_summary') for widget in review.detail))
+        review.window.destroy()
 
     def test_exhaustive_search_works_without_anchor_votes(self):
         np = duplicate_audio.np

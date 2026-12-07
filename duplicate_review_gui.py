@@ -35,10 +35,11 @@ def track_details(track):
                          for i, peak in enumerate(peaks, 1))
     codec = metadata.get('codec') or 'unknown codec'
     return '\n'.join((
-        track.path.name, str(track.path),
+        track.path.name,
         f"Duration  {number(track.duration, 's', 2)}",
-        f"Format  {track.path.suffix[1:].upper()} · {codec} · {metadata.get('container') or 'unknown container'}",
         f"Declared bitrate  {number(metadata.get('kbps'), 'kbps', 1)}",
+        str(track.path),
+        f"Format  {track.path.suffix[1:].upper()} · {codec} · {metadata.get('container') or 'unknown container'}",
         f"Sample rate  {number(metadata.get('sample_rate'), 'Hz')}    Bit depth  {number(metadata.get('bit_depth'), 'bit')}",
         f'Estimated source  {quality.get("source_quality") or "Unavailable"}',
         f"Spectral cutoff  {number(quality.get('cutoff_hz'), 'Hz')}",
@@ -46,6 +47,7 @@ def track_details(track):
         f'Size  {track.size:,} bytes',
         f'Created  {date(track.created)}    Modified  {date(track.modified)}',
         f'Downloaded  {track.downloaded or "Unknown"}',
+        f'Tag title  {track.tags.get("title") or "Unavailable"}',
         f'Audio quality  {quality.get("status") or "Unavailable"}',
         quality.get('reason') or '',
         *[f'{method} · {error}' for method, error in track.errors.items()],
@@ -68,6 +70,8 @@ def review_rows(result, view=CANDIDATES, tier='All confidence tiers', search='',
 
 class DuplicateReview:
     def __init__(self, app, folder):
+        from tkinter import font
+
         self.app, self.engine, self.runtime = app, app.engine, app.runtime
         self.root = Path(folder)
         self.cache_path = self.engine.DATA / 'duplicates.sqlite3'
@@ -138,17 +142,17 @@ class DuplicateReview:
         confidence_controls = ttk.Frame(main)
         confidence_controls.pack(fill='x', pady=(4, 0))
         self.confidence_buttons = []
-        for tier in ('All confidence tiers', *TIERS):
+        for i, tier in enumerate(('All confidence tiers', *TIERS)):
             button = ttk.Button(confidence_controls, command=lambda value=tier: self.show_tier(value), state='disabled')
-            button.pack(side='left', padx=(0, 4))
+            button.grid(row=i // 5, column=i % 5, padx=(0, 4), sticky='w')
             self.confidence_buttons.append(button)
 
         table = ttk.Frame(main)
         table.pack(fill='both', expand=True, pady=(5, 2))
         self.tree = ttk.Treeview(table, show='headings', selectmode='browse',
-                                 columns=('group', 'tier', 'a', 'b', 'score'), height=9)
+                                 columns=('group', 'tier', 'a', 'b', 'score', 'title_score'), height=9)
         for key, label, width in (('group', 'Group', 65), ('tier', 'Confidence', 220),
-                                   ('a', 'File A', 325), ('b', 'File B', 325), ('score', 'Name score', 95)):
+                                   ('a', 'File A', 325), ('b', 'File B', 325), ('score', 'Name score', 95), ('title_score', 'Title score', 95)):
             self.tree.heading(key, text=label)
             self.tree.column(key, width=width, stretch=key in ('a', 'b'))
         for orient, position, command in (('vertical', {'row': 0, 'column': 1, 'sticky': 'ns'}, self.tree.yview),
@@ -176,10 +180,13 @@ class DuplicateReview:
         pair_panel.columnconfigure(1, weight=1, uniform='file')
         pair_panel.rowconfigure(0, weight=1)
         self.detail, self.file_buttons = [], []
+        self.track_summary_font = font.nametofont('TkDefaultFont', root=window).copy()
+        self.track_summary_font.configure(weight='bold')
         for i, label in enumerate(('File A', 'File B')):
             panel = ttk.LabelFrame(pair_panel, text=label, padding=5)
             panel.grid(row=0, column=i, sticky='nsew', padx=(0, 4) if i == 0 else (4, 0))
             details = self.text_panel(panel, 12)
+            details.tag_configure('track_summary', font=self.track_summary_font, spacing3=3)
             self.detail.append(details)
             actions = ttk.Frame(panel)
             actions.pack(fill='x', pady=(4, 0))
@@ -232,7 +239,7 @@ class DuplicateReview:
     def help(self):
         self.app.messagebox.showinfo(
             'Duplicate checker setup',
-            'High recall compares every filename and available tag pair and searches indexed audio alignments.\n\n'
+            'Both modes compare all base titles, filenames and available tags. High recall searches indexed audio alignments.\n\n'
             'Exhaustive also searches fixed offsets for unseeded audio pairs. Large libraries can take hours.\n\n'
             'Install FFmpeg and Chromaprint (on macOS: brew install ffmpeg chromaprint). '
             'Install Python dependencies into the app environment with '
@@ -283,6 +290,9 @@ class DuplicateReview:
                     self.result = payload
                     self.removed.clear()
                     self.skipped.clear()
+                    self.view.set(CANDIDATES)
+                    self.tier.set('All confidence tiers')
+                    self.search.set('')
                     self.report_button.configure(state='normal' if payload.report else 'disabled')
                     self.refresh(reset=True)
                     self.summary()
@@ -319,6 +329,9 @@ class DuplicateReview:
         parts = [f"{stats['unique_candidate_pairs']:,} candidate pairs · {stats['groups']:,} groups",
                  f"{stats['analyzed']:,}/{stats['discovered']:,} files analyzed",
                  f"{stats['metadata_failures']:,} without metadata"]
+        dismissed = sum(key in self.result.candidates for key in self.result.decisions)
+        if dismissed:
+            parts.append(f'{dismissed:,} dismissed or kept (see review filter)')
         parts.extend(f"{method} {counts['successes']:,}/{stats['discovered']:,}"
                      for method, counts in stats['fingerprints'].items())
         if stats['warnings']:
@@ -328,9 +341,10 @@ class DuplicateReview:
         active = [pair for pair in self.result.candidates.values()
                   if pair.key not in self.result.decisions and not (set(pair.key) & self.removed)]
         counts = Counter(pair.tier for pair in active)
-        tiers = ('All', 'Exact', 'High confidence', 'Likely', 'Possible', 'Alternate / partial')
+        labels = ('All', 'Exact', 'Confirmed audio', 'Likely', 'Possible', 'Same title',
+                  'Audio partial', 'Alternate', 'Weak')
         quantities = (len(active), *(counts[tier] for tier in TIERS))
-        for button, title, count in zip(self.confidence_buttons, tiers, quantities):
+        for button, title, count in zip(self.confidence_buttons, labels, quantities):
             button.configure(text=f'{title} ({count:,})', state='normal')
 
     def show_tier(self, tier):
@@ -375,13 +389,19 @@ class DuplicateReview:
             ordered = sorted(pairs, key=sort_key)
             more = len(ordered) > offset + PAGE_SIZE
             page = ordered[offset:offset + PAGE_SIZE]
+        if not page and self.page and view != UNMATCHED:
+            self.page = max(0, (len(ordered) - 1) // PAGE_SIZE)
+            self.refresh()
+            return
         self.visible.extend(page)
         for i, pair in enumerate(page):
             a, b = (self.result.tracks[index].path.name for index in pair.key)
-            tier = self.result.decisions.get(pair.key) or pair.tier
+            decision = self.result.decisions.get(pair.key)
+            tier = f'{pair.tier} · {decision}' if decision else pair.tier
             group = self.result.groups[pair.left] if pair.key in self.result.candidates else '—'
             self.tree.insert('', 'end', iid=str(i), values=(group, tier, a, b,
-                                                            f'{pair.name_score:.0f}' if pair.name_score else '—'))
+                                                            f'{pair.name_score:.0f}' if pair.name_score else '—',
+                                                            f'{pair.title_score:.0f}' if pair.title_score else '—'))
         if page:
             self.tree.selection_set('0')
         self.page_label.set(f'{offset + 1:,}–{offset + len(page):,}' if page else 'No pairs in this view')
@@ -394,10 +414,12 @@ class DuplicateReview:
         return self.visible[int(items[0])] if items and int(items[0]) < len(self.visible) else None
 
     @staticmethod
-    def set_text(widget, value):
+    def set_text(widget, value, *, highlight_summary=False):
         widget.configure(state='normal')
         widget.delete('1.0', 'end')
         widget.insert('1.0', value)
+        if highlight_summary:
+            widget.tag_add('track_summary', '1.0', '4.0')
         widget.configure(state='disabled')
 
     def show_pair(self, _event=None):
@@ -418,8 +440,10 @@ class DuplicateReview:
         if pair:
             a, b = (self.result.tracks[i] for i in pair.key)
             for widget, track in zip(self.detail, (a, b)):
-                self.set_text(widget, track_details(track))
-            lines = [f'{method} · {reason}' for method, reasons in pair.evidence.items() for reason in reasons]
+                self.set_text(widget, track_details(track), highlight_summary=True)
+            lines = [f'Classification · {pair.tier}']
+            lines.extend(f'{method} · {reason}' for method, reasons in pair.evidence.items() for reason in reasons)
+            lines.extend(pair.audio_status)
             if pair.key in self.result.candidates:
                 lines.append(quality_recommendation(a, b, pair))
             elif pair.duration_difference is not None:
@@ -551,7 +575,7 @@ class DuplicateReview:
         self.background(lookup)
 
     def ask_trash(self, result, pair, selected, references, warnings):
-        if self.busy or result is not self.result or selected in self.removed:
+        if self.busy or result is not self.result or selected in self.removed or pair.key in result.decisions:
             return
         path = result.tracks[selected].path
         other = result.tracks[pair.right if selected == pair.left else pair.left].path

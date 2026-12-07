@@ -205,7 +205,14 @@ def alignment_seeds(left, right):
 
 
 def window_scores(left, right, width):
-    errors = np.bitwise_count(left ^ right)
+    differences = left ^ right
+    if hasattr(np, 'bitwise_count'):
+        errors = np.bitwise_count(differences)
+    else:
+        # NumPy 1.x can still score the same bits without a 32-bit popcount.
+        byte_counts = np.array([int.bit_count(i) for i in range(256)], dtype=np.uint8)
+        octets = differences.view(np.uint8).reshape(*differences.shape, 4)
+        errors = byte_counts[octets].sum(axis=-1, dtype=np.uint8)
     # A constant/near-silent fingerprint should not confirm a recording.
     valid = (left != 0) & (right != 0)
     errors = np.where(valid, errors, 16)
