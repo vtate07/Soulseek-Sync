@@ -21,6 +21,13 @@ class OverhaulTests(unittest.TestCase):
                 reason, _ = sync.assess(item, candidate, require_extended=False)
                 self.assertEqual(not reason, accepted, reason)
 
+    def test_requested_radio_edit_does_not_accept_an_explicit_extended_mix(self):
+        item = {'artist': 'Original Artist', 'title': 'Example Song (Radio Edit)', 'seconds': 200}
+        filename = 'Original Artist - Example Song (Extended Mix).mp3'
+        offer = sync.Candidate(200, f'Peer/{filename}', filename, '.mp3', 'query')
+        reason, _ = sync.assess(item, offer, require_extended=False)
+        self.assertIn('requested mix or edit', reason)
+
     def test_new_download_marker_cleanup_keeps_track_artwork_and_comments(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'fixture.mp3'

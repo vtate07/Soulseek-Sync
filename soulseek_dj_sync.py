@@ -2472,8 +2472,11 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3, c
         else:
             return identity.reason, 0
     before, offered = release_form(original), release_form(proposed)
-    if before and offered and {before, offered} & {'7-inch', '12-inch'} and before != offered and not compare_release:
-        return 'Release version differs from the requested inch mix', 0
+    if before and offered and before != offered and not compare_release:
+        if {before, offered} & {'7-inch', '12-inch'}:
+            return 'Release version differs from the requested inch mix', 0
+        if not require_extended and 'radio edit' in (before, offered):
+            return 'Release version differs from the requested mix or edit', 0
     if compare_release and offered and offered != before and not orig_versions:
         return '', 0.94 if identity.source == 'filename' else 0.92
     issue, score = duration_match(item.get('seconds') or 0, cand.seconds, original, proposed,
@@ -2732,7 +2735,10 @@ def youtube_source_for(item, runner=None):
             offered = soulseek_title(original)
             left = _title_parts(wanted, item.get('remixers') or ())
             right = _title_parts(offered, original.get('remixers') or ())
-            if left == right and nrm(original.get('artist')) == nrm(item.get('artist')):
+            release, uploaded_release = release_form(wanted), release_form(offered)
+            matching_release = not (release and uploaded_release and release != uploaded_release and
+                                    {release, uploaded_release} & {'radio edit', '7-inch', '12-inch'})
+            if left == right and matching_release and nrm(original.get('artist')) == nrm(item.get('artist')):
                 return {**item, 'youtube_title': original.get('youtube_title')}
     credits = credit_info(item)
     queries = [f'{artist} - {source_title(credits)}' for artist in artist_variants(item, limit=2)]
