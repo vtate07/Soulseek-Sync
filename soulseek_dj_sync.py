@@ -606,6 +606,12 @@ def quality_rank(analysis):
     return int(analysis['status'] == 'REVIEW')
 
 
+def playable_source_order(quality):
+    severe_clipping = any(audio_quality.clipping_matches(peak, audio_quality.SUBSTANTIAL_CLIPPING)
+                          for analysis in quality['measurements'] for peak in analysis.get('channel_peaks', ()))
+    return quality['rank'], severe_clipping
+
+
 def audit_quality(analysis):
     meta = analysis['metadata']
     return dict(input_codec=meta.get('codec'), input_bitrate=round(meta['kbps']) if 'kbps' in meta else None,
@@ -3647,8 +3653,8 @@ def download_soulseek_candidates(playlist, item, destination, candidates, diagno
         def consider(prepared, audit, quality, extracted):
             nonlocal best
             diagnostics.append(f'Playable candidate {candidate.remote_path}: {audit["reason"]}')
-            if best is None or quality['rank'] < best[2]['rank'] or (
-                    quality['rank'] == best[2]['rank'] and audio_quality.quality_gain(
+            if best is None or playable_source_order(quality) < playable_source_order(best[2]) or (
+                    playable_source_order(quality) == playable_source_order(best[2]) and audio_quality.quality_gain(
                         best[2]['measurements'][-1], quality['measurements'][-1])):
                 folder = (Path(staging.enter_context(tempfile.TemporaryDirectory(prefix='ranked-', dir=DATA)))
                           if best is None else best[0].parent)
@@ -3773,7 +3779,7 @@ def download_with_fallback(playlist, item, destination, *, existing=None, progre
 
     def remember_lower(path, audit, quality, extracted, candidate):
         nonlocal last_resort
-        if last_resort and last_resort[2]['rank'] <= quality['rank']:
+        if last_resort and playable_source_order(last_resort[2]) <= playable_source_order(quality):
             return
         DATA.mkdir(parents=True, exist_ok=True)
         folder = Path(staging.enter_context(tempfile.TemporaryDirectory(prefix='fallback-', dir=DATA)))

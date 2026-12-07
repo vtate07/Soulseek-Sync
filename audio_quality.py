@@ -447,7 +447,7 @@ def assess(evidence, *, policy_error=None, expected_duration=None, preset=None):
 
 
 def is_lossless_codec(codec):
-    return codec in ('flac', 'alac', 'ape') or bool(
+    return codec in ('flac', 'alac', 'ape', 'tta', 'tak', 'shorten', 'wmalossless', 'mlp', 'truehd', 'mp4als') or bool(
         re.fullmatch(r'pcm_[suf](?:8|16|24|32|64)(?:le|be)?(?:_planar)?', codec))
 
 
