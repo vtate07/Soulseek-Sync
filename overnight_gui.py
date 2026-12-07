@@ -256,7 +256,8 @@ class Controller:
                                 cfg = {**cfg, 'output_dir': args[0]}
                                 library_cfg = cfg
                                 manual_library = None
-                            catalog()
+                                self.catalog_cancel.clear()
+                            catalog('folder_catalog' if args else 'catalog')
                         elif name in ('start', 'load', 'new'):
                             if scheduler and scheduler.state['mode'] != 'ended':
                                 raise ValueError('Stop or finish the loaded session before opening another')
@@ -361,6 +362,7 @@ class OvernightWindow:
         self.closing = False
         self.can_run = can_run
         self.starting = False
+        self.choosing_folder = False
         self.closed = False
         self.input_error = ''
         self.state = None
@@ -585,8 +587,9 @@ class OvernightWindow:
             self.library_path.set(str(Path(folder).resolve()))
             self.hidden_tracks.clear()
             self.catalog = []
+            self.choosing_folder = True
             self.refresh()
-            self.controller.catalog_cancel.clear()
+            self.controller.catalog_cancel.set()
             self.controller.send('catalog', self.library_path.get())
 
     def exclude_selected(self):
@@ -647,7 +650,10 @@ class OvernightWindow:
         try:
             while True:
                 name, data = self.controller.events.get_nowait()
-                if name in ('catalog', 'marked_replaced', 'manual_queue'):
+                if name in ('catalog', 'folder_catalog', 'marked_replaced', 'manual_queue'):
+                    if self.choosing_folder and name != 'folder_catalog':
+                        continue
+                    self.choosing_folder = False
                     if name != 'catalog':
                         self.starting = False
                     self.set_catalog(*data)
@@ -682,6 +688,7 @@ class OvernightWindow:
                     self.update_buttons()
                 else:
                     self.starting = False
+                    self.choosing_folder = False
                     self.show_error(data)
                     self.update_buttons()
         except Empty:
@@ -843,7 +850,7 @@ class OvernightWindow:
         method = inspection.get('bitrate_method')
         self.measurement_confidence.set(method if method and method.startswith('Unknown') else
                                         f'Confidence · {confidence}' if confidence else '')
-        self.choose.configure(state='disabled' if self.active else 'normal')
+        self.choose.configure(state='disabled' if self.active or self.choosing_folder else 'normal')
         available = not (self.starting or self.closed or self.closing or self.looking_up)
         draft = available and not self.state
         for widget in (self.query_input, *self.lookup_buttons):

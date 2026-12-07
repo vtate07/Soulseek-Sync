@@ -42,6 +42,28 @@ class ManualOvernightTests(unittest.TestCase):
                 'manual_request': manual, 'priority': priority,
                 'item': {'artist': 'Artist', 'title': path.stem, 'uri': '', 'seconds': 0}}
 
+    def test_chosen_folder_catalog_replaces_original_scan_results(self):
+        original = self.file(self.library, 'Original.mp3')
+        other = self.root / 'Alternate Library'
+        selected = self.file(other, 'Chosen.mp3')
+
+        def discover(cfg):
+            path, = Path(cfg['output_dir']).glob('*.mp3')
+            return [self.request(path, manual=False, priority=3)]
+
+        controller = gui.Controller(self.cfg, store=self.store, discover=discover)
+        try:
+            name, (tracks, _) = controller.events.get(timeout=3)
+            self.assertEqual(name, 'catalog')
+            self.assertEqual([t['path'] for t in tracks], [str(original)])
+            controller.send('catalog', str(other))
+            name, (tracks, _) = controller.events.get(timeout=3)
+            self.assertEqual(name, 'folder_catalog')
+            self.assertEqual([t['path'] for t in tracks], [str(selected)])
+        finally:
+            controller.send('shutdown')
+            controller.thread.join(3)
+
     def save_quality(self, path, *, review=False, last_resort=False, cutoff_hz=20000):
         evidence = {'metadata': {'codec': 'mp3', 'kbps': 320, 'duration': 240, 'sample_rate': 48000},
                     'decoded_duration': 240, 'cutoff_hz': cutoff_hz, 'high_band_db': -12}
