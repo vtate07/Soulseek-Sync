@@ -1,8 +1,8 @@
 """Tk review window for the existing Library Duplicates menu."""
 
-from collections import Counter
 from datetime import datetime
-from itertools import islice
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 import queue
 import shutil
@@ -11,10 +11,11 @@ import threading
 
 from duplicate_references import find_references
 from duplicate_waveform import METHOD as WAVEFORM
-from duplicate_scan import TIERS, measure_quality, quality_recommendation, review_decision, trash_candidate
+from duplicate_scan import (EXACT, HIGH, TIERS, connected_groups, measure_quality,
+                            quality_recommendation, review_decisions, trash_candidate, unchanged)
+from quality_display import bitrate_label, duration_label
 
 
-PAGE_SIZE = 160
 HIGH_RECALL = 'High recall'
 EXHAUSTIVE = 'Exhaustive'
 CANDIDATES = 'Candidates'
@@ -71,162 +72,176 @@ def review_rows(result, view=CANDIDATES, tier='All confidence tiers', search='',
         yield pair
 
 
+@dataclass(frozen=True)
+class ReviewGroup:
+    anchor: int
+    files: tuple
+    pairs: tuple
+
+    @property
+    def label(self):
+        tiers = {pair.tier for pair in self.pairs}
+        preferred = min(tiers, key=lambda tier: TIERS.index(tier) if tier in TIERS else len(TIERS))
+        return f'{preferred} · mixed evidence' if len(tiers) > 1 else preferred
+
+
+def group_review_rows(pairs):
+    """Group confirmed recordings, then show every remaining direct relationship.
+
+    Weak links between recordings do not merge entire sections of the library.
+    A file can appear in several groups, sharing one removal selection.
+    """
+    pairs = tuple(pairs)
+    links = defaultdict(list)
+    for pair in pairs:
+        for index in pair.key:
+            links[index].append(pair)
+    recording = connected_groups((p.key for p in pairs if p.tier in (EXACT, HIGH)), lambda: None)
+    cohorts = defaultdict(list)
+    for index, group in recording.items():
+        cohorts[group].append(index)
+    covered = set()
+    for indices in cohorts.values():
+        edges = {p.key: p for index in indices for p in links[index] if p.key not in covered}
+        if edges:
+            covered.update(edges)
+            files = sorted({i for a, b in edges for i in (a, b)})
+            yield ReviewGroup(indices[0], tuple(files), tuple(edges.values()))
+    for index, edges in links.items():
+        remaining = tuple(p for p in edges if p.key not in covered)
+        if not remaining:
+            continue
+        files = {i for p in remaining for i in p.key}
+        internal = {p.key: p for i in files for p in links[i]
+                    if p.key not in covered and p.left in files and p.right in files}
+        covered.update(internal)
+        yield ReviewGroup(index, tuple(sorted(files)), tuple(internal.values()))
+
+
+def planned_removals(result, selected, removed=()):
+    """A deletion needs a surviving file linked by direct, active evidence."""
+    selected, removed = set(selected), set(removed)
+    available = {}
+    for pair in result.pairs():
+        for index, other in (pair.key, pair.key[::-1]):
+            if index in selected and other not in selected | removed:
+                previous = available.get(index)
+                if previous is None or TIERS.index(pair.tier) < TIERS.index(previous.tier):
+                    available[index] = pair
+    for index in selected:
+        if index not in available or index in result.keepers:
+            raise ValueError(f'Keep a directly matched copy before removing {result.tracks[index].path.name}.')
+    return available
+
+
 class DuplicateReview:
     def __init__(self, app, folder):
-        from tkinter import font
-
         self.app, self.engine, self.runtime = app, app.engine, app.runtime
         self.root = Path(folder)
         self.cache_path = self.engine.DATA / 'duplicates.sqlite3'
         self.result = None
-        self.busy = False
-        self.quality_busy = False
-        self.page = 0
-        self.skipped, self.removed = set(), set()
-        self.visible = []
-        self.canceled = threading.Event()
-        self.preview_cancel = threading.Event()
+        self.busy = self.quality_busy = False
+        self.marked, self.removed = set(), set()
+        self.groups, self.rows, self.file_rows = {}, {}, defaultdict(list)
         self.messages = queue.Queue()
-
+        self.canceled, self.preview_cancel = threading.Event(), threading.Event()
         tk, ttk = app.tk, app.ttk
-        window = self.window = tk.Toplevel(app.root)
-        window.title('Library Duplicates')
-        window.geometry('1190x850')
-        window.minsize(850, 625)
-        window.bind('<Destroy>', self.close)
-        main = ttk.Frame(window, padding=12)
+        self.window = tk.Toplevel(app.root)
+        self.window.title('Library Duplicates')
+        self.window.geometry('1080x660')
+        self.window.minsize(690, 400)
+        self.window.bind('<Destroy>', self.close)
+        main = ttk.Frame(self.window, padding=8)
         main.pack(fill='both', expand=True)
 
-        scan_controls = ttk.Frame(main)
-        scan_controls.pack(fill='x')
+        top = ttk.Frame(main)
+        top.pack(fill='x')
         self.path = tk.StringVar(value=str(folder))
-        ttk.Label(scan_controls, textvariable=self.path, wraplength=720).pack(side='left', fill='x', expand=True)
-        ttk.Button(scan_controls, text='Choose folder', command=self.choose_folder).pack(side='right')
+        ttk.Entry(top, textvariable=self.path, state='readonly').pack(side='left', fill='x', expand=True)
+        ttk.Button(top, text='Choose folder', command=self.choose_folder).pack(side='left', padx=3)
         self.mode = tk.StringVar(value=HIGH_RECALL)
+        ttk.Combobox(top, values=(HIGH_RECALL, EXHAUSTIVE), textvariable=self.mode,
+                     width=12, state='readonly').pack(side='left', padx=3)
+        self.scan_button = ttk.Button(top, text='Scan', command=self.scan)
+        self.scan_button.pack(side='left')
+        self.stop_button = ttk.Button(top, text='Cancel', command=self.canceled.set, state='disabled')
+        self.stop_button.pack(side='left', padx=3)
         self.duration_only = tk.BooleanVar()
-        self.scan_button = ttk.Button(scan_controls, text='Scan', command=self.scan)
-        self.scan_button.pack(side='right', padx=5)
+        ttk.Button(top, text='Settings', command=self.settings).pack(side='left')
 
-        options = ttk.Frame(main)
-        options.pack(fill='x', pady=(5, 0))
-        ttk.Combobox(options, textvariable=self.mode, values=(HIGH_RECALL, EXHAUSTIVE), state='readonly',
-                     width=14).pack(side='left')
-        ttk.Checkbutton(options, text='Include duration-only pairs', variable=self.duration_only).pack(side='left', padx=8)
-        self.stop_button = ttk.Button(options, text='Cancel scan', command=self.canceled.set, state='disabled')
-        self.stop_button.pack(side='left')
-        ttk.Button(options, text='Setup and modes', command=self.help).pack(side='right')
-        self.report_button = ttk.Button(options, text='Open scan report', state='disabled',
-                                       command=lambda: self.background(lambda: self.runtime.open_folder(self.result.report)))
-        self.report_button.pack(side='right', padx=5)
         self.status = tk.StringVar()
-        ttk.Label(main, textvariable=self.status, wraplength=1080).pack(anchor='w', pady=(5, 2))
-        self.progress = ttk.Progressbar(main, maximum=1)
-        self.progress.pack(fill='x', pady=(0, 8))
-
+        ttk.Label(main, textvariable=self.status).pack(anchor='w')
+        self.progress = ttk.Progressbar(main, maximum=1, length=80)
+        self.progress.pack(fill='x')
         filters = ttk.Frame(main)
-        filters.pack(fill='x')
-        self.view = tk.StringVar(value=CANDIDATES)
-        self.tier = tk.StringVar(value='All confidence tiers')
-        self.sort = tk.StringVar(value='Confidence')
-        self.search = tk.StringVar()
+        filters.pack(fill='x', pady=4)
+        self.view, self.tier, self.sort, self.search = (tk.StringVar(value=value) for value in
+            (CANDIDATES, 'All confidence tiers', 'Confidence', ''))
         for variable, values, width in (
-                (self.view, (CANDIDATES, DISMISSED, REVIEWED_AUDIO, UNMATCHED), 21),
-                (self.tier, ('All confidence tiers', *TIERS), 27),
-                (self.sort, ('Confidence', 'Group', 'Similarity score', 'Duration difference', 'Filename'), 20)):
-            widget = ttk.Combobox(filters, values=values, width=width, textvariable=variable, state='readonly')
-            widget.pack(side='left', padx=(0, 5))
-            widget.bind('<<ComboboxSelected>>', lambda _: self.refresh(reset=True))
-        search = ttk.Entry(filters, textvariable=self.search, width=30)
+                (self.view, (CANDIDATES, DISMISSED, REVIEWED_AUDIO, UNMATCHED), 19),
+                (self.tier, ('All confidence tiers', *TIERS), 22),
+                (self.sort, ('Confidence', 'Song', 'Most files', 'Largest files'), 12)):
+            widget = ttk.Combobox(filters, values=values, textvariable=variable, width=width, state='readonly')
+            widget.pack(side='left', padx=(0, 4))
+            widget.bind('<<ComboboxSelected>>', lambda _: self.refresh())
+        search = ttk.Entry(filters, textvariable=self.search, width=16)
         search.pack(side='left', fill='x', expand=True)
-        search.bind('<Return>', lambda _: self.refresh(reset=True))
-        ttk.Button(filters, text='Filter paths', command=lambda: self.refresh(reset=True)).pack(side='left', padx=5)
-        ttk.Button(filters, text='Show skipped', command=self.reset_skips).pack(side='right')
+        search.bind('<Return>', lambda _: self.refresh())
+        ttk.Button(filters, text='Filter', command=self.refresh).pack(side='left', padx=3)
 
-        confidence_controls = ttk.Frame(main)
-        confidence_controls.pack(fill='x', pady=(4, 0))
-        self.confidence_buttons = []
-        for i, tier in enumerate(('All confidence tiers', *TIERS)):
-            button = ttk.Button(confidence_controls, command=lambda value=tier: self.show_tier(value), state='disabled')
-            button.grid(row=i // 5, column=i % 5, padx=(0, 4), sticky='w')
-            self.confidence_buttons.append(button)
-        self.reviewed_audio_button = ttk.Button(confidence_controls, text='Reviewed with waveform (0)',
-                                                state='disabled', command=self.show_reviewed_audio)
-        self.reviewed_audio_button.grid(row=1, column=4, sticky='w')
+        footer = ttk.Frame(main)
+        footer.pack(side='bottom', fill='x', pady=(4, 0))
+        self.summary_text = tk.StringVar(value='Scan a library to review recordings.')
+        ttk.Label(footer, textvariable=self.summary_text).pack(side='left', fill='x', expand=True)
+        self.remove_button = ttk.Button(footer, text='Apply selected removals…', command=self.confirm_removal)
+        self.remove_button.pack(side='right')
+        buttons = ttk.Frame(main)
+        buttons.pack(side='bottom', fill='x', pady=(4, 0))
+        self.action_buttons = []
+        for text, cmd in (('Keep / Remove', self.toggle), ('Listen', self.listen),
+                          ('Open folder', self.open_location), ('Spectrogram', self.spectrogram),
+                          ('Details', self.toggle_details), ('Dismiss group', self.dismiss_group)):
+            button = ttk.Button(buttons, text=text, command=cmd, state='disabled')
+            button.pack(side='left', padx=(0, 3))
+            self.action_buttons.append(button)
 
-        table = ttk.Frame(main)
-        table.pack(fill='both', expand=True, pady=(5, 2))
-        self.tree = ttk.Treeview(table, show='headings', selectmode='browse',
-                                 columns=('group', 'tier', 'a', 'b', 'score', 'title_score'), height=9)
-        for key, label, width in (('group', 'Group', 65), ('tier', 'Confidence', 220),
-                                   ('a', 'File A', 325), ('b', 'File B', 325), ('score', 'Name score', 95), ('title_score', 'Title score', 95)):
-            self.tree.heading(key, text=label)
-            self.tree.column(key, width=width, stretch=key in ('a', 'b'))
-        for orient, position, command in (('vertical', {'row': 0, 'column': 1, 'sticky': 'ns'}, self.tree.yview),
-                                           ('horizontal', {'row': 1, 'column': 0, 'sticky': 'ew'}, self.tree.xview)):
-            scrollbar = ttk.Scrollbar(table, orient=orient, command=command)
-            scrollbar.grid(**position)
-            self.tree.configure(**{'yscrollcommand' if orient == 'vertical' else 'xscrollcommand': scrollbar.set})
-        self.tree.grid(row=0, column=0, sticky='nsew')
-        table.columnconfigure(0, weight=1)
-        table.rowconfigure(0, weight=1)
-        self.tree.bind('<<TreeviewSelect>>', self.show_pair)
+        self.details = ttk.Frame(main)
+        self.details_visible = False
+        self.detail_choice = ttk.Combobox(self.details, state='readonly')
+        self.detail_choice.pack(side='top', fill='x')
+        self.detail_choice.bind('<<ComboboxSelected>>', lambda _: self.show_details())
+        self.evidence = tk.Text(self.details, height=7, width=40, wrap='word', state='disabled')
+        self.evidence.pack(fill='both', expand=True)
+        pair_actions = ttk.Frame(self.details)
+        pair_actions.pack(fill='x')
+        for label, action in (('Dismiss match', 'Dismissed as not a duplicate'), ('Keep both', 'Keep both'),
+                              ('Restore match', None)):
+            ttk.Button(pair_actions, text=label, command=lambda value=action: self.decide_pair(value)).pack(side='left')
+        ttk.Button(pair_actions, text='Measure quality', command=self.analyze_quality).pack(side='left')
+        self.detail_pairs = ()
 
-        paging = ttk.Frame(main)
-        paging.pack(fill='x')
-        self.page_label = tk.StringVar()
-        self.previous = ttk.Button(paging, text='Previous', command=lambda: self.change_page(-1))
-        self.previous.pack(side='left')
-        self.next = ttk.Button(paging, text='Next', command=lambda: self.change_page(1))
-        self.next.pack(side='left', padx=5)
-        ttk.Label(paging, textvariable=self.page_label).pack(side='left', padx=5)
-
-        pair_panel = ttk.Frame(main)
-        pair_panel.pack(fill='both', expand=True)
-        pair_panel.columnconfigure(0, weight=1, uniform='file')
-        pair_panel.columnconfigure(1, weight=1, uniform='file')
-        pair_panel.rowconfigure(0, weight=1)
-        self.detail, self.file_buttons = [], []
-        self.track_summary_font = font.nametofont('TkDefaultFont', root=window).copy()
-        self.track_summary_font.configure(weight='bold')
-        for i, label in enumerate(('File A', 'File B')):
-            panel = ttk.LabelFrame(pair_panel, text=label, padding=5)
-            panel.grid(row=0, column=i, sticky='nsew', padx=(0, 4) if i == 0 else (4, 0))
-            details = self.text_panel(panel, 12)
-            details.tag_configure('track_summary', font=self.track_summary_font, spacing3=3)
-            self.detail.append(details)
-            actions = ttk.Frame(panel)
-            actions.pack(fill='x', pady=(4, 0))
-            buttons = []
-            for title, action in (('Listen', self.listen), ('Open folder', self.open_location),
-                                  ('Spectrogram', self.spectrogram), ('Move to Trash…', self.confirm_trash)):
-                button = ttk.Button(actions, text=title, state='disabled', command=lambda a=action, n=i: a(n))
-                button.pack(side='left', padx=(0, 5))
-                buttons.append(button)
-            self.file_buttons.append(buttons)
-        self.evidence = self.text_panel(main, 5)
-
-        decisions = ttk.Frame(main)
-        decisions.pack(fill='x', pady=(4, 0))
-        self.decision_buttons = []
-        for label, action in (('Keep both', lambda: self.decide('Keep both')),
-                              ('Dismiss as not a duplicate', lambda: self.decide('Dismissed as not a duplicate')),
-                              ('Skip', self.skip), ('Restore pair', lambda: self.decide(None))):
-            button = ttk.Button(decisions, text=label, state='disabled', command=action)
-            button.pack(side='left', padx=(0, 5))
-            self.decision_buttons.append(button)
-        ttk.Button(decisions, text='Stop audio', command=lambda: self.preview_cancel.set()).pack(side='right')
+        panel = ttk.Frame(main)
+        panel.pack(fill='both', expand=True)
+        self.tree = ttk.Treeview(panel, columns=('selection', 'type', 'kbps', 'length', 'size'),
+                                 show='tree headings', selectmode='browse')
+        self.tree.heading('#0', text='Song / file path', anchor='w')
+        self.tree.column('#0', width=390, minwidth=130)
+        for key, width in (('selection', 72), ('type', 58), ('kbps', 112), ('length', 60), ('size', 76)):
+            self.tree.heading(key, text=key.title() if key != 'kbps' else 'kbps')
+            self.tree.column(key, width=width, stretch=False, anchor='center')
+        self.tree.tag_configure('group', background=ttk.Style(self.window).lookup('TButton', 'background') or '#606060')
+        scroll = ttk.Scrollbar(panel, command=self.tree.yview)
+        scroll.pack(side='right', fill='y')
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(fill='both', expand=True)
+        self.tree.bind('<<TreeviewSelect>>', self.selection_changed)
+        self.tree.bind('<space>', lambda _: self.toggle())
+        self.tree.bind('<Double-1>', self.click_selection)
+        self.tooltip = None
+        self.tree.bind('<Motion>', self.bitrate_tip)
+        self.tree.bind('<Leave>', lambda _: self.hide_tip())
         self.window.after(100, self.poll)
         self.scan()
-
-    def text_panel(self, panel, height):
-        frame = self.app.ttk.Frame(panel)
-        frame.pack(fill='both', expand=True)
-        widget = self.app.tk.Text(frame, height=height, width=40, wrap='word', state='disabled')
-        scrollbar = self.app.ttk.Scrollbar(frame, command=widget.yview)
-        widget.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side='right', fill='y')
-        widget.pack(side='left', fill='both', expand=True)
-        return widget
 
     def close(self, event):
         if event.widget is self.window:
@@ -242,28 +257,27 @@ class DuplicateReview:
             self.path.set(folder)
             self.scan()
 
-    def help(self):
-        self.app.messagebox.showinfo(
-            'Duplicate checker setup',
-            'Both modes compare all base titles, filenames and available tags. High recall searches indexed audio alignments.\n\n'
-            'Waveform alignment also checks sampled sections, including recordings with opposite polarity.\n\n'
-            'Exhaustive also searches fixed offsets for unseeded audio pairs. Large libraries can take hours.\n\n'
-            'Install FFmpeg and Chromaprint (on macOS: brew install ffmpeg chromaprint). '
-            'Install Python dependencies into the app environment with '
-            'python -m pip install -r requirements-duplicates.txt. '
-            'Restart DJ Sync after setup. The scan runs locally.',
-            parent=self.window)
+    def settings(self):
+        tk, ttk = self.app.tk, self.app.ttk
+        dialog = tk.Toplevel(self.window)
+        dialog.title('Duplicate scan settings')
+        ttk.Checkbutton(dialog, text='Include duration-only leads', variable=self.duration_only).pack(anchor='w', padx=10, pady=8)
+        ttk.Label(dialog, text='Both modes compare every title pair. Exhaustive also searches unseeded audio offsets.\n'
+                  'Install FFmpeg, Chromaprint and requirements-duplicates.txt for acoustic matching.').pack(padx=10, pady=8)
+        if self.result and self.result.report:
+            ttk.Button(dialog, text='Open scan report',
+                       command=lambda: self.runtime.open_folder(self.result.report)).pack(pady=5)
 
     def scan(self):
         if self.busy:
             return
-        self.canceled.clear()
         self.busy = True
+        self.canceled.clear()
         self.scan_button.configure(state='disabled')
         self.stop_button.configure(state='normal')
         self.status.set('Enumerating the selected library…')
-        self.show_pair()
-        options = {'exhaustive': self.mode.get() == EXHAUSTIVE, 'duration_only': self.duration_only.get()}
+        self.selection_changed()
+        options = dict(exhaustive=self.mode.get() == EXHAUSTIVE, duration_only=self.duration_only.get())
 
         def worker():
             try:
@@ -272,254 +286,314 @@ class DuplicateReview:
                                                         cache_path=self.cache_path, **options)
                 self.messages.put(('scan', result))
             except KeyboardInterrupt:
-                self.messages.put(('cancel', None))
+                self.messages.put(('scan stopped', 'Scan canceled'))
             except Exception as exc:
-                self.messages.put(('scan error', str(exc)))
-
-        threading.Thread(target=worker, daemon=True).start()
+                self.messages.put(('scan stopped', f'Scan failed · {exc}'))
+        self.background(worker)
 
     def poll(self):
         latest = None
-        while True:
-            try:
-                kind, payload = self.messages.get_nowait()
-            except queue.Empty:
-                break
+        while not self.messages.empty():
+            kind, payload = self.messages.get_nowait()
             if kind == 'progress':
                 latest = payload
-                continue
-            if kind in ('scan', 'cancel', 'scan error'):
+            elif kind in ('scan', 'scan stopped'):
                 latest = None
                 self.busy = False
                 self.scan_button.configure(state='normal')
                 self.stop_button.configure(state='disabled')
                 if kind == 'scan':
                     self.result = payload
+                    self.marked.clear()
                     self.removed.clear()
-                    self.skipped.clear()
                     self.view.set(CANDIDATES)
                     self.tier.set('All confidence tiers')
                     self.search.set('')
-                    self.report_button.configure(state='normal' if payload.report else 'disabled')
-                    self.refresh(reset=True)
-                    self.summary()
-                elif kind == 'cancel':
-                    self.status.set('Scan cancelled.')
-                    self.show_pair()
+                    warning = ' · Some analysis incomplete' if payload.stats['warnings'] else ''
+                    self.status.set(f"{payload.stats['analyzed']:,}/{payload.stats['discovered']:,} files analyzed · "
+                                    f"{payload.stats['dismissed']:,} saved pair decisions{warning}")
+                    self.refresh()
                 else:
-                    self.status.set(f'Scan could not finish. {payload}')
-                    self.show_pair()
-            elif kind == 'error':
-                self.app.messagebox.showerror('Library Duplicates', payload, parent=self.window)
-            elif kind == 'status':
-                self.status.set(payload)
-            elif kind == 'references':
-                self.ask_trash(*payload)
+                    self.status.set(payload)
+                    self.selection_changed()
             elif kind == 'quality':
-                track, analysis, error = payload
-                if error:
-                    track.errors['Quality'] = error
-                else:
-                    track.quality = analysis
-                self.show_pair()
-            elif kind == 'quality done':
                 self.quality_busy = False
-                self.show_pair()
+                track, measured = payload
+                track.quality = measured
+                self.refresh_file_rows(set(i for i, row in enumerate(self.result.tracks) if row is track))
+                self.show_details()
+            elif kind == 'confirmation':
+                self.apply_removals(*payload)
+            elif kind == 'error':
+                self.quality_busy = False
+                self.app.messagebox.showerror('Library Duplicates', payload, parent=self.window)
         if latest:
             label, done, total = latest
             self.progress.configure(maximum=max(total or done, 1), value=done)
             self.status.set(f'{label} · {done:,}' + (f' / {total:,}' if total is not None else ''))
         self.window.after(100, self.poll)
 
-    def summary(self):
-        stats = self.result.stats
-        parts = [f"{stats['unique_candidate_pairs']:,} candidate pairs · {stats['groups']:,} groups",
-                 f"{stats['analyzed']:,}/{stats['discovered']:,} files analyzed",
-                 f"{stats['metadata_failures']:,} without metadata"]
-        dismissed = sum(key in self.result.candidates for key in self.result.decisions)
-        if dismissed:
-            parts.append(f'{dismissed:,} dismissed or kept (see review filter)')
-        reviewed = sum(1 for _ in review_rows(self.result, REVIEWED_AUDIO, removed=self.removed))
-        self.reviewed_audio_button.configure(text=f'Reviewed with waveform ({reviewed:,})',
-                                             state='normal' if reviewed else 'disabled')
-        parts.extend(f"{method} {counts['successes']:,}/{stats['discovered']:,}"
-                     for method, counts in stats['fingerprints'].items())
-        if stats['warnings']:
-            parts.append('Some analysis was limited. See scan report or setup.')
-        self.status.set(' · '.join(parts))
-        self.progress.configure(maximum=1, value=1)
-        active = [pair for pair in self.result.candidates.values()
-                  if pair.key not in self.result.decisions and not (set(pair.key) & self.removed)]
-        counts = Counter(pair.tier for pair in active)
-        labels = ('All', 'Exact', 'Confirmed audio', 'Likely', 'Possible', 'Same title',
-                  'Audio partial', 'Alternate', 'Weak')
-        quantities = (len(active), *(counts[tier] for tier in TIERS))
-        for button, title, count in zip(self.confidence_buttons, labels, quantities):
-            button.configure(text=f'{title} ({count:,})', state='normal')
-
-    def show_reviewed_audio(self):
-        self.view.set(REVIEWED_AUDIO)
-        self.tier.set('All confidence tiers')
-        self.search.set('')
-        self.refresh(reset=True)
-
-    def show_tier(self, tier):
-        self.view.set(CANDIDATES)
-        self.tier.set(tier)
-        self.refresh(reset=True)
-
-    def change_page(self, delta):
-        self.page = max(0, self.page + delta)
-        self.refresh()
-
-    def reset_skips(self):
-        self.skipped.clear()
-        self.refresh(reset=True)
-
-    def refresh(self, *, reset=False):
-        if reset:
-            self.page = 0
-        rows = self.tree.get_children()
-        if rows:
-            self.tree.delete(*rows)
-        self.visible.clear()
-        if self.result is None:
-            self.show_pair()
-            return
-        view = self.view.get()
-        pairs = review_rows(self.result, view, self.tier.get(), self.search.get(), self.skipped, self.removed)
-        offset = self.page * PAGE_SIZE
-        if view == UNMATCHED:
-            page = list(islice(pairs, offset, offset + PAGE_SIZE + 1))
-            more = len(page) > PAGE_SIZE
-            page = page[:PAGE_SIZE]
-        else:
-            sort = self.sort.get()
-            sort_key = {
-                'Confidence': lambda pair: (TIERS.index(pair.tier), self.result.groups[pair.left], -pair.name_score),
-                'Group': lambda pair: (self.result.groups[pair.left], TIERS.index(pair.tier)),
-                'Similarity score': lambda pair: -pair.name_score,
-                'Duration difference': lambda pair: (pair.duration_difference is None, pair.duration_difference or 0),
-                'Filename': lambda pair: self.result.tracks[pair.left].path.name.casefold(),
-            }[sort]
-            ordered = sorted(pairs, key=sort_key)
-            more = len(ordered) > offset + PAGE_SIZE
-            page = ordered[offset:offset + PAGE_SIZE]
-        if not page and self.page and view != UNMATCHED:
-            self.page = max(0, (len(ordered) - 1) // PAGE_SIZE)
-            self.refresh()
-            return
-        self.visible.extend(page)
-        for i, pair in enumerate(page):
-            a, b = (self.result.tracks[index].path.name for index in pair.key)
-            decision = self.result.decisions.get(pair.key)
-            tier = f'{pair.tier} · {decision}' if decision else pair.tier
-            group = self.result.groups[pair.left] if pair.key in self.result.candidates else '—'
-            self.tree.insert('', 'end', iid=str(i), values=(group, tier, a, b,
-                                                            f'{pair.name_score:.0f}' if pair.name_score else '—',
-                                                            f'{pair.title_score:.0f}' if pair.title_score else '—'))
-        if page:
-            self.tree.selection_set('0')
-        self.page_label.set(f'{offset + 1:,}–{offset + len(page):,}' if page else 'No pairs in this view')
-        self.previous.configure(state='normal' if self.page else 'disabled')
-        self.next.configure(state='normal' if more else 'disabled')
-        self.show_pair()
-
-    def selection(self):
-        items = self.tree.selection()
-        return self.visible[int(items[0])] if items and int(items[0]) < len(self.visible) else None
-
-    @staticmethod
-    def set_text(widget, value, *, highlight_summary=False):
-        widget.configure(state='normal')
-        widget.delete('1.0', 'end')
-        widget.insert('1.0', value)
-        if highlight_summary:
-            widget.tag_add('track_summary', '1.0', '4.0')
-        widget.configure(state='disabled')
-
-    def show_pair(self, _event=None):
-        pair = self.selection()
-        active = bool(pair and not self.busy)
-        candidate = bool(active and pair.key in self.result.candidates)
-        dismissed = bool(candidate and pair.key in self.result.decisions)
-        for side, buttons in enumerate(self.file_buttons):
-            for button in buttons[:3]:
-                button.configure(state='normal' if active else 'disabled')
-            can_trash = (candidate and not dismissed and sys.platform == 'darwin' and
-                         pair.key[side] not in self.result.keepers)
-            buttons[3].configure(state='normal' if can_trash else 'disabled')
-        for button, enabled in zip(self.decision_buttons,
-                                   (candidate and not dismissed, candidate and not dismissed,
-                                    candidate and not dismissed, dismissed)):
-            button.configure(state='normal' if enabled else 'disabled')
-        if pair:
-            a, b = (self.result.tracks[i] for i in pair.key)
-            for widget, track in zip(self.detail, (a, b)):
-                self.set_text(widget, track_details(track), highlight_summary=True)
-            lines = [f'Classification · {pair.tier}']
-            lines.extend(f'{method} · {reason}' for method, reasons in pair.evidence.items() for reason in reasons)
-            lines.extend(pair.audio_status)
-            if pair.key in self.result.candidates:
-                lines.append(quality_recommendation(a, b, pair))
-            elif pair.duration_difference is not None:
-                lines.append(f'Duration difference · {pair.duration_difference:.2f} seconds')
-            self.set_text(self.evidence, '\n'.join(lines))
-            if active and not self.quality_busy:
-                self.window.after(240, self.analyze_pair_quality, self.result, pair.key)
-        else:
-            for widget in (*self.detail, self.evidence):
-                self.set_text(widget, '')
-
     def background(self, action):
-        def worker():
+        def run():
             try:
                 action()
             except KeyboardInterrupt:
                 pass
             except Exception as exc:
                 self.messages.put(('error', str(exc)))
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=run, daemon=True).start()
 
-    def analyze_pair_quality(self, result, key):
-        pair = self.selection()
-        if self.busy or self.quality_busy or result is not self.result or not pair or pair.key != key:
+    def song(self, index):
+        track = self.result.tracks[index]
+        title = track.tags.get('title') or track.path.stem
+        artist = track.tags.get('artist')
+        return f'{title} — {artist}' if artist else title
+
+    def refresh(self):
+        self.hide_tip()
+        self.tree.delete(*self.tree.get_children())
+        self.groups, self.rows, self.file_rows = {}, {}, defaultdict(list)
+        if not self.result:
             return
-        selected = [result.tracks[i] for i in key if result.tracks[i].metadata
-                    and not result.tracks[i].quality and 'Quality' not in result.tracks[i].errors]
-        if not selected:
+        pairs = review_rows(self.result, self.view.get(), self.tier.get(), self.search.get(), removed=self.removed)
+        # The unmatched view can represent millions of pairs. Require a path
+        # filter so investigating one file never creates an unbounded table.
+        if self.view.get() == UNMATCHED and not self.search.get().strip():
+            self.status.set('Enter a file path or name to inspect its unmatched pairs.')
+            groups = []
+        else:
+            groups = list(group_review_rows(pairs))
+        key = {
+            'Confidence': lambda group: (min((TIERS.index(p.tier) for p in group.pairs if p.tier in TIERS),
+                                             default=len(TIERS)), self.song(group.anchor).casefold()),
+            'Song': lambda group: self.song(group.anchor).casefold(),
+            'Most files': lambda group: -len(group.files),
+            'Largest files': lambda group: -sum(self.result.tracks[i].size for i in group.files),
+        }[self.sort.get()]
+        for number, group in enumerate(sorted(groups, key=key)):
+            header = f'g{number}'
+            self.groups[header] = group
+            self.tree.insert('', 'end', header, text=f'{self.song(group.anchor)}  |  {group.label}', open=True,
+                             tags=('group',))
+            for index in group.files:
+                row = f'{header}:{index}'
+                self.rows[row] = index
+                self.file_rows[index].append(row)
+                track = self.result.tracks[index]
+                path = track.path.relative_to(self.result.root)
+                self.tree.insert(header, 'end', row, text=str(path), values=self.values(index))
+        self.update_summary()
+        self.selection_changed()
+
+    def values(self, index):
+        track = self.result.tracks[index]
+        return ('Remove' if index in self.marked else 'Keep',
+                track.path.suffix[1:].upper(), bitrate_label(track.metadata, track.quality),
+                duration_label(track.duration), f'{track.size / 1_000_000:.1f} MB' if track.size else '—')
+
+    def refresh_file_rows(self, indices):
+        for index in indices:
+            for row in self.file_rows.get(index, ()):
+                if self.tree.exists(row):
+                    self.tree.item(row, values=self.values(index))
+        self.update_summary()
+
+    def update_summary(self):
+        if not self.result:
+            self.remove_button.configure(state='disabled')
             return
+        recordings = connected_groups((p.key for p in self.result.pairs()
+                                       if p.tier in (EXACT, HIGH) and not set(p.key) & self.removed), lambda: None)
+        extras = len(recordings) - len(set(recordings.values()))
+        size = sum(self.result.tracks[i].size for i in self.marked)
+        self.summary_text.set(f'{len(self.groups):,} groups · {extras:,} potential extra copies · '
+                              f'{len(self.marked):,} selected · {size / 1_000_000:,.1f} MB')
+        self.remove_button.configure(state='normal' if self.marked and not self.busy else 'disabled')
+
+    def selected(self):
+        selection = self.tree.selection()
+        if not selection:
+            return None, None
+        row = selection[0]
+        return self.groups.get(row.split(':', 1)[0]), self.rows.get(row)
+
+    def selection_changed(self, _=None):
+        group, index = self.selected()
+        current = self.view.get() == CANDIDATES
+        for button, enabled in zip(self.action_buttons, (index is not None and current, index is not None,
+                                    index is not None, index is not None, group is not None, group is not None and current)):
+            button.configure(state='normal' if enabled and not self.busy else 'disabled')
+        self.update_summary()
+        if self.details_visible:
+            self.populate_details(group, index)
+
+    def click_selection(self, event):
+        if self.tree.identify_column(event.x) == '#1':
+            row = self.tree.identify_row(event.y)
+            if row in self.rows:
+                self.tree.selection_set(row)
+                self.toggle()
+            return 'break'
+        return None
+
+    def toggle(self):
+        _, index = self.selected()
+        if index is None or self.busy or self.view.get() != CANDIDATES:
+            return
+        if index in self.result.keepers:
+            self.status.set('This file is a keeper for a removal already applied.')
+            return
+        self.marked.symmetric_difference_update({index})
+        self.refresh_file_rows((index,))
+
+    def toggle_details(self):
+        self.details_visible = not self.details_visible
+        if self.details_visible:
+            self.details.pack(side='bottom', fill='x', before=self.tree.master)
+            self.selection_changed()
+        else:
+            self.details.pack_forget()
+
+    def populate_details(self, group, index):
+        self.detail_pairs = group.pairs if group else ()
+        labels = [f'{self.result.tracks[p.left].path.name} ↔ {self.result.tracks[p.right].path.name}'
+                  for p in self.detail_pairs]
+        self.detail_choice.configure(values=labels)
+        if labels:
+            self.detail_choice.current(next((i for i, p in enumerate(self.detail_pairs) if index in p.key), 0))
+        else:
+            self.detail_choice.set('')
+        self.show_details()
+
+    def detail_pair(self):
+        index = self.detail_choice.current()
+        return self.detail_pairs[index] if 0 <= index < len(self.detail_pairs) else None
+
+    def show_details(self):
+        pair = self.detail_pair()
+        _, index = self.selected()
+        lines = []
+        if index is not None:
+            lines.append(track_details(self.result.tracks[index]))
+        if pair:
+            lines.append(pair.tier)
+            if decision := self.result.decisions.get(pair.key):
+                lines.append(decision)
+            lines.extend(f'{method} · {value}' for method, values in pair.evidence.items() for value in values)
+            lines.extend(pair.audio_status)
+            if pair.key in self.result.candidates:
+                lines.append(quality_recommendation(*(self.result.tracks[i] for i in pair.key), pair))
+        self.evidence.configure(state='normal')
+        self.evidence.delete('1.0', 'end')
+        self.evidence.insert('1.0', '\n'.join(lines))
+        self.evidence.configure(state='disabled')
+
+    def analyze_quality(self):
+        _, index = self.selected()
+        if index is None or self.quality_busy or self.busy:
+            return
+        track = self.result.tracks[index]
         self.quality_busy = True
+        def worker():
+            cfg = self.engine.config_load()
+            measured = measure_quality(track, cache_path=self.cache_path, identity=self.engine.quality_identity,
+                                       tools=cfg.get('tools', {}), preset=cfg.get('quality_preset'))
+            self.messages.put(('quality', (track, measured)))
+        self.background(worker)
 
-        def analyze():
+    def bitrate_tip(self, event):
+        if self.tree.identify_column(event.x) != '#3':
+            self.hide_tip()
+            return
+        if self.tooltip is not None or self.tree.identify_row(event.y) not in self.rows:
+            return
+        tk, ttk = self.app.tk, self.app.ttk
+        self.tooltip = tk.Toplevel(self.window)
+        self.tooltip.overrideredirect(True)
+        self.tooltip.geometry(f'+{event.x_root + 12}+{event.y_root + 16}')
+        ttk.Label(self.tooltip, text='Declared kbps → estimated source kbps, when supported.\n'
+                  'A quality description is shown when a numeric estimate is unavailable.', padding=5).pack()
+
+    def hide_tip(self):
+        if self.tooltip is not None:
+            self.tooltip.destroy()
+            self.tooltip = None
+
+    def decide_pair(self, action):
+        pair = self.detail_pair()
+        if pair:
+            self.decide((pair,), action)
+
+    def dismiss_group(self):
+        group, _ = self.selected()
+        if group:
+            self.decide(group.pairs, 'Dismissed as not a duplicate')
+
+    def decide(self, pairs, action):
+        if self.busy:
+            return
+        pairs = [p for p in pairs if p.key in self.result.candidates and
+                 (p.key in self.result.decisions) == (action is None)]
+        if not pairs or action and not self.app.messagebox.askyesno(
+                action, f'Apply this decision to {len(pairs)} match(es)?', parent=self.window):
+            return
+        def apply():
+            review_decisions(self.cache_path, ((self.result.tracks[p.left], self.result.tracks[p.right]) for p in pairs),
+                             action, identity=self.engine.quality_identity)
+            for pair in pairs:
+                if action:
+                    self.result.decisions[pair.key] = action
+                    self.marked.difference_update(pair.key)
+                else:
+                    self.result.decisions.pop(pair.key, None)
+            self.refresh()
+        self.app._guard(apply, self.window)
+
+    def confirm_removal(self):
+        if self.busy or not self.marked:
+            return
+        result = self.result
+        selected = frozenset(self.marked)
+        def prepare():
+            plan = planned_removals(result, selected, self.removed)
+            cfg = self.engine.config_load()
+            referenced = [find_references(result.tracks[i].path, result.root, cfg) for i in selected]
+            self.messages.put(('confirmation', (result, selected, plan, referenced)))
+        self.background(prepare)
+
+    def apply_removals(self, result, selected, plan, referenced):
+        if self.result is not result or self.busy or selected != self.marked:
+            return
+        lines = [f'Move {len(selected)} selected file(s) to system Trash?']
+        for index, (refs, warnings) in zip(selected, referenced):
+            lines.append(str(result.tracks[index].path))
+            lines.extend((*refs, *warnings))
+        if not self.app.messagebox.askyesno('Confirm removals', '\n\n'.join(lines), parent=self.window):
+            return
+        def apply():
             try:
-                with self.runtime.use_cancellation(self.canceled.is_set):
-                    config = self.engine.config_load()
-                    for track in selected:
-                        try:
-                            data = measure_quality(track, cache_path=self.cache_path,
-                                                   identity=self.engine.quality_identity, tools=config.get('tools', {}),
-                                                   preset=config.get('quality_preset'))
-                            self.messages.put(('quality', (track, data, '')))
-                        except Exception as exc:
-                            self.messages.put(('quality', (track, None, str(exc))))
-            except Exception as exc:
-                for track in selected:
-                    self.messages.put(('quality', (track, None, str(exc))))
+                paths = {i for pair in plan.values() for i in pair.key}
+                if any(not unchanged(result.tracks[i], self.engine.quality_identity) for i in paths):
+                    raise ValueError('Files have changed since the scan. Rescan before moving any files.')
+                for index, pair in plan.items():
+                    trash_candidate(result, pair, index, cache_path=self.cache_path,
+                                    identity=self.engine.quality_identity, move=self.runtime.move_to_trash)
+                    self.removed.add(index)
+                    self.marked.discard(index)
             finally:
-                self.messages.put(('quality done', None))
+                self.refresh()
+        self.app._guard(apply, self.window)
 
-        self.background(analyze)
+    def selected_track(self):
+        _, index = self.selected()
+        return self.result.tracks[index] if index is not None else None
 
-    def selected_track(self, side):
-        return self.result.tracks[self.selection().key[side]]
-
-    def open_location(self, side):
-        path = self.selected_track(side).path.parent
+    def open_location(self):
+        path = self.selected_track().path.parent
         self.background(lambda: self.runtime.open_folder(path))
 
-    def listen(self, side):
-        file = self.selected_track(side).path
+    def listen(self):
+        file = self.selected_track().path
         self.preview_cancel.set()
         canceled = self.preview_cancel = threading.Event()
 
@@ -544,8 +618,8 @@ class DuplicateReview:
 
         self.background(play)
 
-    def spectrogram(self, side):
-        track = self.selected_track(side)
+    def spectrogram(self):
+        track = self.selected_track()
 
         def render():
             with self.runtime.use_tools(self.engine.config_load().get('tools', {})), \
@@ -558,58 +632,3 @@ class DuplicateReview:
 
         self.background(render)
 
-    def decide(self, action):
-        pair = self.selection()
-        a, b = (self.result.tracks[i] for i in pair.key)
-        if action and not self.app.messagebox.askyesno(action, f'{action} for this pair?\n\n{a.path}\n{b.path}',
-                                                       parent=self.window):
-            return
-
-        def apply():
-            review_decision(self.cache_path, a, b, action, identity=self.engine.quality_identity)
-            if action:
-                self.result.decisions[pair.key] = action
-            else:
-                self.result.decisions.pop(pair.key, None)
-            self.refresh(reset=True)
-            self.summary()
-
-        self.app._guard(apply, self.window)
-
-    def skip(self):
-        self.skipped.add(self.selection().key)
-        self.refresh()
-
-    def confirm_trash(self, side):
-        pair = self.selection()
-        selected = pair.key[side]
-        result = self.result
-
-        def lookup():
-            refs, warnings = find_references(result.tracks[selected].path, result.root, self.engine.config_load())
-            self.messages.put(('references', (result, pair, selected, refs, warnings)))
-        self.background(lookup)
-
-    def ask_trash(self, result, pair, selected, references, warnings):
-        if self.busy or result is not self.result or selected in self.removed or pair.key in result.decisions:
-            return
-        path = result.tracks[selected].path
-        other = result.tracks[pair.right if selected == pair.left else pair.left].path
-        message = f'Move this file to Trash?\n\n{path}\n\nKeep this file\n{other}'
-        if references:
-            message += '\n\nThis file is referenced by a DJ library or playlist.\n' + '\n'.join(references)
-        if warnings:
-            message += '\n\nSome references could not be checked.\n' + '\n'.join(warnings[:3])
-        message += '\n\nCheck other DJ libraries for cue, beatgrid and playlist references before confirming.'
-        if not self.app.messagebox.askyesno('Move audio file to Trash', message, parent=self.window):
-            return
-
-        def move():
-            trash_candidate(result, pair, selected, cache_path=self.cache_path,
-                            identity=self.engine.quality_identity, move=self.runtime.move_to_trash)
-            self.removed.add(selected)
-            self.refresh(reset=True)
-            self.summary()
-            self.status.set(f'Moved to Trash · {path}')
-
-        self.app._guard(move, self.window)

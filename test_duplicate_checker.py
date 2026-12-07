@@ -17,8 +17,8 @@ import wave
 import duplicate_audio
 import duplicate_waveform
 from duplicate_references import find_references
-from duplicate_review_gui import DISMISSED, REVIEWED_AUDIO, UNMATCHED, DuplicateReview, review_rows
-from duplicate_scan import (EXACT, POSSIBLE, SAME_TITLE, POSSIBLE_ALTERNATE, quality_recommendation, measure_quality,
+from duplicate_review_gui import DISMISSED, REVIEWED_AUDIO, UNMATCHED, DuplicateReview, group_review_rows, planned_removals, review_rows
+from duplicate_scan import (Candidate, ScanResult, Track, EXACT, POSSIBLE, SAME_TITLE, POSSIBLE_ALTERNATE, quality_recommendation, measure_quality,
                             review_decision, trash_candidate)
 import soulseek_dj_sync as sync
 
@@ -68,6 +68,23 @@ def only_probe(tool, **_):
 
 
 class FilenameAndReviewTests(unittest.TestCase):
+    def test_group_layout_and_removal_keep_direct_evidence(self):
+        for size in (2, 3, 6):
+            with self.subTest(size=size):
+                confirmed = [Candidate(n, n+1, EXACT, {}, 100, 0) for n in range(size - 1)]
+                alternate = Candidate(size - 1, size, POSSIBLE_ALTERNATE, {}, 100, 30)
+                groups = list(group_review_rows((*confirmed, alternate)))
+                self.assertEqual(len(groups), 1)
+                self.assertIn('mixed evidence', groups[0].label)
+                self.assertEqual(len(groups[0].files), size + 1)
+                self.assertEqual(set(p.key for p in groups[0].pairs), {p.key for p in (*confirmed, alternate)})
+                result = ScanResult(Path('/fixture'), [Track(Path(f'{n}.mp3')) for n in range(size + 1)],
+                                    {p.key: p for p in (*confirmed, alternate)}, {}, {}, {})
+                self.assertEqual(planned_removals(result, {0})[0].key, (0, 1))
+                if size >= 3:
+                    with self.assertRaisesRegex(ValueError, 'directly matched copy'):
+                        planned_removals(result, {0, 1})
+
     def test_independent_title_pass_reaches_review_despite_conflicting_signals(self):
         specs = {
             '16 Freed From Desire.mp3': {'duration': 233, 'kbps': 128,
@@ -491,11 +508,17 @@ class AcousticTests(unittest.TestCase):
         self.assertEqual(review.tier.get(), 'All confidence tiers')
         rows = review.tree.get_children()
         self.assertEqual(len(rows), 1)
-        values = review.tree.item(rows[0], 'values')
-        self.assertEqual(values[1:4], (SAME_TITLE, a.name, b.name))
-        self.assertEqual(str(values[-1]), '100')
+        group = rows[0]
+        self.assertIn(SAME_TITLE, review.tree.item(group, 'text'))
+        children = review.tree.get_children(group)
+        self.assertEqual(len(children), 2)
+        self.assertEqual({review.tree.item(row, 'text') for row in children}, {a.name, b.name})
+        review.tree.selection_set(children[0])
+        review.toggle_details()
         self.assertIn('Identical normalized base titles', review.evidence.get('1.0', 'end'))
-        self.assertTrue(all(widget.tag_ranges('track_summary') for widget in review.detail))
+        review.window.geometry('700x425')
+        root.update_idletasks()
+        self.assertTrue(review.remove_button.winfo_manager())
         review.window.destroy()
 
     def test_inverted_recording_with_offset_reaches_review_by_waveform(self):

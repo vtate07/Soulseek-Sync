@@ -216,19 +216,23 @@ def scan_cache(path, warnings):
 
 
 def review_decision(cache_path, left, right, action, *, identity):
+    review_decisions(cache_path, ((left, right),), action, identity=identity)
+
+
+def review_decisions(cache_path, pairs, action, *, identity):
     if action not in ('Keep both', 'Dismissed as not a duplicate', None):
         raise ValueError('Unknown duplicate review action.')
-    first, second = sorted((left, right), key=lambda track: str(track.path))
     with Cache(cache_path) as cache, cache.db:
-        if action is None:
-            cache.db.execute('DELETE FROM duplicate_decisions WHERE left_path=? AND right_path=?',
-                             (str(first.path), str(second.path)))
-        else:
-            if any(not unchanged(track, identity) or not track.digest for track in (first, second)):
-                raise ValueError('Both files must be readable and unchanged since the scan.')
-            cache.db.execute('INSERT OR REPLACE INTO duplicate_decisions VALUES (?, ?, ?, ?, ?)',
-                             (str(first.path), str(second.path), first.digest, second.digest, action))
-
+        for left, right in pairs:
+            first, second = sorted((left, right), key=lambda track: str(track.path))
+            if action is None:
+                cache.db.execute('DELETE FROM duplicate_decisions WHERE left_path=? AND right_path=?',
+                                 (str(first.path), str(second.path)))
+            else:
+                if any(not unchanged(track, identity) or not track.digest for track in (first, second)):
+                    raise ValueError('Both files must be readable and unchanged since the scan.')
+                cache.db.execute('INSERT OR REPLACE INTO duplicate_decisions VALUES (?, ?, ?, ?, ?)',
+                                 (str(first.path), str(second.path), first.digest, second.digest, action))
 
 def unchanged(track, identity):
     try:
