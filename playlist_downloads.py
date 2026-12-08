@@ -28,7 +28,7 @@ EXTRA = 'Extra File'
 STATUSES = (DOWNLOADED, REVIEW, MISSING, ELSEWHERE, EXTRA)
 
 _HISTORY_STATUSES = ('PASS_BASIC_SCREEN', 'REVIEW_SPECTRUM', 'EXTENDED_UPGRADED', 'EXTENDED_DOWNLOADED',
-                     'NORMAL_FALLBACK', 'EXTENDED_EXISTING', 'SOURCE_DOWNLOADED', 'SOURCE_EXISTING')
+                     'NORMAL_FALLBACK', 'EXTENDED_EXISTING', 'SOURCE_DOWNLOADED', 'SOURCE_EXISTING', 'SKIPPED_SOCKSEEK_INDEX')
 _TAG_FIELDS = ('artist', 'title', 'album', 'duration', 'mix', 'version', 'remixer')
 _BRACKET = re.compile(r'[\[(\{]([^\])}]+)[\])}]\s*$')
 _LABEL = re.compile(r'(?:(?:.+\s+)?(?:mix|remix(?:ed)?|edit|bootleg|dub|rework|refix|flip|mashup|cover|'
@@ -465,7 +465,8 @@ def _folders(path, root, album):
     return tuple(dict.fromkeys(filter(None, (*parents, guessed))))
 
 
-def scan_library(root, folder, full, store, database, cancel, progress, *, metadata=None):
+def scan_library(root, folder, full, store, database, cancel, progress, *, metadata=None,
+                 on_directory=None, extensions=None):
     root = root.expanduser().resolve()
     folder = folder.expanduser().resolve() if folder else None
     if not full and (folder is None or not folder.is_dir()):
@@ -474,11 +475,14 @@ def scan_library(root, folder, full, store, database, cancel, progress, *, metad
         raise ValueError(f'The music library folder is unavailable: {root}')
     errors, local_paths, library_paths = [], [], []
     progress('Finding local audio files…')
+    options = {'on_directory': on_directory}
+    if extensions is not None:
+        options['extensions'] = extensions
     if folder and not full:
-        local_paths = audio_paths(folder, cancel, onerror=errors.append)
+        local_paths = audio_paths(folder, cancel, onerror=errors.append, **options)
     if root.is_dir() and (full or root != folder):
         library_paths = audio_paths(root, cancel, onerror=errors.append,
-                                    skip_directory=folder if folder and not full else None)
+                                    skip_directory=folder if folder and not full else None, **options)
     elif root != folder:
         errors.append(f'Music library folder is unavailable: {root}')
     runtime.check_cancelled()
@@ -539,7 +543,7 @@ def scan_library(root, folder, full, store, database, cancel, progress, *, metad
 
 def _variants(evidence):
     yield evidence
-    if len(evidence.versions) == 1 and evidence.versions[0] in {'remix', 'rework', 'bootleg', 'vip', 'dub mix'}:
+    if len(evidence.versions) == 1 and evidence.versions[0] in {'remix', 'rework', 'bootleg', 'flip', 'vip', 'dub mix'}:
         # Bare "Song DJ Name Remix" is ambiguous. Keep the full reading and
         # consider a named credit only when the other evidence supplies a core title.
         words = evidence.core.split()

@@ -47,6 +47,7 @@ class PeerReviewTests(unittest.TestCase):
         self.probe = self.mock("probe", side_effect=self.metadata)
         self.mock("encode_mp3", side_effect=fake_mp3_encoder(b"prepared fallback mp3"))
         self.cutoff, self.hf = stub_media(self.stack, cutoff=19500)
+        self.stack.enter_context(patch('playlist_downloads.read_tags', return_value={'duration': 200}))
         self.external = self.stack.enter_context(patch.object(subprocess, "run",
             side_effect=AssertionError("Real subprocess forbidden")))
         self.stack.enter_context(patch.object(socket.socket, "connect",

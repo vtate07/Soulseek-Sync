@@ -94,7 +94,7 @@ class ModelTests(unittest.TestCase):
             model.apply({"event": "track", "index": index, "title": str(index), "state": state, "detail": "detail"})
         model.apply({"event": "source", "index": 4, "source": "Soulseek"})
         self.assertEqual(model.counters(), {"completed": 2, "review": 1, "failed": 1, "active": 1, "pending": 1,
-                                            "unavailable": 0, "already present": 1, "fallback sources": 0})
+                                            "unavailable": 0, "downloads avoided": 1, "fallback sources": 0})
         self.assertEqual(model.tracks[4]["state"], "SEARCHING")
         self.assertEqual(model.tracks[4]["source"], "Soulseek")
 

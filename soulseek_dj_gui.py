@@ -22,7 +22,8 @@ STATE_LABELS = {'METADATA': 'Reading metadata', 'CHECKING': 'Checking', 'SEARCHI
                 'CORRUPT_RETRY': 'Failed — corrupt or incomplete; retrying',
                 'FAKE_SKIPPED': 'Skipped — confirmed fake-quality transcode', 'YOUTUBE': 'YouTube fallback',
                 'SOUNDCLOUD': 'SoundCloud fallback',
-                'COMPLETED': 'Downloaded — Passed', 'EXISTING': 'Already downloaded', 'FALLBACK': 'Downloaded — Passed',
+                'COMPLETED': 'Downloaded', 'EXISTING': 'Already in library', 'FALLBACK': 'Downloaded using fallback',
+                'POSSIBLE_EXISTING': 'Possible existing match',
                 'REVIEW': 'Downloaded — Review suggested', 'LAST_RESORT': 'Downloaded — Last resort, upgrade prioritized',
                 'UNAVAILABLE': 'Unavailable / skipped', 'FAILED': 'Failed — no usable candidate', 'STOPPED': 'Stopped', 'PENDING': 'Waiting'}
 
@@ -120,7 +121,7 @@ class JobModel:
                    "active": sum(s not in TERMINAL | {"PENDING"} for s in states),
                    "pending": states.count("PENDING"), "review": states.count("REVIEW") + states.count("LAST_RESORT"),
                    "failed": states.count("FAILED"), "unavailable": states.count("UNAVAILABLE"),
-                   "already present": states.count("EXISTING"),
+                   "downloads avoided": self.summary.get("downloads_avoided", states.count("EXISTING")),
                    "fallback sources": sum(t.get('source') in ('YouTube', 'SoundCloud') and
                                            t.get('state') in TERMINAL - {'FAILED', 'STOPPED', 'UNAVAILABLE', 'EXISTING'}
                                            for t in self.tracks.values())}
@@ -1102,7 +1103,7 @@ class Application:
                     detail += f" · {track['avg_transfer_bytes_per_second'] / 1048576:.1f} MiB/s"
                 label = STATE_LABELS.get(state, state)
                 if state in ('COMPLETED', 'FALLBACK', 'REVIEW', 'LAST_RESORT') and track.get('source') in ('YouTube', 'SoundCloud'):
-                    label = 'Fallback' if state in ('COMPLETED', 'FALLBACK') else 'Fallback · ' + label
+                    label = 'Downloaded using fallback' if state in ('COMPLETED', 'FALLBACK') else 'Fallback · ' + label
                 status = ' · '.join(filter(None, (label, detail)))
                 values = (track.get('title', ''), track.get('source', ''), track.get('file_type', '—'),
                           bitrate_label(track, {'estimated_source_kbps': track.get('source_kbps')}),

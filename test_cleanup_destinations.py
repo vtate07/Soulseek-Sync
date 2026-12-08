@@ -55,6 +55,8 @@ class CleanupDestinationTests(unittest.TestCase):
         self.probe = self.mock("probe", side_effect=self.metadata)
         stub_media(self.stack)
         self.mock("measured_audio_bitrate", return_value=320)
+        self.stack.enter_context(patch('playlist_downloads.read_tags', side_effect=lambda path, **_:
+                                       {'duration': 200} if path.read_bytes() != b'existing file' else {}))
         self.external = self.stack.enter_context(patch.object(subprocess, "run",
             side_effect=AssertionError("Unexpected real subprocess or picker")))
         for name in ("create_connection", "getaddrinfo"):
@@ -151,7 +153,7 @@ class CleanupDestinationTests(unittest.TestCase):
             sync.main()
         return exit_code.exception.code
 
-    def test_imports_use_one_exact_destination_and_retain_provider_history(self):
+    def test_imports_reuse_one_recording_across_providers_and_destinations(self):
         self.mock('encode_mp3', side_effect=fake_mp3_encoder(b'Fallback MP3'))
         custom = self.library / 'Unmanaged export'
         custom.mkdir()
@@ -204,35 +206,23 @@ class CleanupDestinationTests(unittest.TestCase):
         self.assertIn('secret_token=x', soundcloud_import.call_args.args[0])
         self.assertEqual(spotify_import.call_args.args[0], 'a' * 22)
         self.assertEqual(collision.read_bytes(), b'existing file')
-        self.assertEqual(sorted(path.name for path in custom.iterdir()),
-                         [f'Artist - Song ({n}).mp3' for n in range(2, 6)] + [collision.name])
-        self.assertEqual(sorted(path.read_bytes() for path in custom.iterdir()),
-                         [b'Fallback MP3'] * 3 + [b'Soulseek MP3', b'existing file'])
+        self.assertEqual(sorted(path.name for path in custom.iterdir()), ['Artist - Song (2).mp3', collision.name])
+        self.assertEqual(sorted(path.read_bytes() for path in custom.iterdir()), [b'Fallback MP3', b'existing file'])
         self.assertEqual(list(sync.DATA.glob('playlist-track-*')), [])
         with sync.db() as cx:
             rows = cx.execute('SELECT * FROM events WHERE custom_playlist_destination=1').fetchall()
             self.assertEqual({(row['source_playlist_url'], row['audio_source'], row['media_id']) for row in rows},
-                             {(youtube, 'youtube_opus_q0', 'youtube:' + self.item['id']),
-                              (soundcloud, 'soulseek_native', 'soundcloud:101'),
-                              (soundcloud, 'soundcloud_best_q0', 'soundcloud:102'),
-                              (spotify, 'youtube_opus_q0', 'spotify:' + spotify_track)})
-            source = cx.execute('SELECT source_ref FROM events WHERE source_playlist_url=? AND status=?',
-                                (spotify, 'NORMAL_FALLBACK')).fetchone()
-            self.assertEqual(source['source_ref'], 'https://open.spotify.com/track/' + spotify_track)
+                             {(youtube, 'youtube_opus_q0', 'youtube:' + self.item['id'])})
         with (sync.REPORT_DIR / 'smart_sync_latest.csv').open(newline='', encoding='utf-8-sig') as stream:
-            rows = list(csv.DictReader(stream))
-        self.assertTrue(rows)
-        self.assertEqual({row['source_playlist_url'] for row in rows}, {spotify})
+            matches = [row for row in csv.DictReader(stream) if row['status'] == 'ALREADY_IN_LIBRARY']
+        self.assertEqual([row['source_playlist_url'] for row in matches], [spotify])
+        self.assertEqual([Path(row['local_file']).parent for row in matches], [custom])
         self.assertEqual(overnight_audio.eligible_tracks(self.cfg), [])
         self.assertEqual(self.cfg, self.original_cfg)
         self.save.assert_not_called()
         self.cfg['playlists'] = [{'url': youtube, 'name': 'Saved Set'}]
         self.assertEqual(self.run_playlist(youtube), 0)
-        managed = self.library / 'Saved Set' / 'Artist - Song.mp3'
-        self.assertTrue(managed.is_file())
-        row = next(row for row in overnight_audio.scan_library(self.cfg) if row['path'] == str(managed))
-        self.assertEqual(row['analysis']['status'], 'Analysis incomplete')
-        self.assertEqual(overnight_audio.eligible_tracks(self.cfg), [])
+        self.assertFalse((self.library / 'Saved Set').exists())
 
     def test_missing_unwritable_and_non_directory_custom_folders_fail_preflight(self):
         source = 'https://www.youtube.com/playlist?list=PLabcdefghijk'
@@ -348,18 +338,17 @@ class CleanupDestinationTests(unittest.TestCase):
         transfer.assert_called_once()
         self.assertEqual(len(list(self.custom.glob("*.mp3"))), 1)
 
-    def test_single_selection_index_is_scoped_per_folder(self):
+    def test_single_selection_keeps_one_file_across_folders(self):
         transfer = self.setup_single()
         second = self.root / "another destination"
         second.mkdir()
         for folder in (self.custom, second, self.custom, second):
             self.assertEqual(sync.single_run(self.item["uri"], output_dir=folder), 0)
-        self.assertEqual(transfer.call_count, 2)
+        transfer.assert_called_once()
         with sync.db() as cx:
-            selections = cx.execute("SELECT playlist_url,output_file FROM playlist_selections").fetchall()
-        self.assertEqual(len(selections), 2)
-        self.assertEqual(len({row["playlist_url"] for row in selections}), 2)
-        self.assertEqual({Path(row["output_file"]).parent for row in selections}, {self.custom, second})
+            selections = cx.execute("SELECT output_file FROM playlist_selections").fetchall()
+        self.assertEqual([Path(row["output_file"]).parent for row in selections], [self.custom])
+        self.assertEqual(list(second.iterdir()), [])
 
     def test_wrong_folder_history_does_not_mask_right_folder_or_adopt_nested_files(self):
         sync.ensure_tables()

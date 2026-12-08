@@ -22,6 +22,7 @@ REAL_PROBE = sync.probe
 class QualityFallbackTests(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
+        self.stack.enter_context(patch('playlist_downloads.read_tags', return_value={'duration': 200}))
         self.addCleanup(self.stack.close)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory(
             prefix="dj-quality-test-"))).resolve()

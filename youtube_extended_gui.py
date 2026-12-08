@@ -112,6 +112,28 @@ def proposal(row):
                key=candidate_rank, default={})
 
 
+
+def sync_summary(plan):
+    if plan.get('source', {}).get('provider') != 'spotify':
+        return ''
+    rows = plan['rows']
+    checked = plan.get('destination_check')
+    present = sum(bool(row.get('destination_match')) for row in rows)
+    missing = sum(bool(row.get('available') and not row.get('destination_match')) for row in rows)
+    review = sum(bool(row.get('possible_existing')) for row in rows)
+    extended = sum(bool(row.get('destination_match', {}).get('relation') == 'extended' or
+                        eligible(proposal(row)) or row['state'] == 'ALREADY_EXTENDED') for row in rows)
+    found = sum(bool(not row.get('destination_match') and
+                     (row.get('video_id') or any(map(eligible, row['candidates'])))) for row in rows)
+    unavailable = sum(row['state'] == 'UNAVAILABLE' for row in rows)
+    destination = (f'Already present {present:,} · Missing {missing:,} · Possible existing matches {review:,}'
+                   if checked == 'checked' else 'Existing entries could not be checked'
+                   if checked == 'unavailable' else 'No destination playlist selected')
+    if plan.get('destination_incomplete'):
+        destination += ' · Some destination entries could not be checked'
+    return (f'Source tracks {len(rows):,} · {destination} · Extended replacements {extended:,}'
+            f' · Newly found {found:,} · Unavailable {unavailable:,}')
+
 def confidence(candidate):
     return candidate.get('rating', '')
 
@@ -254,6 +276,10 @@ class Window:
         self.credit_details = tk.StringVar(self.top)
         self.title = tk.StringVar(self.top)
         self.skip = tk.BooleanVar(self.top)
+        self.force_full_rescan = tk.BooleanVar(self.top)
+        self.prefer_extended = tk.BooleanVar(self.top)
+        self.replacements_only = tk.BooleanVar(self.top)
+        self.sync_summary = tk.StringVar(self.top)
 
         def frame(row):
             item = ttk.Frame(self.top, padding=(8, 4))
@@ -291,10 +317,17 @@ class Window:
         ttk.Label(scan, text="Minimum duration increase (seconds)").grid(row=2, column=0, sticky="w")
         entry(scan, self.min_duration_increase, 2, width=7).grid(sticky="w")
         button(scan, "Spotify Client ID…", self.edit_spotify_client_id, 2, 2).grid(columnspan=2)
+        full = ttk.Checkbutton(scan, text="Force Full Rescan", variable=self.force_full_rescan)
+        full.grid(row=3, column=0, sticky='w')
+        extended = ttk.Checkbutton(scan, text="Prefer extended versions", variable=self.prefer_extended)
+        extended.grid(row=3, column=2, columnspan=2, sticky='w')
+        self.controls.extend(((full, "normal"), (extended, "normal")))
         self.scan_progress = ttk.Progressbar(scan, mode="indeterminate")
         self.scan_progress.grid(row=3, column=1, padx=4, pady=3, sticky="ew")
         self.scan_progress.grid_remove()
         ttk.Label(scan, textvariable=self.scan_status).grid(row=4, column=0, columnspan=4, sticky="w", padx=4)
+        ttk.Label(scan, textvariable=self.sync_summary, wraplength=1000).grid(
+            row=5, column=0, columnspan=4, sticky="w", padx=4)
         review = frame(3)
         review.rowconfigure(0, weight=1)
         columns = ("original_artist", "original", "duration", "proposed_artist", "proposal", "proposal_duration",
@@ -324,6 +357,8 @@ class Window:
         button(review, "Keep Original", self.keep, 3, 3)
         ttk.Label(review, textvariable=self.credit_details, wraplength=950).grid(
             row=4, column=0, columnspan=5, sticky="w")
+        ttk.Checkbutton(review, text="Show Replacements Only", variable=self.replacements_only,
+                        command=lambda: self.render() if self.plan else None).grid(row=3, column=4, sticky='w')
         self.confidence_status = ttk.Label(review, wraplength=950)
         self.confidence_status.grid(row=5, column=0, columnspan=5, sticky="w")
         self.style = ttk.Style(self.top)
@@ -349,11 +384,13 @@ class Window:
                 self.saved_targets[playlist["name"]] = youtube_playlist_id(playlist_url(playlist["url"]))
             except (KeyError, ValueError, PlanError):
                 continue
-        self.append_target = ttk.Combobox(copy_controls, state="readonly", values=list(self.saved_targets))
-        self.append_target.set("Choose saved YouTube playlist")
-        self.append_target.grid(row=2, column=1, sticky="ew", padx=4)
+        ttk.Label(copy_controls, text="Destination YouTube playlist").grid(row=3, column=0, sticky="e")
+        self.append_target = ttk.Combobox(copy_controls, values=list(self.saved_targets))
+        self.append_target.set("")
+        self.append_target.grid(row=3, column=1, sticky="ew", padx=4)
         self.append_target.bind("<<ComboboxSelected>>", lambda event: self._enabled(not self.busy))
-        self.append_button = button(copy_controls, "Add to YouTube Playlist", lambda: self.edit_playlist("append"), 2, 2)
+        self.append_target.bind("<KeyRelease>", lambda event: self._enabled(not self.busy))
+        self.append_button = button(copy_controls, "Add to YouTube Playlist", lambda: self.edit_playlist("append"), 3, 2)
         footer = frame(5)
         ttk.Label(footer, textvariable=self.status, wraplength=1000).grid(row=0, column=0, columnspan=2, sticky="w")
         ttk.Label(footer, textvariable=self.path_text, wraplength=1000).grid(row=1, column=0, columnspan=2, sticky="w")
@@ -390,6 +427,19 @@ class Window:
         self.log.see("end")
         self.log.configure(state="disabled")
 
+    def destination_id(self, *, strict=False):
+        value = self.append_target.get()
+        if not isinstance(value, str) or not value.strip():
+            return None
+        if value in self.saved_targets:
+            return self.saved_targets[value]
+        try:
+            return youtube_playlist_id(value)
+        except (ValueError, PlanError):
+            if strict:
+                raise ValueError("Choose a saved YouTube playlist or enter its URL.") from None
+            return None
+
     def _enabled(self, enabled):
         for widget, normal in self.controls:
             widget.state(("!disabled",) if enabled else ("disabled",))
@@ -401,7 +451,7 @@ class Window:
         mode = journal.get('mode')
         ready = enabled and self.copy_ready() and plan.get('phase') != 'complete'
         source = plan.get('source', {})
-        target = self.saved_targets.get(self.append_target.get())
+        target = self.destination_id()
         self.copy_button.configure(text="Resume Copy" if journal and not mode else "Create Private Copy",
                                    state="normal" if ready and not mode else "disabled")
         self.replace_button.configure(text="Resume Replacement" if mode == "replace" else "Replace Matches in Source",
@@ -410,7 +460,7 @@ class Window:
         self.append_button.configure(text="Resume Adding Tracks" if mode == "append" else "Add to YouTube Playlist",
                                      state="normal" if ready and (mode == 'append' or
                                      (not journal and target and target != source.get('id'))) else "disabled")
-        self.append_target.configure(state="readonly" if enabled and self.saved_targets and not journal else "disabled")
+        self.append_target.configure(state="normal" if enabled and not journal else "disabled")
         self.open_copy_button.configure(text="Open Playlist" if mode else "Open Copy",
                                         state="normal" if enabled and journal.get('destination_id') else "disabled")
 
@@ -454,6 +504,11 @@ class Window:
         self.pending_path = path
         spotify = spotify_playlist_id(url)
         options = {'min_duration_increase': minimum}
+        if spotify and not resume:
+            target = self.destination_id(strict=True)
+            if target:
+                options.update(destination_id=target, force_full_rescan=self.force_full_rescan.get(),
+                               prefer_extended=self.prefer_extended.get())
         if limit and self.limit_side.get() == 'Last N':
             options['limit_from_end'] = True
         if spotify and not (resume and self.plan.get('snapshot_complete')):
@@ -495,7 +550,7 @@ class Window:
     def copy_ready(self):
         return (self.plan and self.plan.get('source', {}).get('provider') != 'soundcloud'
                 and self.plan.get('snapshot_complete') and self.plan['rows']
-                and all(row['state'] in {'MATCHES', 'NO_MATCH', 'ALREADY_EXTENDED', 'UNAVAILABLE'}
+                and all(row['state'] in {'MATCHES', 'NO_MATCH', 'ALREADY_EXTENDED', 'ALREADY_PRESENT', 'UNAVAILABLE'}
                         for row in self.plan['rows']))
 
     def create_copy(self):
@@ -537,9 +592,9 @@ class Window:
         if not self.copy_ready() or self.plan.get('phase') == 'complete':
             raise ValueError("Finish the scan before editing a playlist.")
         journal = self.plan.get('journal', {})
-        target = journal.get('destination_id') if journal else self.saved_targets.get(self.append_target.get())
+        target = journal.get('destination_id') if journal else self.destination_id(strict=mode == 'append')
         if mode == "append" and (not target or target == self.plan['source']['id']):
-            raise ValueError("Choose a different saved YouTube playlist to add tracks to.")
+            raise ValueError("Choose a different YouTube playlist to add tracks to.")
         retry = self.retry_insert
         if retry and not self.messagebox.askyesno(
                 "Resume Playlist Edit", "YouTube has not confirmed the last insertion. Retry the missing item?",
@@ -578,13 +633,17 @@ class Window:
                f"https://open.spotify.com/playlist/{source['id']}" if source.get('provider') == 'spotify'
                else "https://www.youtube.com/playlist?" + urlencode({"list": source["id"]}))
         self.source.set(url)
-        target_id = plan.get('journal', {}).get('destination_id')
-        if plan.get('journal', {}).get('mode') == 'append':
+        target_id = plan.get('journal', {}).get('destination_id') or plan.get('destination_id')
+        if target_id and (plan.get('destination_id') or plan.get('journal', {}).get('mode') == 'append'):
             self.append_target.set(next((name for name, ident in self.saved_targets.items() if ident == target_id),
                                         target_id))
         default_title = (source.get('title') or 'YouTube playlist')[:139] + ' - Extended'
         self.title.set(plan.get('copy_title') or default_title)
         self.skip.set(plan.get('skip_unavailable', False))
+        if hasattr(self, 'sync_summary'):
+            self.force_full_rescan.set(plan.get('force_full_rescan', False))
+            self.prefer_extended.set(plan.get('prefer_extended', False))
+            self.sync_summary.set(sync_summary(plan))
         self.review_refresh_pending = self.busy
         self.render()
 
@@ -599,7 +658,10 @@ class Window:
         self.table.heading('proposal', text='YouTube' if soundcloud else 'Proposed title')
         first_visible = None
         for offset, row in enumerate(self.plan["rows"]):
-            if row["state"] == "ALREADY_EXTENDED":
+            only = hasattr(self, 'replacements_only') and self.replacements_only.get()
+            if only and not soundcloud and not eligible(proposal(row)):
+                continue
+            if row["state"] == "ALREADY_EXTENDED" and not self.plan.get('destination_id'):
                 continue
             iid = str(offset)
             if first_visible is None:
@@ -628,6 +690,12 @@ class Window:
             proposed_artist = artist_name(recommended) if replacing else ""
             title = recommended.get("title", "") if replacing else (
                 "" if row['state'] == 'PENDING' and not row.get('keep_original') else _KEEP_ORIGINAL)
+            if row['state'] == 'ALREADY_PRESENT':
+                title = 'Already in destination'
+            elif row.get('possible_existing') and not replacing:
+                title = 'Possible existing match'
+            elif row['state'] == 'UNAVAILABLE':
+                title = 'Unavailable'
             self.table.insert("", "end", iid=iid, values=(
                 artist_name(row), row["title"], duration(row.get("seconds")),
                 proposed_artist, title, duration(recommended.get("seconds")) if replacing else "", rating,
@@ -670,12 +738,15 @@ class Window:
                                if replacement_is_longer(row, c) and not is_youtube_music_video(c)
                                and (c.get('title_match') is not False or c.get('video_id') == row.get('decision'))]
             self.candidates.sort(key=candidate_rank)
+            self.candidates.extend({**video, 'rating': 'Review', 'eligible': False, 'existing': True,
+                                    'reason': 'Possible existing upload. Check its recording and version.'}
+                                   for video in row.get('possible_existing', ()))
             proposed = proposal(row)
             decision = proposed.get('video_id') if eligible(proposed) else None
         except ValueError:
             row, decision = None, None
             self.candidates = []
-        labels = [f"{i + 1}. {c.get('title', '')} [{confidence(c)}] {duration(c.get('seconds'))}" for i, c in enumerate(self.candidates)]
+        labels = [f"{i + 1}. {c.get('title', '')} [{('Existing · Review' if c.get('existing') else confidence(c))}] {duration(c.get('seconds'))}" for i, c in enumerate(self.candidates)]
         if row is not None:
             labels.extend((_KEEP_ORIGINAL, _AUTOMATIC))
         self.candidate_box.configure(values=labels)
@@ -819,6 +890,8 @@ class Window:
                     index = payload.get("index")
                     detail = f" · Track {index + 1}: {payload.get('status', '')}" if isinstance(index, int) else ""
                     self.status.set("Working: " + str(payload.get("phase", "request"))[:60] + detail)
+                    if payload.get('destination_unavailable'):
+                        self.sync_summary.set('Existing entries could not be checked. Searching the source tracks.')
                     if self.scanning and not self.runner.cancel.is_set():
                         index = payload.get("current", index)
                         total = payload.get("total")

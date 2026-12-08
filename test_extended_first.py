@@ -43,6 +43,7 @@ class ExtendedFirstTests(unittest.TestCase):
         stub_media(self.stack)
         self.stack.enter_context(patch.object(sync.subprocess, "run",
                                              side_effect=AssertionError("Real subprocess forbidden")))
+        self.stack.enter_context(patch('playlist_downloads.read_tags', return_value={'duration': 200}))
         self.stdout = self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         sync.ensure_tables()

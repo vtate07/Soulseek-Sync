@@ -26,6 +26,7 @@ from song_titles import (
 )
 
 _copy_owner = threading.local()
+FINISHED_STATES = {'MATCHES', 'NO_MATCH', 'ALREADY_EXTENDED', 'ALREADY_PRESENT', 'UNAVAILABLE'}
 DEFAULT_MIN_DURATION_INCREASE = 10
 MAX_DURATION_INCREASE = 480
 _DURATION_IDENTITY_REQUIRED = 'Artist and version must be confirmed for this duration match'
@@ -166,7 +167,7 @@ def load_plan(path):
                     row[key] = default
             if (incomplete or not isinstance(row.get('available'), bool) or
                     not isinstance(row.get('seconds'), (int, float)) or
-                    row['state'] not in {'PENDING', 'MATCHES', 'NO_MATCH', 'ALREADY_EXTENDED', 'UNAVAILABLE'}):
+                    row['state'] not in FINISHED_STATES | {'PENDING'}):
                 row['state'] = 'PENDING'
                 row.pop('available', None)  # Refresh incomplete metadata before discovery.
                 if incomplete:
@@ -540,7 +541,7 @@ def _artist_evidence(expected, proposed):
 
 
 def _candidate(identity, source, video, *, check_duration=True, original_version=False,
-               min_duration_increase=DEFAULT_MIN_DURATION_INCREASE, cross_platform=False):
+               min_duration_increase=DEFAULT_MIN_DURATION_INCREASE, cross_platform=False, allow_music_video=False):
     original = credit_info(identity)
     expected_versions = _version_evidence(identity)
     known_remixers = {*identity.get('remixers', ()),
@@ -561,7 +562,7 @@ def _candidate(identity, source, video, *, check_duration=True, original_version
     result = {**video, 'identity': proposed, 'artist_credit': ' & '.join(candidate.primary),
               'rating': 'Rejected', 'eligible': False, 'verified': False,
               'score': 0, 'title_match': title_match}
-    if is_youtube_music_video(video):
+    if not allow_music_video and is_youtube_music_video(video):
         return {**result, 'reason': 'Upload is labeled as a music video'}
     explicit = proposed['explicit_extended']
     delta = 0
@@ -747,7 +748,7 @@ def _find_original(api, cache, row, cancel):
             if not vid or vid in checked:
                 continue
             checked.add(vid)
-            flat = api.peek_video(vid)
+            flat = api.peek_video(vid) if getattr(api, 'read_only_finder', False) else None
             if flat:
                 hint = _metadata(flat)
                 if hint['seconds'] and abs(hint['seconds'] - row['seconds']) > 12:
@@ -773,8 +774,11 @@ def _validate_duration_increase(value):
 
 def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
                   cancel=None, progress=None, identity_resolver=None, spotify_client_id='',
-                  limit_from_end=False, min_duration_increase=None):
+                  limit_from_end=False, min_duration_increase=None, destination_id=None,
+                  force_full_rescan=None, prefer_extended=None):
     import spotify_source
+    from youtube_api import YouTubeAPIError
+    import youtube_playlist_matches as destination
     from soundcloud_support import is_soundcloud_playlist
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 5000):
         raise PlanError('Limit must be a positive integer no greater than 5000')
@@ -786,6 +790,7 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
     spotify_id = spotify_source.playlist_id(playlist_url)
     source_id = spotify_id or playlist_id(playlist_url)
     provider = {'provider': 'spotify'} if spotify_id else {}
+    destination_id = playlist_id(destination_id) if destination_id and spotify_id else None
     limit_from_end = bool(limit and limit_from_end)
     if min_duration_increase is not None:
         _validate_duration_increase(min_duration_increase)
@@ -802,6 +807,10 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
             raise PlanError('Resume URL/limit does not match saved plan')
         if plan.get('journal'):
             raise PlanError('Cannot rescan after copy has started')
+        if (destination_id and destination_id != plan.get('destination_id') or
+                force_full_rescan is not None and force_full_rescan != plan.get('force_full_rescan', False) or
+                prefer_extended is not None and prefer_extended != plan.get('prefer_extended', False)):
+            raise PlanError('Destination scan settings changed. Start a new scan to apply them.')
     else:
         if min_duration_increase is None:
             min_duration_increase = DEFAULT_MIN_DURATION_INCREASE
@@ -811,6 +820,8 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
                 'created_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                 'source': {'id': source_id, **provider}, 'rows': [], 'snapshot_complete': False,
                 'skip_unavailable': False, 'journal': {},
+                'destination_id': destination_id, 'force_full_rescan': bool(force_full_rescan),
+                'prefer_extended': bool(prefer_extended),
                 'notes': [f"Scan includes only the {'last' if limit_from_end else 'first'} {limit} playlist entries."]
                 if limit else []}
         save_plan(plan)
@@ -837,8 +848,13 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
         if finder:
             _event(plan, progress, message='Reading playlist metadata')
         if spotify_id and not plan.get('snapshot_complete'):
-            title, tracks = spotify_source.read_playlist(source_id, spotify_client_id, limit, cancel,
-                                                        limit_from_end=limit_from_end)
+            title, tracks = spotify_source.read_playlist(
+                source_id, spotify_client_id, limit, cancel, limit_from_end=limit_from_end,
+                **({'complete': True} if plan.get('destination_id') else {}))
+            if limit and not limit_from_end:
+                tracks = tracks[:limit]
+            if len(tracks) > 5000:
+                raise PlanError('Playlist exceeds 5000 entries. Enter a smaller track count.')
             plan['source'] = {'id': source_id, 'title': title, **provider}
             for index, track in enumerate(tracks):
                 title, artists, seconds, available = spotify_source.track_metadata(track)
@@ -880,6 +896,49 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
                     row.update(available=False, seconds=0)
             save_plan(plan)
             _event(plan, progress, message='Original durations saved')
+        target = plan.get('destination_id')
+        if spotify_id and target and plan.get('destination_check') != 'checked':
+            _event(plan, progress, message='Checking existing entries in the destination playlist')
+            try:
+                videos = destination.snapshot(api, target, cancel)
+            except (PlanError, YouTubeAPIError, OSError, RuntimeError) as error:
+                if type(error).__name__ == 'UpdaterCancelled':
+                    raise
+                plan['destination_check'] = 'unavailable'
+                _event(plan, progress, destination_unavailable=True)
+            else:
+                lookup = destination.Destination(videos)
+                mappings = destination.saved_mappings(data_dir, plan['path'])
+                for row in plan['rows']:
+                    _check(cancel)
+                    if not row['available']:
+                        continue
+                    mapped = mappings[row.get('spotify_track_id')]
+                    matches = lookup.matches(row, mapped, want_extended=plan['prefer_extended'],
+                                             minimum=min_duration_increase)
+                    if hasattr(api, 'destination_detail') and not any(
+                            status in {'equivalent', 'extended'} for status, _ in matches):
+                        for status, video in matches:
+                            if status == 'possible' and not video['seconds'] and not video.get('metadata_failure'):
+                                detail = api.destination_detail(video['video_id'])
+                                if detail:
+                                    lookup.add(detail)
+                        matches = lookup.matches(row, mapped, want_extended=plan['prefer_extended'],
+                                                 minimum=min_duration_increase)
+                    accepted = [(status, video) for status, video in matches if status in {'equivalent', 'extended'}]
+                    if accepted:
+                        status, video = min(accepted, key=lambda pair: (
+                            (pair[0] != 'extended') if plan['prefer_extended'] else (pair[0] != 'equivalent'),
+                            abs(pair[1]['seconds'] - row['seconds'])))
+                        row['destination_match'] = {**video, 'relation': status}
+                        if not plan['force_full_rescan'] and row['state'] == 'PENDING':
+                            row.update(state='ALREADY_PRESENT', video_id=video['video_id'])
+                    possible = [video for status, video in matches if status == 'possible']
+                    if possible:
+                        row['possible_existing'] = possible
+                plan['destination_check'] = 'checked'
+                plan['destination_incomplete'] = bool(getattr(api, 'destination_incomplete', False))
+            save_plan(plan)
         plan['phase'] = 'search'
         total = len(plan['rows'])
         for row in plan['rows']:
@@ -1178,8 +1237,7 @@ def _edit_changes(plan, mode, baseline):
 
 
 def _edit_playlist(api, plan, mode, destination_id, cancel, progress, retry_uncertain):
-    finished = {'MATCHES', 'NO_MATCH', 'ALREADY_EXTENDED', 'UNAVAILABLE'}
-    if not plan.get('snapshot_complete') or any(row['state'] not in finished for row in plan['rows']):
+    if not plan.get('snapshot_complete') or any(row['state'] not in FINISHED_STATES for row in plan['rows']):
         raise PlanError('Finish the scan before editing a playlist')
     source = plan['source']['id']
     spotify = plan['source'].get('provider') == 'spotify'
@@ -1199,9 +1257,18 @@ def _edit_playlist(api, plan, mode, destination_id, cancel, progress, retry_unce
         raise PlanError('Connect Google with the YouTube channel that owns the target playlist')
     actual = _playlist_pairs(api, target, cancel)
     baseline = journal['baseline'] if journal else actual
-    changes = _edit_changes(plan, mode, baseline)
-    if not changes:
-        raise PlanError('There are no tracks to add or replace')
+    planned = _edit_changes(plan, mode, baseline)
+    changes = journal.get('changes', planned)
+    planned_iter = iter(planned)
+    if not isinstance(changes, list) or not all(any(saved == change for saved in planned_iter) for change in changes):
+        raise RecoveryRequired('Saved playlist edits no longer match the scan results')
+    if mode == 'append' and not journal:
+        from youtube_playlist_matches import append_changes
+        baseline_videos = _videos(api, [video for _, video in baseline], cancel)
+        fresh = _videos(api, [change['video_id'] for change in changes], cancel)
+        changes = append_changes(baseline, changes, baseline_videos, fresh)
+    if not changes and mode != 'append':
+        raise PlanError('There are no tracks to replace')
     if (mode == 'append' and len(baseline) + len(changes) > 5000
             or mode == 'replace' and len(baseline) >= 5000):
         raise PlanError('The target playlist needs space for the new entries before it can be edited')
@@ -1221,7 +1288,7 @@ def _edit_playlist(api, plan, mode, destination_id, cancel, progress, retry_unce
         if replacement_choice(row, use_recommendations=True) == video:
             _validate_replacement(plan, row, video, fresh, refresh_source=not spotify)
     if not journal:
-        journal.update(mode=mode, destination_id=target, baseline=baseline, completed=completed,
+        journal.update(mode=mode, destination_id=target, baseline=baseline, completed=completed, changes=changes,
                        intent=None, staged_id=None)
         plan['phase'] = 'edit'
         save_plan(plan)
@@ -1235,6 +1302,8 @@ def _edit_playlist(api, plan, mode, destination_id, cancel, progress, retry_unce
         raise RecoveryRequired('The target playlist changed outside this operation')
     for change in pending:
         _check(cancel)
+        if mode == 'append' and change['video_id'] in {video for _, video in expected}:
+            raise RecoveryRequired('A video is already in the destination. Start a new scan before adding tracks.')
         inserted = _apply_playlist_change(api, plan, expected, actual, change, cancel, retry_uncertain)
         if mode == 'replace':
             expected[change['position']] = inserted
@@ -1275,6 +1344,11 @@ def _apply_playlist_change(api, plan, expected, actual, change, cancel, retry_un
     if not staged:
         if not _same_playlist_items(mode, actual, expected):
             raise RecoveryRequired('The target playlist changed outside this operation')
+        if mode == 'append':
+            copies = _pages(api, 'playlistItems', {'part': 'contentDetails', 'playlistId': target, 'videoId': video},
+                            cancel)
+            if any(_video_id(item) == video for item in copies):
+                raise RecoveryRequired('The video was added to the destination outside this operation. Start a new scan.')
         snippet = {'playlistId': target, 'resourceId': {'kind': 'youtube#video', 'videoId': video}}
         if mode == 'replace':
             snippet['position'] = position
@@ -1307,9 +1381,8 @@ def _apply_playlist_change(api, plan, expected, actual, change, cancel, retry_un
 
 
 def _create_copy(api, plan, cancel, progress, retry_uncertain, use_recommendations):
-    finished_states = {'MATCHES', 'NO_MATCH', 'ALREADY_EXTENDED', 'UNAVAILABLE'}
     if (not plan.get('snapshot_complete') or
-            any(r.get('state') not in finished_states for r in plan['rows'])):
+            any(r.get('state') not in FINISHED_STATES for r in plan['rows'])):
         raise PlanError('Finish scanning before creating a copy')
     journal = plan['journal']
     if journal.get('mode') in {'replace', 'append'}:

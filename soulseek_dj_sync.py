@@ -56,7 +56,6 @@ CONFIG_FILE = DATA / "config.json"
 DATABASE = DATA / "quality.sqlite3"
 REPORT_DIR = runtime.reports_dir(Path(__file__).resolve().parent, DATA)
 REVIEW_DIR = HOME / "Music" / "DJ Sync Review"
-DEFAULT_PLAYLIST = {"name": "MN mix", "url": "https://www.youtube.com/playlist?list=PLNRZq_v9Rtos"}
 AUDIO_EXTS = {'.mp3', '.flac', '.wav', '.wave', '.aif', '.aiff', '.m4a'}
 MP3_HIGH_RATES = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
 MP3_LOW_RATES = (8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)
@@ -116,7 +115,7 @@ def slug(value, max_len=95):
 
 def default_config():
     return {"output_dir": str(DEST), "keep_lossless_sources": False,
-            "playlists": [dict(DEFAULT_PLAYLIST)], "youtube_sign_in_browser": "firefox",
+            "playlists": [], "youtube_sign_in_browser": "firefox",
             "soulseek_shorter_tolerance": 3, "soulseek_start_timeout": 45,
             "soulseek_inactivity_timeout": 120}
 
@@ -2961,7 +2960,7 @@ PASS = {'PASS_BASIC_SCREEN', 'SKIPPED_SOCKSEEK_INDEX', 'EXTENDED_UPGRADED',
 FAILURE = {'DOWNLOAD_FAILED', 'BAD_QUALITY', 'PROCESSING_FAILED', 'MISSING', 'CONFLICT', 'SPECTRUM_REJECTED', 'FAKE_QUALITY_SKIPPED'}
 CHECK_COOLDOWN_DAYS = 14
 COLUMNS = ['playlist', 'type', 'track', 'status', 'details', 'local_file', 'spectrum_png', 'source_playlist_url',
-           'audio_source', *DOWNLOAD_TIMING, 'playlist_elapsed_seconds']
+           'audio_source', *DOWNLOAD_TIMING, 'playlist_elapsed_seconds', 'download_avoided']
 
 
 def ensure_tables():
@@ -2982,13 +2981,15 @@ def ensure_tables():
         )''')
 
 
-def existing_playlist_track(playlist, item):
+def existing_playlist_track(playlist, item, *, verified_only=False):
     """Adopt prior verified downloads by video ID, never by fuzzy title alone."""
     root = Path(playlist.get('output_dir') or config_load()['output_dir']).expanduser().resolve()
     exact_folder = bool(playlist.get('output_dir'))
     with db() as cx:
         row = cx.execute("SELECT * FROM playlist_selections WHERE playlist_url=? AND source_ref=?",
                          (playlist.get('_selection_key', playlist['url']), selection_ref(item))).fetchone()
+        if verified_only and not row:
+            return None
         published_custom = (set() if exact_folder or row else
                             {event[0] for event in cx.execute(
                                 'SELECT output_file FROM events WHERE custom_playlist_destination=1')})
@@ -3011,6 +3012,9 @@ def existing_playlist_track(playlist, item):
     path = Path(found['output_file']).expanduser().resolve()
     if (root not in path.parents or (exact_folder and path.parent != root) or
             not path.is_file() or path.suffix.lower() != '.mp3'):
+        return None
+    if verified_only and (found['fingerprint'] != fingerprint(path) or
+                          (EXTENDED_LABEL.search(item['title']) and found['selection'] != 'extended')):
         return None
     with db() as cx:
         audit = cx.execute("SELECT status,spectrum_png,cutoff_hz,audio_source FROM events WHERE output_file=? "
@@ -3975,8 +3979,24 @@ class PlaylistTracker:
 
 def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, force=False,
                             tracks=None, discover_extended=True, limit_from_end=False):
+    from download_library import LibraryIndex, download_session
+
     if max_checks < 0:
         raise ValueError('Extended search limit cannot be negative')
+    with download_session(DATA):
+        settings = config_load()
+        roots = [Path(settings.get('library_root') or DEST), Path(settings['output_dir'])]
+        if playlist.get('output_dir'):
+            roots.append(Path(playlist['output_dir']))
+        print('Checking the music library for existing recordings…', flush=True)
+        library = LibraryIndex(roots, DATA, DATABASE)
+        return _extended_first_playlist(playlist, library, limit=limit, auto=auto, max_checks=max_checks,
+                                        force=force, tracks=tracks, discover_extended=discover_extended,
+                                        limit_from_end=limit_from_end)
+
+
+def _extended_first_playlist(playlist, library, *, limit, auto, max_checks, force, tracks,
+                             discover_extended, limit_from_end):
     options = {'limit_from_end': True} if limit_from_end else {}
     entries = playlist_metadata(playlist, limit=limit, **options) if tracks is None else tracks
     tracker = PlaylistTracker(entries)
@@ -3989,21 +4009,36 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
             if folder.resolve() != folder or not folder.is_dir():
                 tracker.stop()
                 raise ValueError(f'Custom destination folder is no longer available: {folder}')
-        item = None
+        item, possible = None, None
         try:
             tracker.update(number - 1, 'METADATA')
             item = playlist_track(entry) if tracks is None else entry
             from_soundcloud = item.get('provider') == 'soundcloud'
             identity = ' - '.join(x for x in (item['artist'], item['title']) if x)
             tracker.update(number - 1, 'CHECKING', label=identity)
-            existing = existing_playlist_track(playlist, item)
+            requested = {**item, 'media_id': source_media_id(item)}
+            # The existing extended-first workflow can revise a prior managed selection
+            # in place. Cross-folder matches never become replacement destinations.
+            existing = (existing_playlist_track(playlist, item, verified_only=not force)
+                        if force or not from_soundcloud else None)
+            if not existing and not force:
+                path, possible = library.check(requested)
+                if path:
+                    reason = f'Already in library: {path}'
+                    rows.append({'playlist': playlist['name'], 'type': 'selection', 'track': identity,
+                                 'status': 'ALREADY_IN_LIBRARY', 'details': reason, 'local_file': str(path),
+                                 'download_avoided': True})
+                    tracker.update(number - 1, 'EXISTING', reason, existing_path=str(path))
+                    continue
+                if possible:
+                    tracker.update(number - 1, 'POSSIBLE_EXISTING', str(possible), possible_existing=str(possible))
             normal = from_soundcloud or not EXTENDED_LABEL.search(item['title'])
             candidates, reason, checked = [], '', False
             extended_diagnostics, attempted = [], set()
             search_cache = {}
-            cached = False
+            cached = downloaded = False
             if existing and not force:
-                if from_soundcloud or existing['selection'] == 'extended':
+                if not discover_extended or from_soundcloud or existing['selection'] == 'extended':
                     cached = True
                 elif normal and existing['checked_at']:
                     try:
@@ -4015,6 +4050,7 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                 normal = existing['selection'] != 'extended'
                 reason = ('Existing requested SoundCloud version retained' if from_soundcloud else
                           'Existing extended version retained' if not normal else
+                          'Existing requested version retained' if not discover_extended else
                           'No safe extended match at last check; normal version retained (14-day recheck)')
                 path, quality, png = existing['path'], existing.get('quality', 'PASS_BASIC_SCREEN'), existing.get('spectrum_png', '')
             else:
@@ -4058,6 +4094,7 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                             attempted=attempted)
                         if result:
                             path, quality, png = result
+                            downloaded = True
                             normal = False
                             reason = 'Selected extended version: ' + selected.remote_path + '; query: ' + selected.query
                         else:
@@ -4092,15 +4129,19 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                             **({'search_cache': search_cache} if search_cache else {}),
                             **match_options,
                             **({'attempted': attempted} if attempted else {}))
+                        downloaded = True
                     if not normal:
                         reason = 'Playlist entry already requests an extended version'
                     if source_detail:
                         reason = (reason + '; ' if reason else '') + source_detail
                 selected_path = existing['path'] if existing else path
-                selection = existing['selection'] if existing else 'normal' if normal else 'extended'
+                selection = 'normal' if normal else 'extended'
                 remember_selection(playlist, item, selected_path, selection, checked or not normal)
-            status = (('SOURCE_EXISTING' if cached else 'SOURCE_DOWNLOADED') if from_soundcloud else
-                      'NORMAL_FALLBACK' if normal else ('EXTENDED_EXISTING' if cached else 'EXTENDED_DOWNLOADED'))
+            kept = not downloaded
+            if downloaded:
+                library.add(path, requested, extended=not normal and not EXTENDED_LABEL.search(item['title']))
+            status = (('SOURCE_EXISTING' if kept else 'SOURCE_DOWNLOADED') if from_soundcloud else
+                      'NORMAL_FALLBACK' if normal else ('EXTENDED_EXISTING' if kept else 'EXTENDED_DOWNLOADED'))
             print(f'{status}: {path.name} - {reason}', flush=True)
             quality_audit = None
             if quality != 'PASS_BASIC_SCREEN':
@@ -4111,6 +4152,10 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
             audit_reason = quality_audit['reason'] if quality_audit else ''
             report_reason = (audit_reason + '; ' + reason if audit_reason and not audit_reason.endswith(reason)
                              else audit_reason or reason)
+            if possible:
+                report_reason += f' | Possible existing match: {possible}'
+            if kept:
+                report_reason += f' | Existing file: {path}'
             track_elapsed = time.monotonic() - track_started
             record(source_ref=item['uri'], item_name=playlist['name'], source_artist=item['artist'],
                    source_title=item['title'], output_file=str(path),
@@ -4126,7 +4171,7 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
             rows.append({'playlist': playlist['name'], 'type': 'selection', 'track': identity,
                          'status': quality if quality in ('REVIEW_SPECTRUM', 'LAST_RESORT') else status,
                          'details': report_reason, 'local_file': str(path), 'spectrum_png': png,
-                         'track_elapsed_seconds': track_elapsed})
+                         'download_avoided': kept, 'track_elapsed_seconds': track_elapsed})
             replacement = None
             if EVENT_FILE is not None and quality in ('REVIEW_SPECTRUM', 'LAST_RESORT') and quality_audit and quality_audit['audio_source'] != 'youtube_opus_q0':
                 replacement = {'path': str(path), 'fingerprint': fingerprint(path), 'playlist': playlist['name'],
@@ -4134,9 +4179,12 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                                         'provider', 'artists', 'featured_artists', 'media_id',
                                         'youtube_title', 'youtube_version') if key in item}}
             tracker.update(number - 1, 'LAST_RESORT' if quality == 'LAST_RESORT' else 'REVIEW' if quality in ('REVIEW_SPECTRUM', 'BAD_QUALITY') else
-                           'EXISTING' if cached else 'FALLBACK' if normal and not from_soundcloud else 'COMPLETED',
-                           (report_reason or path.name) if quality in ('REVIEW_SPECTRUM', 'LAST_RESORT') else path.name,
+                           'EXISTING' if kept else 'FALLBACK' if (
+                               normal and not from_soundcloud and discover_extended or ' best available audio' in reason or
+                               'Approved YouTube match' in reason or 'Soulseek last resort' in reason) else 'COMPLETED',
+                           report_reason if possible or kept or quality in ('REVIEW_SPECTRUM', 'LAST_RESORT') else path.name,
                            track_elapsed_seconds=track_elapsed,
+                           **({'existing_path': str(path)} if kept else {}),
                            **(download_result_fields(path) if EVENT_FILE is not None else {}),
                            **({'replacement': replacement} if replacement else {}))
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
@@ -4144,13 +4192,14 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
             state = 'FAILED' if item else 'UNAVAILABLE'
             if state == 'UNAVAILABLE' and len(entries) > 1:
                 failures -= 1
+            detail = str(exc) + (f' | Possible existing match: {possible}' if possible else '')
             query = item and (' - '.join(filter(None, (item.get('artist'), item.get('title')))))
-            tracker.update(number - 1, state, str(exc), retry_query=query or entry.get('webpage_url') or '',
+            tracker.update(number - 1, state, detail, retry_query=query or entry.get('webpage_url') or '',
                            retry_folder=str(Path(playlist.get('output_dir') or
                                                  Path(config_load()['output_dir']) / slug(playlist['name']))))
             rows.append({'playlist': playlist['name'], 'type': 'selection',
                          'track': item['title'] if item else entry.get('title') or f'Track {number}',
-                         'status': state, 'details': str(exc)})
+                         'status': state, 'details': detail})
             print('TRACK ' + state + ':', exc, file=sys.stderr)
             uri = item['uri'] if item else str(entry.get('url') or entry.get('id') or '')
             failure_event(uri, playlist['name'], item['artist'] if item else '',
@@ -4440,7 +4489,9 @@ def print_summary(rows, exit_codes, report_path):
     unconfirmed = [r for r in rows if r['type'] == 'playlist']
     successes = [r for r in rows if r['type'] == 'audio' and r['status'] == 'PASS_BASIC_SCREEN']
     states = EVENT_TRACKER.states if EVENT_TRACKER is not None else []
-    emit_event('summary', accepted=sum(s in ('COMPLETED', 'EXISTING', 'FALLBACK') for s in states) if states else len(successes),
+    avoided = (sum(row['status'] == 'ALREADY_IN_LIBRARY' or bool(row.get('download_avoided')) for row in rows)
+               if rows else states.count('EXISTING'))
+    emit_event('summary', downloads_avoided=avoided, accepted=sum(s in ('COMPLETED', 'EXISTING', 'FALLBACK') for s in states) if states else len(successes),
                review=(states.count('REVIEW') + states.count('LAST_RESORT')) if states else len(flagged_audio),
                failed=states.count('FAILED') if states else len(failures),
                stopped=states.count('STOPPED'), report_path=str(report_path),
@@ -4449,6 +4500,7 @@ def print_summary(rows, exit_codes, report_path):
     print('\n' + '=' * 72)
     print('SMART SYNC COMPLETE — WHAT NEEDS YOUR ATTENTION')
     print('=' * 72)
+    print(f'  Downloads avoided (already in library): {avoided}')
     print(f'  Accepted MP3s this run:    {len(successes)}')
     print(f'  Extended versions downloaded/upgraded: {len(upgrades)}')
     print(f'  Normal-version fallbacks:  {len(fallbacks)}')

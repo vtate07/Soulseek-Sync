@@ -152,7 +152,7 @@ class EngineProtocolTests(unittest.TestCase):
                                    "pending": 0, "failed": 1, "unavailable": 0, "stopped": 1, "total": 7})
         summary = events[-1].copy()
         self.assertGreaterEqual(summary.pop("playlist_elapsed_seconds"), 0)
-        self.assertEqual(summary, {"event": "summary", "accepted": 3, "review": 1,
+        self.assertEqual(summary, {"event": "summary", "accepted": 3, "review": 1, "downloads_avoided": 1,
                                    "failed": 1, "stopped": 1,
                                    "report_path": str(engine.REPORT_DIR / "report.csv")})
 

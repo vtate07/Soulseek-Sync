@@ -62,6 +62,7 @@ class YouTubeQ0Tests(unittest.TestCase):
         self.probe = self.mock("probe", side_effect=self.metadata)
         self.cutoff, self.hf = stub_media(self.stack)
         self.png = self.mock("spectrogram", return_value=str(sync.REPORT_DIR / "offline.png"))
+        self.stack.enter_context(patch('playlist_downloads.read_tags', return_value={'duration': 200}))
         self.external = self.stack.enter_context(patch.object(subprocess, "run",
             side_effect=AssertionError("Unexpected subprocess/second encoding")))
         for name in ("create_connection", "getaddrinfo"):

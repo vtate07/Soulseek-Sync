@@ -7,7 +7,7 @@ import re
 import subprocess
 import time
 
-from youtube_extended import FinderRequestError, PlanError, _CREDIT_FIELDS, _check, _view_count, playlist_id
+from youtube_extended import FinderRequestError, PlanError, _CREDIT_FIELDS, _check, _metadata, _view_count, playlist_id
 import dj_sync_runtime as runtime
 
 
@@ -50,6 +50,8 @@ class YtDlpReader:
         self.cache = None
         self.last_request = 0
         self.optional_failures = set()
+        self.destination_details_left = 30
+        self.destination_incomplete = False
 
     def _wait_until(self, deadline):
         while (delay := deadline - time.monotonic()) > 0:
@@ -75,6 +77,31 @@ class YtDlpReader:
     def playlist_snapshot(self, url):
         """Read the full ordered playlist before narrowing any Finder results."""
         return self._extract(url, flat=True)
+
+    def destination_videos(self, ident):
+        data = self.playlist_snapshot('https://www.youtube.com/playlist?list=' + playlist_id(ident))
+        entries = data.get('entries')
+        count = data.get('playlist_count')
+        if not isinstance(entries, list) or not entries and type(count) is int and count > 0:
+            raise FinderRequestError('extractor')
+        self.destination_incomplete = type(count) is int and len(entries) < count
+        videos = {}
+        for entry in entries:
+            _check(self.cancel)
+            if isinstance(entry, dict) and (vid := self._remember(entry)):
+                videos[vid] = _metadata(self.peek_video(vid))
+        if self.cache:
+            self.cache.flush()
+        return videos.values()
+
+    def destination_detail(self, ident):
+        if self.destination_details_left and self.remaining > 40 and ident not in self.full_reads:
+            self.destination_details_left -= 1
+            try:
+                return _metadata(self._watch(ident, reserve=40))
+            except FinderRequestError:
+                pass
+        return None
 
     def track_snapshot(self, url):
         return self._extract(url)

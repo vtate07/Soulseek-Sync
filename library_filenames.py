@@ -240,20 +240,22 @@ def mixxx_references(databases):
     return references, errors
 
 
-def audio_paths(target, cancel, *, onerror=None, skip_directory=None):
+def audio_paths(target, cancel, *, onerror=None, skip_directory=None, on_directory=None, extensions=AUDIO):
     """Enumerate supported audio paths without following symlinks."""
     if target.is_file():
-        return [target] if target.suffix.lower() in AUDIO and not target.is_symlink() else []
+        return [target] if target.suffix.lower() in extensions and not target.is_symlink() else []
     files = []
     for folder, subdirs, names in os.walk(target, onerror=onerror):
         if cancel.is_set():
             break
         parent = Path(folder)
+        if on_directory:
+            on_directory(parent)
         if skip_directory is not None:
             subdirs[:] = [name for name in subdirs if parent / name != skip_directory]
         for name in names:
             path = parent / name
-            if path.suffix.lower() in AUDIO and not path.is_symlink() and path.is_file():
+            if path.suffix.lower() in extensions and not path.is_symlink() and path.is_file():
                 files.append(path)
     return sorted(files)
 

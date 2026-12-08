@@ -67,6 +67,8 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         self.probe = self.mock("probe", side_effect=self.metadata)
         self.cutoff, self.hf = stub_media(self.stack)
         self.png = self.mock("spectrogram", side_effect=self.image_writer)
+        self.stack.enter_context(patch('playlist_downloads.read_tags',
+                                       return_value={'artist': 'Artist', 'title': 'Song', 'duration': 200}))
         self.external = self.stack.enter_context(patch.object(subprocess, "run",
             side_effect=AssertionError("Unexpected subprocess or second encoding")))
         self.mock("run_command", side_effect=AssertionError("Expected explicit fake runner"))
@@ -367,17 +369,18 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         self.assertEqual(len({row["playlist_url"] for row in selections}), 3)
         self.assertEqual({row["source_ref"] for row in selections}, {"soundcloud:12345678901"})
 
-    def test_soundcloud_requests_normal_only_and_repeats_each_destination_independently(self):
+    def test_soundcloud_requests_normal_only_and_keeps_one_copy_across_destinations(self):
         search = self.mock("search_extended_candidates", side_effect=AssertionError("SC extended search forbidden"))
         transfer = self.mock("download_with_fallback", side_effect=self.fake_pipeline_download)
         for folder in (self.target_b, self.target_c, self.target_b, self.target_c):
             playlist = sync.destination_playlist(self.playlist, folder)
             code, rows = sync.extended_first_playlist(playlist, tracks=[self.item])
             self.assertEqual(code, 0)
-            self.assertIn(rows[0]["status"], ("SOURCE_DOWNLOADED", "SOURCE_EXISTING"))
-        self.assertEqual(transfer.call_count, 2)
+            self.assertIn(rows[0]["status"], ("SOURCE_DOWNLOADED", "ALREADY_IN_LIBRARY"))
+            self.assertEqual(Path(rows[0]['local_file']).parent, self.target_b)
+        self.assertEqual(transfer.call_count, 1)
         self.assertEqual(len(list(self.target_b.glob("*.mp3"))), 1)
-        self.assertEqual(len(list(self.target_c.glob("*.mp3"))), 1)
+        self.assertEqual(len(list(self.target_c.glob("*.mp3"))), 0)
         search.assert_not_called()
         self.assertEqual(self.cfg, self.original_cfg)
         self.save.assert_not_called()
@@ -390,7 +393,7 @@ class SoundCloudWorkflowTests(unittest.TestCase):
         for _ in range(2):
             code, rows = sync.extended_first_playlist(playlist, tracks=[item])
             self.assertEqual(code, 0)
-            self.assertIn(rows[0]["status"], ("SOURCE_DOWNLOADED", "SOURCE_EXISTING"))
+            self.assertIn(rows[0]["status"], ("SOURCE_DOWNLOADED", "ALREADY_IN_LIBRARY"))
             self.assertIn("Extended Mix", rows[0]["track"])
         transfer.assert_called_once()
         self.assertEqual(transfer.call_args.args[1]["title"], item["title"])
