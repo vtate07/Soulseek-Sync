@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import threading
+from urllib.parse import urlencode
 import webbrowser
 
 import artwork_clipboard as clipboard
@@ -16,9 +18,37 @@ import artwork_discovery as discovery
 from artwork_search import ArtworkSearch, Lookup
 import artwork_tags as tags
 import youtube_api
+from artist_credits import normalize, strip_track_prefix
+from library_filenames import normalize_title, split_filename
 
 
 FILTERS = ('All tracks', 'Missing artwork', 'Existing artwork', 'Selected for update', 'Skipped', 'Approved')
+
+
+VIDEO_THUMBNAIL = (96, 54)
+VIDEO_ROW_HEIGHT = 62
+
+
+def google_images_url(track):
+    if track is None:
+        return ''
+
+    def usable(value):
+        return value if normalize(value) not in {'', 'unknown', 'unknown artist', 'unknown title',
+                                                  'untitled', 'untitled track', 'various artists'} else ''
+
+    def tidy(value):
+        value = re.sub(r'\.(?:mp3|flac|wav|wave|aif|aiff|m4a|aac|ogg|opus|wma)$', '', value, flags=re.I)
+        value = re.sub(r'\s+(?:dirty|downloaded(?:\s+from\s+\S+)?)$', '', value, flags=re.I)
+        value = normalize_title(strip_track_prefix(value))
+        return re.sub(r'[()\[\]{}]', ' ', value)
+
+    artist, title = usable(track.artist), usable(track.title)
+    if not artist or not title:
+        part_artist, part_title = split_filename(track.path.stem, title)
+        artist, title = artist or part_artist, title or part_title
+    query = ' '.join(' '.join(filter(None, (tidy(artist), tidy(title)))).split())
+    return 'https://www.google.com/search?' + urlencode({'tbm': 'isch', 'q': query}) if usable(query) else ''
 
 
 @dataclass(eq=False)
@@ -82,7 +112,7 @@ class ArtworkReview:
         self.window = tk.Toplevel(app.root)
         self.window.title('Artwork Review')
         self.window.geometry(f'1240x{min(875, max(700, self.window.winfo_screenheight() - 85))}')
-        self.window.minsize(950, 625)
+        self.window.minsize(920, 570)
         self.window.protocol('WM_DELETE_WINDOW', self.window.withdraw)
         self.folder = tk.StringVar(master=self.window)
         self.filter = tk.StringVar(master=self.window, value=FILTERS[0])
@@ -106,6 +136,10 @@ class ArtworkReview:
         self.thumbnails = {}
         self.row_images = {}
         self.gallery_images = {}
+        self.video_cards = {}
+        self.gallery_snapshot = (None, ())
+        self.gallery_bindtag = f'ArtworkVideoWheel:{self.window}'
+        self.aqua = self.window.tk.call('tk', 'windowingsystem') == 'aqua'
         self.copy_menu = tk.Menu(self.window, tearoff=False)
         self.results = queue.Queue()
         self.scanning = False
@@ -113,7 +147,7 @@ class ArtworkReview:
         self.scan_errors = []
         self.retry_rows = []
 
-        body = ttk.Frame(self.window, padding=12)
+        body = ttk.Frame(self.window, padding=8)
         body.pack(fill='both', expand=True)
         toolbar = ttk.Frame(body)
         toolbar.pack(fill='x')
@@ -126,7 +160,7 @@ class ArtworkReview:
                     self.folder.get() or None)).pack_configure(side='right')
         ttk.Label(body, textvariable=self.folder).pack(anchor='w', pady=(4, 0))
         progress = ttk.Frame(body)
-        progress.pack(fill='x', pady=(3, 8))
+        progress.pack(fill='x', pady=(2, 4))
         self.progress = ttk.Progressbar(progress, length=135)
         self.progress.pack(side='left', padx=(0, 8))
         ttk.Label(progress, textvariable=self.status, wraplength=1020).pack(side='left', fill='x')
@@ -135,19 +169,19 @@ class ArtworkReview:
         panes.pack(fill='both', expand=True)
         left = ttk.Frame(panes, padding=(0, 0, 9, 0), width=480)
         right = ttk.Frame(panes, padding=(9, 0, 0, 0), width=690)
-        panes.add(left, weight=42)
-        panes.add(right, weight=58)
-        self.window.after_idle(lambda: panes.sashpos(0, int(panes.winfo_width() * .42)))
+        panes.add(left, weight=37)
+        panes.add(right, weight=63)
+        self.window.after_idle(lambda: panes.sashpos(0, int(panes.winfo_width() * .37)))
         selector = ttk.Combobox(left, textvariable=self.filter, values=FILTERS, state='readonly', width=20)
         selector.pack(anchor='w', pady=(0, 5))
         selector.bind('<<ComboboxSelected>>', lambda _: self.refresh_list())
         table = ttk.Frame(left)
         table.pack(fill='both', expand=True)
-        ttk.Style(self.window).configure('CoverBrowser.Treeview', rowheight=54)
+        ttk.Style(self.window).configure('CoverBrowser.Treeview', rowheight=44)
         self.track_list = ttk.Treeview(table, columns=('track', 'status'), style='CoverBrowser.Treeview',
                                        selectmode='extended', height=9)
         self.track_list.heading('#0', text='Current → New')
-        self.track_list.column('#0', width=97, minwidth=97, stretch=False)
+        self.track_list.column('#0', width=81, minwidth=81, stretch=False)
         self.track_list.heading('track', text='Track')
         self.track_list.column('track', width=250, minwidth=125)
         self.track_list.heading('status', text='Artwork')
@@ -168,56 +202,54 @@ class ArtworkReview:
         self.button(controls, 'Include', lambda: self.include(True))
         self.button(controls, 'Skip', lambda: self.include(False))
 
-        ttk.Label(right, textvariable=self.heading, font='TkHeadingFont', wraplength=620).pack(anchor='w')
+        self.track_heading = ttk.Label(right, textvariable=self.heading, anchor='w')
+        self.track_heading.pack(fill='x')
         search = ttk.Frame(right)
-        search.pack(fill='x', pady=5)
+        search.pack(fill='x', pady=(2, 0))
         entry = ttk.Entry(search, textvariable=self.query)
         entry.pack(side='left', fill='x', expand=True, padx=(0, 4))
         entry.bind('<Return>', lambda _: self.search_current())
         self.button(search, 'Search', self.search_current)
-        self.button(search, 'Open YouTube Search', self.open_search)
         self.button(search, 'Paste YouTube Link…', self.paste_video)
-        brand = ttk.Frame(right)
-        brand.pack(fill='x')
-        self.logo = None
-        logo = Path(__file__).with_name('youtube-attribution.png')
-        if logo.is_file():
-            self.logo = tk.PhotoImage(master=self.window, file=str(logo))
-        button = ttk.Button(brand, text='YouTube', image=self.logo or '', command=self.open_search)
-        button.pack(side='left', padx=(0, 6))
-        ttk.Label(brand, textvariable=self.video_status, wraplength=480).pack(side='left')
-        gallery = ttk.Frame(right)
-        gallery.pack(fill='both', expand=True, pady=(4, 0))
-        self.canvas = tk.Canvas(gallery, highlightthickness=0, height=400)
-        self.canvas.pack(side='left', fill='both', expand=True)
-        scroll = ttk.Scrollbar(gallery, command=self.canvas.yview)
-        scroll.pack(side='right', fill='y')
-        self.canvas.configure(yscrollcommand=scroll.set)
-        self.gallery = ttk.Frame(self.canvas)
-        self.gallery_id = self.canvas.create_window((0, 0), anchor='nw', window=self.gallery)
-        self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfigure(self.gallery_id, width=e.width))
-        self.gallery.bind('<Configure>', lambda _: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
-        self.window.bind('<MouseWheel>', self.gallery_wheel, add='+')
-        self.window.bind('<Button-4>', self.gallery_wheel, add='+')
-        self.window.bind('<Button-5>', self.gallery_wheel, add='+')
 
+        browser = ttk.Frame(right)
+        browser.pack(fill='x', pady=(2, 0))
+        self.button(browser, 'Open YouTube Search', self.open_search)
+        self.google_images_button = self.button(browser, 'Search Google Images', self.open_google_images)
+
+        video_actions = ttk.Frame(right)
+        video_actions.pack(fill='x')
+        self.open_video_button = self.button(video_actions, 'Open Selected Video', self.open_selected_video)
+        self.next_video_button = self.button(video_actions, 'Try Another Candidate', self.next_video)
+        self.video_cover_button = self.button(video_actions, 'Use Video Thumbnail', self.use_video_thumbnail)
+        self.video_message = ttk.Label(right, textvariable=self.video_status, wraplength=500)
+        self.video_message.pack(fill='x', pady=(2, 0))
+
+        cover_status = ttk.Frame(right, height=36)
+        cover_status.pack(side='bottom', fill='x')
+        cover_status.pack_propagate(False)
+        self.cover_message = ttk.Label(cover_status, textvariable=self.cover_status, wraplength=500)
+        self.cover_message.pack(fill='both', expand=True)
         cover_panel = ttk.Frame(right)
-        cover_panel.pack(fill='x', pady=(6, 0))
-        self.proposed_preview = ttk.Label(cover_panel, text='Proposed cover', anchor='center')
-        self.proposed_preview.pack(side='left', fill='y', padx=(0, 10))
+        cover_panel.pack(side='bottom', fill='x', pady=(4, 0))
+        preview_cell = ttk.Frame(cover_panel, width=72, height=68)
+        preview_cell.pack(side='left', padx=(0, 6))
+        preview_cell.pack_propagate(False)
+        self.proposed_preview = ttk.Label(preview_cell, text='Cover', anchor='center')
+        self.proposed_preview.pack(fill='both', expand=True)
         self.proposed_photo = None
         self.proposed_preview.bind('<Button-2>', self.copy_proposal_menu)
         self.proposed_preview.bind('<Button-3>', self.copy_proposal_menu)
         self.proposed_preview.bind('<Control-Button-1>', self.copy_proposal_menu)
         cover_bar = ttk.Frame(cover_panel)
         cover_bar.pack(side='left', fill='x', expand=True)
-        self.use_button = ttk.Button(cover_bar, text='Use Selected Cover', command=self.use_selected_cover)
+        self.use_button = ttk.Button(cover_bar, text='Use Proposed Cover', command=self.use_selected_cover)
         self.use_button.grid(row=0, column=0, sticky='w', padx=(0, 5))
         self.copy_button = ttk.Button(cover_bar, text='Copy Image', command=self.copy_image)
         self.copy_button.grid(row=1, column=2, sticky='w', padx=(0, 5))
         for label, command, cell in (
                 ('Paste Image', self.paste_image, (0, 1)),
-                ('Try Another Candidate', self.next_candidate, (0, 2)),
+                ('Next Release Cover', self.next_candidate, (0, 2)),
                 ('Choose Local Image…', self.choose_image, (1, 0)),
                 ('Use Image URL…', self.choose_image_url, (1, 1))):
             ttk.Button(cover_bar, text=label, command=command).grid(row=cell[0], column=cell[1],
@@ -232,8 +264,20 @@ class ArtworkReview:
             pass
         if self.window.tk.call('tk', 'windowingsystem') == 'aqua':
             self.window.bind('<Command-v>', self.paste_shortcut, add='+')
-        ttk.Label(right, textvariable=self.cover_status, wraplength=620).pack(anchor='w', pady=(4, 0))
-        ttk.Label(right, text='Use images you have permission to embed.').pack(anchor='w')
+        gallery = ttk.Frame(right)
+        gallery.pack(fill='both', expand=True, pady=(3, 0))
+        self.canvas = tk.Canvas(gallery, highlightthickness=0, height=120, yscrollincrement=4)
+        self.canvas.pack(side='left', fill='both', expand=True)
+        scroll = ttk.Scrollbar(gallery, command=self.canvas.yview)
+        scroll.pack(side='right', fill='y')
+        self.canvas.configure(yscrollcommand=scroll.set)
+        self.gallery = ttk.Frame(self.canvas)
+        self.gallery_id = self.canvas.create_window((0, 0), anchor='nw', window=self.gallery)
+        self.gallery.bind('<Configure>', lambda _: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
+        self.canvas.bind('<Configure>', self.resize_gallery)
+        for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
+            self.window.bind_class(self.gallery_bindtag, sequence, self.gallery_wheel)
+        self.bind_gallery_wheel(gallery, self.canvas, self.gallery, scroll)
         self.controls()
         self.window.after(40, self.poll)
 
@@ -274,6 +318,10 @@ class ArtworkReview:
             tail = f' · {pending_videos} YouTube lookups pending' if pending_videos else ''
             self.video_status.set(self.current.video_state + tail)
         state(self.copy_button, self.current and self.current.proposal and not self.busy_write)
+        state(self.google_images_button, bool(google_images_url(self.current.track if self.current else None)))
+        state(self.open_video_button, self.current and self.current.reference)
+        state(self.video_cover_button, self.current and self.current.reference and not self.busy_write)
+        state(self.next_video_button, self.current and self.current.videos and not self.busy_write)
 
     def choose_folder(self, *, initial=None):
         if self.busy_write:
@@ -384,11 +432,11 @@ class ArtworkReview:
         key = str(row.track.path)
         if key not in self.by_path:
             return
-        pair = self.tk.PhotoImage(master=self.window, width=96, height=48)
-        for data, x in ((row.existing, 1), (row.proposal[1] if row.proposal else b'', 49)):
+        pair = self.tk.PhotoImage(master=self.window, width=80, height=40)
+        for data, x in ((row.existing, 1), (row.proposal[1] if row.proposal else b'', 41)):
             if data:
-                image = self.photo(data, 44)
-                pair.tk.call(str(pair), 'copy', str(image), '-to', x, (48 - image.height()) // 2)
+                image = self.photo(data, 38)
+                pair.tk.call(str(pair), 'copy', str(image), '-to', x, (40 - image.height()) // 2)
         self.row_images[key] = pair
         state = ('✓ Queued' if row.queued else row.outcome or ('Ready to add' if row.proposal else
                  'Finding cover…' if row.cover_pending else 'Embedded' if row.track.has_cover else 'Missing'))
@@ -439,62 +487,80 @@ class ArtworkReview:
                 self.video_status.set(str(exc))
         return ''
 
+    def bind_gallery_wheel(self, *widgets):
+        for widget in widgets:
+            widget.bindtags((self.gallery_bindtag, *widget.bindtags()))
+
+    def resize_gallery(self, event):
+        self.canvas.itemconfigure(self.gallery_id, width=event.width)
+        width = max(75, event.width - VIDEO_THUMBNAIL[0] - 22)
+        for _, title in self.video_cards.values():
+            title.configure(wraplength=width)
+        for label in (self.track_heading, self.cover_message, self.video_message):
+            label.configure(wraplength=event.width)
+
     def show_current(self):
         row = self.current
-        if self.gallery.winfo_children():
-            for child in self.gallery.winfo_children():
-                child.destroy()
-        self.thumbnail_job.set()
-        thumb = self.thumbnail_job = threading.Event()
-        self.gallery_images.clear()
-        self.canvas.yview_moveto(0)
         self.heading.set(f'{row.track.artist} — {row.track.title}' if row else 'Select a track')
         self.video_status.set(row.video_state if row else '')
         self.refresh_proposal(row)
         self.controls()
-        if not row:
+        previous_row, _ = self.gallery_snapshot
+        snapshot = (row, tuple(row.videos) if row else ())
+        if snapshot == self.gallery_snapshot:
+            self.highlight_video()
             return
+
+        position = self.canvas.yview()[0] if row is previous_row else 0
+        self.gallery_snapshot = snapshot
+        self.thumbnail_job.set()
+        thumb = self.thumbnail_job = threading.Event()
+        for child in self.gallery.winfo_children():
+            child.destroy()
+        self.video_cards.clear()
+        self.gallery_images.clear()
         missing = []
-        selected_card = None
-        for video in row.videos:
-            selected = row.reference is not None and row.reference.id == video.id
-            card = self.tk.Frame(self.gallery, padx=7, pady=5, borderwidth=2,
-                                 relief='solid' if selected else 'flat',
-                                 highlightthickness=0)
-            card.pack(fill='x', padx=4, pady=2)
-            if selected:
-                selected_card = card
-            image = self.ttk.Label(card, text='Loading thumbnail…', anchor='center', width=19)
-            image.pack(side='left', padx=(0, 12))
+        for video in snapshot[1]:
+            card = self.tk.Frame(self.gallery, height=VIDEO_ROW_HEIGHT, borderwidth=0, highlightthickness=2)
+            card.pack(fill='x', pady=(0, 1))
+            card.pack_propagate(False)
+            cell = self.ttk.Frame(card, width=VIDEO_THUMBNAIL[0], height=VIDEO_THUMBNAIL[1])
+            cell.pack(side='left', padx=(2, 7))
+            cell.pack_propagate(False)
+            image = self.ttk.Label(cell, text='Loading…', anchor='center')
+            image.pack(fill='both', expand=True)
             description = self.ttk.Frame(card)
-            description.pack(side='left', fill='x', expand=True)
-            text_width = max(130, min(360, self.canvas.winfo_width() - (370 if selected else 175)))
-            title = self.ttk.Label(description, text=video.title, wraplength=text_width, justify='left')
-            title.pack(anchor='w')
+            description.pack(side='left', fill='both', expand=True, padx=(0, 4))
             channel = self.ttk.Label(description, text=' · '.join(filter(None, (video.channel, video.duration))))
-            channel.pack(anchor='w')
-            action = self.ttk.Button(description, text='Open on YouTube',
-                                     command=lambda item=video: webbrowser.open(discovery.video_url(item.id)))
-            action.pack(anchor='w', pady=(3, 0))
-            for widget in (card, image, title, channel):
+            channel.pack(side='bottom', anchor='w')
+            title = self.ttk.Label(description, text=video.title, justify='left',
+                                   wraplength=max(75, self.canvas.winfo_width() - VIDEO_THUMBNAIL[0] - 22))
+            title.pack(side='top', anchor='w')
+            self.video_cards[video.id] = card, title
+            widgets = (card, cell, image, description, title, channel)
+            self.bind_gallery_wheel(*widgets)
+            for widget in widgets:
                 widget.bind('<Button-1>', lambda _, item=video: self.choose_reference(item))
-            key = (video.id, (video.large_thumbnail if selected else '') or video.thumbnail)
+
+            key = (video.id, video.thumbnail)
             if key in self.thumbnails:
                 self.show_thumbnail(image, self.thumbnails[key])
             else:
-                missing.append((key, video, image, selected))
-        if selected_card is not None:
-            def visible():
-                if not thumb.is_set():
-                    self.canvas.yview_moveto(selected_card.winfo_y() / max(1, self.gallery.winfo_height()))
-            self.window.after_idle(visible)
+                missing.append((key, video, image))
+        self.highlight_video()
+
+        def restore():
+            if not thumb.is_set():
+                self.canvas.configure(scrollregion=self.canvas.bbox('all'))
+                self.canvas.yview_moveto(position)
+
+        self.window.after_idle(restore)
         if missing:
             def read():
-                for key, video, widget, selected in missing:
+                for key, video, widget in missing:
                     if thumb.is_set():
                         break
-                    data = discovery.thumbnail_preview(video, large=selected)
-                    self.results.put((display, (key, widget, data)))
+                    self.results.put((display, (key, widget, discovery.thumbnail_preview(video))))
 
             def display(item):
                 key, widget, data = item
@@ -507,23 +573,34 @@ class ArtworkReview:
                 self.show_thumbnail(widget, data)
             self.work(read, lambda _: None)
 
+    def highlight_video(self):
+        selected = self.current.reference if self.current else None
+        background = self.ttk.Style(self.window).lookup('TFrame', 'background')
+        for ident, (card, _) in self.video_cards.items():
+            color = '#3478d4' if selected and selected.id == ident else background
+            card.configure(background=background, highlightbackground=color, highlightcolor=color)
+
     def show_thumbnail(self, label, data):
         if data:
-            photo = self.photo(data)
+            photo = self.photo(data, size=VIDEO_THUMBNAIL[0])
+            if photo.height() > VIDEO_THUMBNAIL[1]:
+                photo = photo.subsample((photo.height() + VIDEO_THUMBNAIL[1] - 1) // VIDEO_THUMBNAIL[1])
             self.gallery_images[label] = photo
-            label.configure(image=photo, text='', width=0)
+            label.configure(image=photo, text='')
         else:
-            label.configure(text='Preview unavailable')
+            label.configure(text='No preview')
 
     def gallery_wheel(self, event):
-        widget = event.widget
-        while widget:
-            if widget == self.canvas:
-                delta = getattr(event, 'delta', 0)
-                self.canvas.yview_scroll(-1 if delta > 0 or event.num == 4 else 1, 'units')
-                return 'break'
-            widget = getattr(widget, 'master', None)
-        return None
+        delta = getattr(event, 'delta', 0)
+        if event.num in (4, 5):
+            units = -8 if event.num == 4 else 8
+        elif self.aqua:
+            units = -max(-20, min(20, delta))
+        else:
+            units = -int(delta / 120) * 8 if abs(delta) >= 120 else -1 if delta > 0 else int(delta < 0)
+        if units:
+            self.canvas.yview_scroll(units, 'units')
+        return 'break'
 
     def queue_video(self, row, *, front=False, force=False):
         key = self.configured_key()
@@ -608,6 +685,28 @@ class ArtworkReview:
             webbrowser.open(discovery.youtube_search_url(self.current.track, self.query.get()))
         else:
             webbrowser.open('https://www.youtube.com/')
+
+    def open_google_images(self):
+        url = google_images_url(self.current.track if self.current else None)
+        if url:
+            webbrowser.open(url)
+
+    def open_selected_video(self):
+        if self.current and self.current.reference:
+            webbrowser.open(discovery.video_url(self.current.reference.id))
+
+    def use_video_thumbnail(self):
+        row = self.current
+        if row and row.reference and not self.busy_write:
+            video = row.reference
+            self.manual_image(lambda: discovery.video_thumbnail_image(video), 'YouTube video thumbnail',
+                              apply=True)
+
+    def next_video(self):
+        row = self.current
+        if row and row.videos:
+            index = next((i for i, video in enumerate(row.videos) if row.reference and video.id == row.reference.id), -1)
+            self.choose_reference(row.videos[(index + 1) % len(row.videos)])
 
     def paste_video(self):
         from tkinter import simpledialog
@@ -725,9 +824,9 @@ class ArtworkReview:
 
     def refresh_proposal(self, row):
         self.cover_status.set(self.cover_line(row))
-        self.proposed_photo = self.photo(row.proposal[1], size=82) if row and row.proposal else None
+        self.proposed_photo = self.photo(row.proposal[1], size=64) if row and row.proposal else None
         self.proposed_preview.configure(image=self.proposed_photo or '',
-                                        text='' if self.proposed_photo else 'Proposed cover')
+                                        text='' if self.proposed_photo else 'Cover')
 
     @staticmethod
     def read_proposal(proposal):
@@ -824,7 +923,7 @@ class ArtworkReview:
             if url and url.strip():
                 self.manual_image(lambda: discovery.release_image(url.strip()), 'Authorized image URL')
 
-    def manual_image(self, read, source):
+    def manual_image(self, read, source, *, apply=False):
         row = self.current
         row.cover_revision += 1
         revision = row.cover_revision
@@ -842,6 +941,8 @@ class ArtworkReview:
                 row.outcome = ''
                 cover = discovery.Cover('', source, '', '', '')
                 self.set_proposal(row, (cover, result[1], result[0]))
+                if apply:
+                    self.save_covers([row])
             else:
                 row.cover_state = result
                 if row is self.current:

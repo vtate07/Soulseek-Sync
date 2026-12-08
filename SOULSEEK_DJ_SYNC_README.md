@@ -4,15 +4,15 @@ A Python/Tkinter desktop interface and CLI for macOS, Windows, and Linux, suppor
 
 ## Your paths
 
-- **Program folder:** `/Users/valtate/Music/Soulseek-DJ-Sync`
-- **Finished MP3 library:** `/Users/valtate/Music/Updated Mixxx`
+- **Program folder:** the folder containing the launcher and scripts
+- **Default music library:** `~/Music/Updated Mixxx`
 - **Quality reports:** `~/Music/Soulseek-DJ-Sync/DJ Sync Reports/`
 - **Spectrograms:** generated on demand from Audio Quality and saved in the reports folder.
 - **New downloads:** playable tracks publish with their quality flags. Confirmed failures and corroborated fake-quality copies stay out of the library.
 - **Extended-mix original backups:** `~/Music/DJ Sync Backups/Extended Mixes/`
 - **Settings + SQLite database:** `~/Library/Application Support/Soulseek DJ Sync/`
 
-The saved `MN mix` YouTube playlist is included by default. Existing playlists and preferences in the settings folder are preserved when you update the scripts.
+Use **Manage** to add a saved playlist. An update carries over the playlists and preferences in your existing settings.
 
 ## Desktop Interface
 
@@ -29,7 +29,13 @@ Choose **Saved Playlist**, **Single Song**, or **Playlist URL**, set the destina
 
 **YouTube Replacement Finder** reviews YouTube, Spotify, and public SoundCloud playlists. Enter the playlist URL, optionally choose **First N** or **Last N** and enter a count from 1 to 5000, then select **Scan**. Last N keeps the tracks in playlist order. While the scan runs, the Scan button is disabled and a moving bar shows the current stage and track position as soon as the total is known. **Cancel** pauses the scan and keeps completed results. **Resume Scan** continues from the saved plan. YouTube discovery uses yt-dlp from Tool Paths. Originals and suggestions appear with artist credits, durations, and confidence. Searches and fallbacks skip explicitly labeled music-video uploads and favor released audio uploads, including Topic and Art Tracks. Matching lyric videos and visualizers remain eligible. Use **Open Original** or **Open Candidate** to open a track. Tk 9 colors the text in the Confidence column. Already extended tracks are carried over when a matching YouTube upload is available.
 
-For Spotify, create a [Spotify developer app](https://developer.spotify.com/dashboard) with Web API access and register `http://127.0.0.1:8765/callback` as its redirect URI. Paste a Spotify playlist link into the Finder, enter the app's **Client ID** when prompted, and sign in as the playlist owner or a collaborator. Spotify's Development Mode requires the app owner to have Premium. The Finder reads playlist metadata and searches YouTube for the extended version and a duration-matched original. When neither version can be matched, the track is listed as unavailable. After the scan, use **Create Private Copy** to create the playlist on YouTube.
+For Spotify, create a [Spotify developer app](https://developer.spotify.com/dashboard) with Web API access and register `http://127.0.0.1:8765/callback` as its redirect URI. Paste a Spotify playlist link into the Finder, enter the app's **Client ID** when prompted, and sign in as the playlist owner or a collaborator. Spotify's Development Mode requires the app owner to have Premium. The Finder can search YouTube for both a duration-matched original and an extended version. When neither is available, the track is listed as unavailable.
+
+#### Incremental Spotify-to-YouTube syncing
+
+Choose a saved **Destination YouTube playlist** or enter its URL before clicking **Scan**. The Finder reads the accessible destination with yt-dlp and searches just the source tracks that still need a match. It checks artist credits, core title, named remixer and version, duration, and any saved Spotify-to-YouTube mapping. A possible match appears in the candidate menu with **Existing · Review** and can be opened in your browser. The Finder continues searching that track. The scan totals show source tracks, already present, missing, possible existing matches, extended replacements, newly found, and unavailable. Review and unavailable counts can overlap the missing count.
+
+Use **Prefer extended versions** to search for longer replacements when the destination has the shorter release. A Spotify track explicitly labeled extended always requires compatible extended evidence. **Force Full Rescan** sends all source tracks through discovery. Cached search results and saved scan progress still apply. **Show Replacements Only** filters the review table. If yt-dlp cannot read the destination, the Finder states that existing entries could not be checked and continues with source discovery. Reading an accessible destination and reviewing results require no Google API key or OAuth.
 
 The Finder remembers your Spotify Client ID in app settings. Open **Spotify Client ID…** to change it or leave the field blank and select **OK** to clear it.
 
@@ -39,10 +45,10 @@ Discovery checks extended/12-inch/full-length, original-mix, and club-mix querie
 
 After scanning, choose a candidate or **None (keep original)** and click **Save Replacement Choice**. Choose **Automatic recommendation** to clear a manual override. The launcher installs the optional OAuth package into the project's `.venv` automatically, so you do not need a system-wide pip install. To create a playlist, choose **Connect Google** and select a Desktop OAuth client JSON from a Google Cloud project with YouTube Data API v3 enabled. Enter a title and click **Create Private Copy**. The copy uses the recommended Strong or Review replacement for each track, honors saved choices, and retains originals for rejections. If an original is unavailable, you can choose **Skip unavailable originals** explicitly. Use **Resume Copy** after an interruption and **Open Copy** to view the destination. When starting the app directly with `python3 soulseek_dj_gui.py`, install OAuth into that same interpreter's environment, or create and use the project virtual environment as the launcher does.
 
-With Google connected, **Replace Matches in Source** applies Strong or Review matches to the scanned YouTube playlist and honors saved choices. The connected channel must own the playlist, and its YouTube ordering must be set to **Manual**. The Finder inserts each replacement at the same position before removing the original playlist entry. **Add to YouTube Playlist** sends the scanned track list to another owned YouTube playlist from the saved download playlists. It uses replacements where selected and originals for the other tracks. Use the resume button if either edit is interrupted.
+With Google connected, **Replace Matches in Source** applies Strong or Review matches to the scanned YouTube playlist and honors saved choices. The connected channel must own the playlist, and its YouTube ordering must be set to **Manual**. The Finder inserts each replacement at the same position before removing the original playlist entry. **Add to YouTube Playlist** appends eligible results to another owned YouTube playlist. It reads the destination again before adding, skips existing video IDs and confidently equivalent uploads, and keeps all existing entries. **Create Private Copy** remains available when you want a separate playlist. Use the resume button if either edit is interrupted.
 
 
-In Saved Playlist mode, **Source Playlist** selects what to import. **Save to Playlist** independently selects **Own playlist folder**, **Custom folder**, or an existing playlist folder. Choose source A and destination B to append A's tracks into B locally. The target's online source URL is not replaced, no online playlists are edited, and source files are not moved or deleted. Existing target tracks with the same provider/media identity are reused. Repeating an import into B does not redownload those tracked files, while imports into C remain independently tracked. Different versions/provider IDs are not deduplicated by fuzzy title alone.
+In Saved Playlist mode, **Source Playlist** selects what to import. **Save to Playlist** independently selects **Own playlist folder**, **Custom folder**, or an existing playlist folder. Choose source A and destination B to append A's tracks into B locally. The target's online source URL is not replaced, no online playlists are edited, and source files are not moved or deleted. If the same recording already exists anywhere in the music library, the downloader shows its path and keeps that file in place.
 
 For **Own playlist folder**, the path field is the library root; the source playlist subfolder is created beneath it. Named/custom targets use the exact destination shown. In Single Song mode, **Save to Playlist** similarly picks a local folder without syncing its source URL. Browse or edit a non-own destination to use **Custom folder**. Each mode remembers its own folder. Appending or downloading a single song does not change the global library root.
 
@@ -50,7 +56,11 @@ To download a playlist directly, select **Playlist URL** and paste a YouTube, So
 
 Spotify downloads use the same Client ID and browser sign-in as the Finder. The Spotify importer supplies track metadata for Soulseek searches and verified YouTube fallback. SoundCloud and YouTube retain their existing source fallback and audio checks. Reports include the source playlist URL, track identity, and local path. Custom destinations remain excluded from legacy YouTube fallback upgrades. A last-resort Soulseek download can qualify for an upgrade at its existing path.
 
-The track table shows waiting/searching/downloading/validation/completed/review/failure states and the current source. **Details** exposes a bounded troubleshooting log; **Open Folder** opens the selected destination. Review is a retained file, not a failed download. The GUI shows structured track-stage progress; native Sockseek transfer bars remain available in the CLI.
+#### Local-library duplicate prevention
+
+Saved Playlist, Playlist URL, and Single Song all check the music library recursively, including supported lossy and lossless formats and genre subfolders. The scan reuses cached metadata and considers audio tags, normalized filenames, remix and version labels, duration, verified source mappings, and available exact fingerprints for referenced local audio. A confident match shows **Already in library** and its full path. A possible match appears in progress and stays in the track details while the download pipeline continues. A different remixer or an incompatible version can still be downloaded. Existing files can satisfy a normal request at their current bitrate. Use **Overnight Quality Upgrade** for intentional improvements.
+
+The index refreshes between jobs and when it detects folder changes. Successful downloads enter the index immediately. Concurrent standard jobs wait for the running job to finish its library checks and transfers. The summary counts downloads avoided. Finished tracks show **Downloaded**, **Downloaded using fallback**, **Already in library**, or a quality-review result. Missing or inaccessible source tracks show **Unavailable**. Transfer and validation errors show **Failed**. **Details** opens the troubleshooting log.
 
 ## Library Cleanup & Artwork
 
@@ -60,11 +70,11 @@ Open **Library Cleanup & Artwork** from the desktop library controls and choose 
 
 The track browser shows the embedded cover on the left of each row and the proposed replacement beside it. The right panel shows several YouTube results for the selected track. You can adjust the search terms, open a result in the browser, or paste a video URL. **Settings** contains automatic search, YouTube preview consent, and the optional YouTube Data API key. Browser search and pasted public video previews are available without a key. API results are cached for up to seven days.
 
-Select a video to look up the release using its available album, label, and identifiers. Artwork Review checks Cover Art Archive, other tracks and associated FLAC sources in your library, and official release sites when they explicitly license the matching image under CC0. **Try Another Candidate** advances to the next video. The YouTube gallery previews the video. The proposed cover box and the song list show the image selected for embedding and its source.
+Select a video to look up the release using its available album, label, and identifiers. Artwork Review checks Cover Art Archive, other tracks and associated FLAC sources in your library, and official release sites when they explicitly license the matching image under CC0. **Try Another Candidate** advances to the next video. The YouTube gallery previews the video. The proposed cover box and track list show the image selected for embedding and its source. The YouTube list shows a compact, fixed-size thumbnail beside each title, channel and runtime. The scrollbar, mouse wheel and trackpad work over the results. Selection highlights a row and preserves its size and scroll position. **Open Selected Video** opens the highlighted upload in your browser.
 
 On macOS, choose **Paste Image** or press **Cmd+V** outside a text field to paste image data. Drop a JPEG or PNG file onto the cover panel, choose a local file, or supply a direct HTTPS image URL you have permission to use. Use **Copy Image** for the proposed cover or right-click a track to copy its current or proposed cover. Image clipboard actions use native PNG and TIFF data. Use artwork you have permission to embed.
 
-**Use Selected Cover** applies the selected track's proposal. For a batch, review **Selected for update** and click **Update Selected Covers**. DJ Sync uses Mutagen to encode the front-cover frame, verifies the image before replacing the file, and backs up the original leading ID3 tag under **Artwork Review/Backups** in its app data. It preserves encoded audio, unrelated ID3 frames, trailing tags, and filenames. The shell launchers install Mutagen and TkDnD into the project environment. When launching Python directly, install **requirements-artwork.txt** into that interpreter's environment. [MusicBrainz rate limiting](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting) · [Cover Art Archive API](https://musicbrainz.org/doc/Cover_Art_Archive/API) · [YouTube API authentication](https://developers.google.com/youtube/data/guides/authentication)
+**Search Google Images** opens an external image search for the selected artist, title and remix or version, even if there are no YouTube results. Search terms omit filename clutter such as track numbers, tempo and download tags. **Use Video Thumbnail** explicitly embeds the selected video's image. **Use Proposed Cover** applies the displayed artwork proposal. For a batch, review **Selected for update** and click **Update Selected Covers**. DJ Sync uses Mutagen to encode the front-cover frame, verifies the image before replacing the file, and backs up the original leading ID3 tag under **Artwork Review/Backups** in its app data. It preserves encoded audio, unrelated ID3 frames, trailing tags, and filenames. The shell launchers install Mutagen and TkDnD into the project environment. When launching Python directly, install **requirements-artwork.txt** into that interpreter's environment. [MusicBrainz rate limiting](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting) · [Cover Art Archive API](https://musicbrainz.org/doc/Cover_Art_Archive/API) · [YouTube API authentication](https://developers.google.com/youtube/data/guides/authentication)
 
 ### Standardize Filenames
 
@@ -223,7 +233,7 @@ The terminal tracker shows each song as pending, reading metadata, searching, do
 python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py smart --limit 3
 
 # One named playlist only
-python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py smart --playlist "MN mix"
+python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py smart --playlist "My playlist"
 
 # Discover extended candidates, but download/keep normal versions instead
 python3 ~/Music/Soulseek-DJ-Sync/soulseek_dj_sync.py smart --no-upgrade

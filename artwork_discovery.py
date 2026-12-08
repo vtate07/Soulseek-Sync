@@ -166,6 +166,33 @@ def thumbnail_preview(video, *, large=False):
         return b''
 
 
+def video_thumbnail_urls(video):
+    """Return usable image URLs for the selected YouTube video."""
+    if not VIDEO_ID.fullmatch(video.id):
+        raise ValueError('Invalid selected YouTube video ID.')
+    urls = []
+    for source in (video.large_thumbnail, video.thumbnail):
+        parts = parse.urlsplit(source)
+        if (parts.scheme == 'https' and parts.netloc in THUMBNAIL_HOSTS
+                and parts.path.startswith(f'/vi/{video.id}/')
+                and parts.path.lower().endswith(('.jpg', '.jpeg', '.png'))
+                and not parts.username and not parts.password and not parts.fragment and source not in urls):
+            urls.append(source)
+    if not urls:
+        raise ValueError('The selected YouTube video has no usable thumbnail URL.')
+    return urls
+
+
+def video_thumbnail_image(video):
+    """Read the selected video image for explicit Artwork Review approval."""
+    for url in video_thumbnail_urls(video):
+        try:
+            return proposed_image(_public_read(url, MAX_IMAGE, {'image/jpeg', 'image/png', 'application/octet-stream'}))
+        except (OSError, ValueError):
+            continue
+    raise ValueError('Could not load the selected video thumbnail. Open the video and try again.')
+
+
 def release_image(url):
     """Read an explicitly authorized release image from a direct HTTPS URL."""
     parts = parse.urlsplit(url)
