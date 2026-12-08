@@ -199,6 +199,15 @@ class DownloadLibraryTests(unittest.TestCase):
         self.assertIsNone(strong)
         self.assertIn(possible, (path, uncertain))
 
+    def test_refreshed_index_keeps_the_verified_version_of_an_existing_download(self):
+        path = self.file('Other/Artist - Song.mp3')
+        index = download_library.LibraryIndex([self.root], self.data, self.database)
+        request = {**self.track, 'media_id': engine.source_media_id(self.track)}
+        index.add(path, request, extended=True)
+        refreshed = download_library.LibraryIndex([self.root], self.data, self.database)
+        self.assertIsNone(refreshed.check(request)[0])
+        self.assertEqual(refreshed.check({**request, 'title': 'Song (Extended Mix)'}), (path, None))
+
     def test_cached_exact_audio_fingerprint_can_confirm_an_uncertain_file(self):
         path = self.file('Other/Song.flac', artist='', duration=200)
         reference = self.data / 'reference.wav'

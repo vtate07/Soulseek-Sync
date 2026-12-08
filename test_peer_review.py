@@ -266,14 +266,14 @@ class PeerReviewTests(unittest.TestCase):
         fallback.assert_not_called()
         self.mock("existing_playlist_track", return_value=None)
         self.mock("search_extended_candidates", return_value=(
-            [self.candidate(f"new{i}", extended=True) for i in range(6)], ""))
+            [self.candidate(f"new{i}", extended=True) for i in range(sync.MAX_SOURCE_ATTEMPTS + 1)], ""))
         transfer = self.mock("download_playlist_track", side_effect=RuntimeError("rejected"))
         destination = self.output / "fallback.mp3"
         destination.write_bytes(b"fallback audio")
         fallback.side_effect = None
         fallback.return_value = (destination, "PASS_BASIC_SCREEN", "", "fallback")
-        self.assertEqual(sync.extended_first_playlist(self.playlist, tracks=[self.item])[0], 0)
-        self.assertEqual(transfer.call_count, 3)
+        self.assertEqual(sync.extended_first_playlist(self.playlist, tracks=[self.item], force=True)[0], 0)
+        self.assertEqual(transfer.call_count, sync.MAX_SOURCE_ATTEMPTS)
         fallback.assert_called_once()
 
     def test_unknown_spectrum_is_kept_with_review_flag(self):

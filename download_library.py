@@ -95,7 +95,7 @@ class LibraryIndex:
             self.files.extend(scan.files)
             for warning in scan.warnings:
                 self.progress(warning)
-        self.index = audit._index(self.files)
+        by_path = {file.path: file for file in self.files}
         stale = []
         for value, identity, raw in publications:
             path = Path(value)
@@ -109,8 +109,9 @@ class LibraryIndex:
             track = audit._json_dict(raw)
             # Include exact source provenance for current publications, also
             # when a custom destination lies outside the music library.
-            indexed = next((self.files[n] for n in self.index[1][value]), None)
-            self._insert(path, track, indexed=indexed)
+            by_path[path] = self._entry(path, track, indexed=by_path.get(path))
+        self.files = list(by_path.values())
+        self.index = audit._index(self.files)
         if stale:
             with self.store.connect() as db:
                 db.executemany('DELETE FROM publications WHERE path=?', stale)
@@ -132,15 +133,18 @@ class LibraryIndex:
         with self.store.connect() as db:
             db.execute('INSERT OR REPLACE INTO publications VALUES (?,?,?)',
                        (str(path), self._publication_identity(path), json.dumps(data)))
-        self._insert(path, data)
+        self._insert(self._entry(path, data))
         if path.parent in self.stamps:
             self.stamps[path.parent] = stamp(path.parent)
 
-    def _insert(self, path, track, *, indexed=None):
+    def _entry(self, path, track, *, indexed=None):
         identity = ':'.join(map(str, audit.fingerprint(path)))
         evidence = self.evidence(track, 'Current download')
-        file = (audit.LocalFile(path, identity, indexed.seconds, (*indexed.evidence, evidence), indexed.error)
-                if indexed else audit.LocalFile(path, identity, audit.seconds(track.get('seconds')), (evidence,)))
+        if indexed:
+            return audit.LocalFile(path, identity, indexed.seconds, (*indexed.evidence, evidence), indexed.error)
+        return audit.LocalFile(path, identity, audit.seconds(track.get('seconds')), (evidence,))
+
+    def _insert(self, file):
         # Changed previous entries are rejected by the live file identity check.
         titles, links, identities = self.index
         number = len(self.files)
@@ -152,8 +156,8 @@ class LibraryIndex:
             for link in (item.media_id, item.uri):
                 if link:
                     links[link].add(number)
-        links[str(path)].add(number)
-        identities[identity].add(number)
+        links[str(file.path)].add(number)
+        identities[file.fingerprint].add(number)
 
     @staticmethod
     def evidence(track, source='Playlist'):
@@ -207,7 +211,7 @@ class LibraryIndex:
         if comparable and abs(duration - file.seconds) > min(7, max(3, duration * .02)):
             return False
         tags = [item for item in file.evidence if item.source == 'Audio tags']
-        actual = [item for item in file.evidence if item.source in ('Audio tags', 'Filename')
+        actual = [item for item in file.evidence if item.source in ('Audio tags', 'Filename', 'Current download')
                   and item.credits.primary and not item.inferred_split]
         if tags and any(item.credits.primary and item.core != expected.core and
                         not any(local.source == 'Audio tags' for _, local in matches) for item in tags):
