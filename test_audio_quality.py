@@ -141,7 +141,7 @@ class NativeQualityTests(unittest.TestCase):
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
         self.library = root / 'library'
         self.library.mkdir()
-        for attr, value in dict(DATA=root / 'data', DATABASE=root / 'data' / 'quality.sqlite3',
+        for attr, value in dict(DEST=self.library, DATA=root / 'data', DATABASE=root / 'data' / 'quality.sqlite3',
                                 REPORT_DIR=root / 'report', CONFIG_FILE=root / 'config.json').items():
             stack.enter_context(patch.object(sync, attr, value))
         self.cfg = {**sync.default_config(), 'output_dir': str(self.library)}

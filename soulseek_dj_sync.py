@@ -3985,7 +3985,9 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
         raise ValueError('Extended search limit cannot be negative')
     with download_session(DATA):
         settings = config_load()
-        roots = [Path(settings.get('library_root') or DEST), Path(settings['output_dir'])]
+        roots = [DEST, Path(settings['output_dir'])]
+        if settings.get('library_root'):
+            roots.append(Path(settings['library_root']))
         if playlist.get('output_dir'):
             roots.append(Path(playlist['output_dir']))
         print('Checking the music library for existing recordings…', flush=True)

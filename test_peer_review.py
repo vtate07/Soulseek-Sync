@@ -238,7 +238,7 @@ class PeerReviewTests(unittest.TestCase):
 
         self.mock("download_playlist_track", side_effect=download)
         sync.download_with_fallback(self.playlist, self.item, self.output / "selected.mp3")
-        self.assertEqual(calls, ["Failed", "Second", "Third", "youtube"])
+        self.assertEqual(calls, ["Failed", "Second", "Third", "Fourth", "youtube"])
 
     def test_extended_attempt_budget_skips_banned_duplicates_and_finds_remaining_peer(self):
         candidates = [self.candidate(user, extended=True) for user in
@@ -330,7 +330,7 @@ class PeerReviewTests(unittest.TestCase):
     def test_youtube_timeout_never_bans_even_with_peer_shaped_stderr(self):
         runner = Mock(side_effect=subprocess.TimeoutExpired("yt-dlp", 900,
             stderr=self.stale().encode()))
-        with self.assertRaises(subprocess.TimeoutExpired):
+        with self.assertRaisesRegex(RuntimeError, "Youtube audio download timed out"):
             sync.download_playlist_track(self.playlist, self.item, self.item["uri"],
                 self.output / "youtube.mp3", provider="youtube", runner=runner)
         self.assertEqual(sync.UNRESPONSIVE_USERS, set())

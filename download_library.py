@@ -213,8 +213,9 @@ class LibraryIndex:
         tags = [item for item in file.evidence if item.source == 'Audio tags']
         actual = [item for item in file.evidence if item.source in ('Audio tags', 'Filename', 'Current download')
                   and item.credits.primary and not item.inferred_split]
-        if tags and any(item.credits.primary and item.core != expected.core and
-                        not any(local.source == 'Audio tags' for _, local in matches) for item in tags):
+        if any(item.credits.primary for item in tags) and not any(
+                local.source == 'Audio tags' and audit._artists(wanted, local, {}) >= 0
+                for wanted, local in matches):
             return False
         if any(item.versions and item.core in {expected.core, *(local.core for _, local in matches)}
                and not any(compatible_versions(wanted.versions, local.versions)
@@ -229,9 +230,7 @@ class LibraryIndex:
                 continue
             if audit._artists(wanted, local, {}) == 3:
                 strong_sources.add(local.source)
-        # History must either agree with the media itself or describe an in-session
-        # publication. Contradictory tags and plausible stale references stay in review.
+        # A path in history is supporting evidence. The current file must corroborate it.
         corroborated = strong_sources & {'Audio tags', 'Filename', 'Current download'}
-        return bool((corroborated and (comparable or linked or
-                                       {'Audio tags', 'Filename'} <= strong_sources)) or
-                    (linked and comparable and 'Download history' in strong_sources and not tags))
+        return bool(corroborated and (comparable or linked or
+                                      {'Audio tags', 'Filename'} <= strong_sources))

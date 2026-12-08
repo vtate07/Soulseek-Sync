@@ -90,6 +90,9 @@ class YtDlpReader:
             _check(self.cancel)
             if isinstance(entry, dict) and (vid := self._remember(entry)):
                 videos[vid] = _metadata(self.peek_video(vid))
+                self.destination_incomplete |= not videos[vid]['available']
+            else:
+                self.destination_incomplete = True
         if self.cache:
             self.cache.flush()
         return videos.values()

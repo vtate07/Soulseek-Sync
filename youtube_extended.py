@@ -909,6 +909,7 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
             else:
                 lookup = destination.Destination(videos)
                 mappings = destination.saved_mappings(data_dir, plan['path'])
+                destination_updates = []
                 for row in plan['rows']:
                     _check(cancel)
                     if not row['available']:
@@ -919,23 +920,29 @@ def scan_playlist(api, playlist_url, data_dir, *, limit=None, plan_path=None,
                     if hasattr(api, 'destination_detail') and not any(
                             status in {'equivalent', 'extended'} for status, _ in matches):
                         for status, video in matches:
-                            if status == 'possible' and not video['seconds'] and not video.get('metadata_failure'):
+                            if (status == 'possible' and not video.get('metadata_failure') and
+                                    (not video['seconds'] or not credit_info(video_identity(video)).primary)):
                                 detail = api.destination_detail(video['video_id'])
                                 if detail:
                                     lookup.add(detail)
                         matches = lookup.matches(row, mapped, want_extended=plan['prefer_extended'],
                                                  minimum=min_duration_increase)
                     accepted = [(status, video) for status, video in matches if status in {'equivalent', 'extended'}]
+                    update = {}
                     if accepted:
                         status, video = min(accepted, key=lambda pair: (
                             (pair[0] != 'extended') if plan['prefer_extended'] else (pair[0] != 'equivalent'),
                             abs(pair[1]['seconds'] - row['seconds'])))
-                        row['destination_match'] = {**video, 'relation': status}
+                        update['destination_match'] = {**video, 'relation': status}
                         if not plan['force_full_rescan'] and row['state'] == 'PENDING':
-                            row.update(state='ALREADY_PRESENT', video_id=video['video_id'])
+                            update.update(state='ALREADY_PRESENT', video_id=video['video_id'])
                     possible = [video for status, video in matches if status == 'possible']
                     if possible:
-                        row['possible_existing'] = possible
+                        update['possible_existing'] = possible
+                    destination_updates.append((row, update))
+                # Cancellation can save the plan. Publish the matches only once the comparison finishes.
+                for row, update in destination_updates:
+                    row.update(update)
                 plan['destination_check'] = 'checked'
                 plan['destination_incomplete'] = bool(getattr(api, 'destination_incomplete', False))
             save_plan(plan)

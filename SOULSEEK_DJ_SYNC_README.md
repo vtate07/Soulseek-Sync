@@ -37,6 +37,8 @@ Choose a saved **Destination YouTube playlist** or enter its URL before clicking
 
 Use **Prefer extended versions** to search for longer replacements when the destination has the shorter release. A Spotify track explicitly labeled extended always requires compatible extended evidence. **Force Full Rescan** sends all source tracks through discovery. Cached search results and saved scan progress still apply. **Show Replacements Only** filters the review table. If yt-dlp cannot read the destination, the Finder states that existing entries could not be checked and continues with source discovery. Reading an accessible destination and reviewing results require no Google API key or OAuth.
 
+Private, deleted, or missing destination entries can leave the check incomplete. The Finder still compares the entries it can read and flags that it could not check the rest. Resuming an interrupted comparison checks the destination again before marking tracks as already present.
+
 The Finder remembers your Spotify Client ID in app settings. Open **Spotify Client ID…** to change it or leave the field blank and select **OK** to clear it.
 
 Set **Minimum duration increase (seconds)** before scanning. The default is 10 seconds. Every replacement must be longer than the original. Original Mix, Full Length, and unlabeled uploads must meet the configured minimum. Uploads labeled Extended Mix, Extended Edit, or Club Mix can qualify with a smaller positive increase when their identity is confirmed. The setting is saved with the scan.
@@ -59,6 +61,8 @@ Spotify downloads use the same Client ID and browser sign-in as the Finder. The 
 #### Local-library duplicate prevention
 
 Saved Playlist, Playlist URL, and Single Song all check the music library recursively, including supported lossy and lossless formats and genre subfolders. The scan reuses cached metadata and considers audio tags, normalized filenames, remix and version labels, duration, verified source mappings, and available exact fingerprints for referenced local audio. A confident match shows **Already in library** and its full path. A possible match appears in progress and stays in the track details while the download pipeline continues. A different remixer or an incompatible version can still be downloaded. Existing files can satisfy a normal request at their current bitrate. Use **Overnight Quality Upgrade** for intentional improvements.
+
+The default library is `~/Music/Updated Mixxx`. A separate download destination is also checked, so choosing a custom folder still catches tracks elsewhere in the library. When a current file’s tags contradict its filename, or an old history entry has no matching evidence in the current file, the downloader keeps the match for review.
 
 The index refreshes between jobs and when it detects folder changes. Successful downloads enter the index immediately. Concurrent standard jobs wait for the running job to finish its library checks and transfers. The summary counts downloads avoided. Finished tracks show **Downloaded**, **Downloaded using fallback**, **Already in library**, or a quality-review result. Missing or inaccessible source tracks show **Unavailable**. Transfer and validation errors show **Failed**. **Details** opens the troubleshooting log.
 

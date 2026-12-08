@@ -17,6 +17,7 @@ import download_library
 import playlist_downloads
 import soulseek_dj_sync as engine
 import youtube_extended as finder
+import youtube_playlist_matches as destination
 from test_youtube_extended import FakeAPI, item, video
 from youtube_finder import YtDlpReader
 
@@ -102,6 +103,33 @@ class FinderIncrementalTests(unittest.TestCase):
         self.assertTrue(any(event.get('destination_unavailable') for event in notices))
         self.assertTrue(self.searches)
 
+    def test_partial_destination_checks_available_entries_and_reports_the_gap(self):
+        self.upload('Artist - Song', 200)
+        self.upload('[Private video]', 0, 'CCCCCCCCCCC')
+        plan = self.scan([spotify_song('Song')])
+        self.assertEqual(plan['rows'][0]['state'], 'ALREADY_PRESENT')
+        self.assertTrue(plan['destination_incomplete'])
+        self.assertEqual(self.searches, [])
+
+    def test_resume_rechecks_destination_after_interrupted_comparison(self):
+        self.upload('Artist - Song', 200)
+        cancel = threading.Event()
+        compare = destination.Destination.matches
+
+        def compare_and_cancel(lookup, *args, **kwargs):
+            result = compare(lookup, *args, **kwargs)
+            cancel.set()
+            return result
+
+        with patch.object(destination.Destination, 'matches', compare_and_cancel):
+            plan = self.scan([spotify_song('Song'), spotify_song('Second')], cancel=cancel)
+        self.assertEqual(plan['phase'], 'cancelled')
+        self.assertEqual([row['state'] for row in plan['rows']], ['PENDING', 'PENDING'])
+        self.uploads.clear()
+        resumed = finder.scan_playlist(self.reader, SPOTIFY_URL, self.data, plan_path=plan['path'])
+        self.assertTrue(all(row['state'] != 'ALREADY_PRESENT' for row in resumed['rows']))
+        self.assertTrue(any('Song' in search for search in self.searches))
+
     def test_saved_mapping_recovers_missing_upload_artist(self):
         self.upload('Song', 200)
         source = spotify_song('Song')
@@ -110,6 +138,20 @@ class FinderIncrementalTests(unittest.TestCase):
             + source['id'] + '","video_id":"BBBBBBBBBBB"}]}')
         plan = self.scan([source])
         self.assertEqual(plan['rows'][0]['state'], 'ALREADY_PRESENT')
+
+    def test_public_video_detail_recovers_artist_before_searching(self):
+        self.upload('Song', 200)
+        extract = self.extract
+
+        def with_detail(target, **options):
+            if 'watch?' in target:
+                return {'id': 'BBBBBBBBBBB', 'title': 'Song', 'artist': 'Artist', 'duration': 200}
+            return extract(target, **options)
+
+        with patch.object(self.reader, '_extract', side_effect=with_detail):
+            plan = self.scan([spotify_song('Song')])
+        self.assertEqual(plan['rows'][0]['state'], 'ALREADY_PRESENT')
+        self.assertEqual(self.searches, [])
 
     def test_append_skips_existing_ids_and_equivalent_alternative_uploads(self):
         api = FakeAPI()
@@ -198,6 +240,13 @@ class DownloadLibraryTests(unittest.TestCase):
         strong, possible = index.check({**self.track, 'media_id': engine.source_media_id(self.track)})
         self.assertIsNone(strong)
         self.assertIn(possible, (path, uncertain))
+
+    def test_conflicting_artist_tags_override_same_title_filename(self):
+        path = self.file('Other/Artist - Song.mp3', artist='Unrelated Artist')
+        with patch.object(engine, 'download_with_fallback', side_effect=RuntimeError('confirm transfer attempted')):
+            row = self.run_pipeline()
+        self.assertEqual(row['status'], 'FAILED')
+        self.assertIn(f'Possible existing match: {path}', row['details'])
 
     def test_refreshed_index_keeps_the_verified_version_of_an_existing_download(self):
         path = self.file('Other/Artist - Song.mp3')

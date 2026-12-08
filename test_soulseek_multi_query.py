@@ -91,13 +91,13 @@ class MultiQueryTests(unittest.TestCase):
         responses = {
             'b2 deep_in love': [share('Music/B2 - Release/09 - Deep In Love.flac', 'second')],
             "o'neil deep_in love original mix": [
-                share("O'Neil - Deep_In Love (Extended Mix).flac", 'wrong'),
+                share("O'Neil - Deep_In Love (Extended Mix).flac", 'extended'),
                 share("O'Neil - Deep_In Love (Original Mix).aiff", 'aiff')],
         }
         candidates = self.search(responses, item)
         self.assertEqual(self.calls, ["o'neil deep_in love", "o'neil deep_in love original mix", 'b2 deep_in love'])
-        self.assertEqual([candidate.username for candidate in candidates], ['second', 'aiff'])
-        self.assertEqual(candidates[0].artist_evidence, 'exact primary artist folder')
+        self.assertEqual([candidate.username for candidate in candidates], ['extended', 'second', 'aiff'])
+        self.assertEqual(candidates[1].artist_evidence, 'exact primary artist folder')
 
     def test_bounded_timeout_does_not_discard_other_queries_or_repeat_on_retry(self):
         first, full, broad = BADMAN_QUERIES
