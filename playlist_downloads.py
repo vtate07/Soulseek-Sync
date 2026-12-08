@@ -35,7 +35,7 @@ _LABEL = re.compile(r'(?:(?:.+\s+)?(?:mix|remix(?:ed)?|edit|bootleg|dub|rework|r
                     r'demo|instrumental|acapella|a\s+cappella|acoustic|live|VIP\d*)(?:\s+by\s+.+)?|'
                     r'live\b.*|(?:sped[ -]up|slowed)(?:\s+.*)?|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|'
                     r'(?:(?!part\b|volume\b|vol\b).)+\s+version)', re.I)
-_SIMPLE_TAIL = re.compile(r'\s+((?:club\s+(?:mix|edit)|dub\s+mix|remix|rework|bootleg|VIP\d*|instrumental|'
+_SIMPLE_TAIL = re.compile(r'\s+((?:club\s+(?:mix|edit)|dub\s+mix|remix|rework|bootleg|flip|VIP\d*|instrumental|'
                           r'live|acoustic|cover|demo|mashup|a\s+cappella|acapella|sped[ -]up|slowed)|'
                           r'(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?)$', re.I)
 _DELIMITER = re.compile(r'\s+[-–—−|:]\s+|\s*[–—]\s*')
@@ -54,7 +54,7 @@ def _label(value):
     if re.fullmatch(r'dub(?: mix)?', value, re.I):
         return 'dub mix'
     suffix = _version_suffix(value)
-    if suffix and suffix[0] in {'remix', 'remixed', 'rework', 'bootleg', 'dub', 'vip', 'instrumental'}:
+    if suffix and suffix[0] in {'remix', 'remixed', 'rework', 'bootleg', 'flip', 'dub', 'vip', 'instrumental'}:
         kind, credit = suffix
         return ' '.join(filter(None, (normalize(credit), 'remix' if kind == 'remixed' else kind)))
     if _LABEL.fullmatch(value):
@@ -80,7 +80,7 @@ def versioned_title(value, version='', remixers=()):
                 if not label:
                     break
                 # Let shared parsing use known remixer names before splitting a bare Remix tail.
-                if label in {'remix', 'rework', 'bootleg', 'vip'} and remixers:
+                if label in {'remix', 'rework', 'bootleg', 'flip', 'vip'} and remixers:
                     break
                 value = value[:tail.start()]
         else:

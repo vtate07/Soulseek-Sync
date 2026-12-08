@@ -12,8 +12,8 @@ _TITLE_SEPARATOR = re.compile(r'\s+[-−|]\s+|\s*[–—]\s*')
 _BRACKETS = re.compile(r'[\[(\{]([^\])}]+)[\])}]')
 _PROMO = re.compile(r'(?:official(?:\s+(?:music\s+)?(?:video|audio|visualizer))?|'
                     r'(?:music\s+)?video|lyrics?|audio|visuali[sz]er|hq|hd|4k|'
-                    r'(?:exclusive\s+)?premiere|free\s+download|out\s+now|promo(?:tional)?(?:\s+only)?)', re.I)
-_PROMO_TAIL = r'official(?:\s+(?:music\s+)?(?:video|audio|visualizer))?|music\s+video|free\s+download|out\s+now'
+                    r'(?:exclusive\s+)?premiere|free\s+(?:dl|download)|out\s+now|promo(?:tional)?(?:\s+only)?)', re.I)
+_PROMO_TAIL = r'official(?:\s+(?:music\s+)?(?:video|audio|visualizer))?|music\s+video|free\s+(?:dl|download)|out\s+now'
 _STANDARD_MIX = r'(?:original|club)\s+(?:mix|edit|version)'
 _EXTENDED = re.compile(r'\b(?:extended|12\s*[- ]?\s*(?:inch|in)|'
                        r'full\s*[- ]?\s*(?:length|version)|long\s+(?:version|mix))\b', re.I)
@@ -104,13 +104,24 @@ def soulseek_content_rating(title):
     """Strip edition labels while preserving words in the actual title."""
     censored = False
 
+    def rating_tail(value):
+        match = _RATING_TAIL.search(value.rstrip())
+        if match:
+            head = value[:match.start()].rstrip()
+            if head and (re.match(rf'{_CENSORED}\b', match[1], re.I)
+                         or re.match(r'\s+[-–—]', match[0])
+                         or head.endswith((')', ']', '}'))
+                         or is_version_label(head)):
+                return match
+        return None
+
     def strip_label(label):
         nonlocal censored
         label = label.strip(' .!')
         if re.fullmatch(_RATING_SUFFIX, label, re.I):
             censored |= bool(re.match(rf'{_CENSORED}\b', label, re.I))
             return ''
-        tail = _RATING_TAIL.search(label)
+        tail = rating_tail(label)
         if tail:
             strip_label(tail[1])
             return label[:tail.start()].strip(' -–—')
@@ -121,7 +132,7 @@ def soulseek_content_rating(title):
         return match[0][0] + label + match[0][-1] if label else ''
 
     title = _BRACKETS.sub(keep_brackets, title)
-    tail = _RATING_TAIL.search(title.rstrip())
+    tail = rating_tail(title)
     if tail and title[:tail.start()].strip(' -_'):
         strip_label(tail[1])
         title = title[:tail.start()]
@@ -141,7 +152,7 @@ def clean_title(text: str) -> str:
 def _version_suffix(text):
     """Read a suffix once it has been delimited from the song title."""
     text = text.strip()
-    if text.casefold() == 'radio' or _GENERIC_VERSION.fullmatch(text) or _PROMO.fullmatch(text):
+    if text.casefold() in {'radio', 'mix', 'edit'} or _GENERIC_VERSION.fullmatch(text) or _PROMO.fullmatch(text):
         return '', ''
     clean = clean_title(text)
     match = _NAMED_VERSION.fullmatch(clean)
@@ -156,6 +167,106 @@ def _version_suffix(text):
         name = re.sub(r'\s+(?:radio|short|single|extended|club|original)$', '', match[1], flags=re.I)
         return 'mix', name
     return None
+
+
+# A standalone number is tempo only when corroborated by a dedicated tag.
+_TEMPO = r'\d{2,3}(?:\.\d+)?'
+_BPM = re.compile(rf'({_TEMPO})\s*bpm', re.I)
+_TITLE_JUNK = re.compile(r'(?:dirty|explicit)(?:\s+version)?|free\s+(?:dl|download)', re.I)
+_LABEL_SEPARATOR = re.compile(r'\s*[,;|]\s*|\s+[-–—/]\s+')
+_VERSION_WORD = re.compile(r'\b(?:mix|remix|edit|version|bootleg|vip|instrumental|dub|remaster(?:ed)?|'
+                           r'rework|flip|refix|a\s*cappella|live|demo)\b', re.I)
+_PLAIN_VERSION = re.compile(r'\s+((?:original|extended|radio|club|dub|single|instrumental|alternate|'
+                            r'clean|explicit|acoustic|live)\s+(?:mix|edit|version)|VIP|Instrumental)$', re.I)
+_UNDERSCORE_TAG = re.compile(r'_([^_]+)_(?=\W|$)')
+
+
+def is_version_label(value):
+    return bool(_VERSION_WORD.search(value) and (_version_suffix(value) is not None or
+                re.search(r'\b(?:version|bootleg|vip|instrumental|flip|refix|live|demo)$', value, re.I)))
+
+
+def title_annotations(value, bpm=''):
+    """Return title text and any explicitly annotated tempo."""
+    tempos = set()
+
+    def strip_label(label, *, number=False):
+        if match := _BPM.fullmatch(label):
+            tempos.add(match[1])
+            return True
+        return bool(_TITLE_JUNK.fullmatch(label) or
+                    number and bpm and re.fullmatch(_TEMPO, label) and float(label) == float(bpm))
+
+    def strip_group(match):
+        parts = _LABEL_SEPARATOR.split(match[1].strip())
+        kept = [part for part in parts if not strip_label(part, number=True)]
+        if kept == parts:
+            return match[0]
+        return match[0][0] + ' - '.join(kept) + match[0][-1] if kept else ' '
+
+    bpm = str(bpm or '').strip()
+    if not re.fullmatch(_TEMPO, bpm):
+        bpm = ''
+    # Include separators attached to a group only when the whole group is removed.
+    def strip_delimited_group(match):
+        group = match[2]
+        stripped = _BRACKETS.sub(strip_group, group)
+        return (match[1] or '') + stripped if stripped.strip() else ' '
+
+    original = value.strip()
+    value = re.sub(rf'(\s+[-–—|/,;]\s*)?({_BRACKETS.pattern})', strip_delimited_group, original)
+    if not value.strip() and re.search(r'\w', original):
+        return original, ''
+    while True:
+        value = re.sub(r'\s*(?:\(\s*\)|\[\s*\]|\{\s*\})', ' ', value).rstrip()
+        match = re.search(rf'(?<!\w)(?:{_BPM.pattern}|free\s+(?:dl|download))$', value, re.I)
+        if not match:
+            match = re.search(r'(?<=\s[-–—|/,;]\s)(?:dirty|explicit)(?:\s+version)?$|'
+                              r'(?<=[)\]\}])\s+(?:dirty|explicit)$', value, re.I)
+        if not match and bpm and not tempos:
+            match = re.search(rf'(?<=\s){_TEMPO}$', value)
+            if match and (not strip_label(match[0], number=True)
+                          or re.search(rf'(?<!\w){re.escape(match[0])}\s+$', value[:match.start()])):
+                match = None
+        if not match or not value[:match.start()].strip(' -–—|/,;'):
+            break
+        strip_label(match[0].strip())
+        value = value[:match.start()].rstrip()
+        value = re.sub(r'(?:\s+[-–—]|[|/,;])$', '', value).rstrip()
+        # Remove at most one bare number. Repeated numbers may belong to the title.
+        if re.fullmatch(_TEMPO, match[0]):
+            bpm = ''
+    return ' '.join(value.split()), next(iter(tempos)) if len(tempos) == 1 else ''
+
+
+def split_title_dashes(value, maxsplit=0):
+    """Split artist and version separators outside bracketed title text."""
+    parts = []
+    start = 0
+    for match in re.finditer(rf'{_BRACKETS.pattern}|(\s+[-–—]\s+)', value):
+        if match[2]:
+            parts.append(value[start:match.start()])
+            start = match.end()
+            if len(parts) == maxsplit:
+                break
+    return [*parts, value[start:]]
+
+
+def format_title(value, bpm='', *, normalize_underscores=True):
+    """Format delimited versions without changing the credit or version label."""
+    value = _UNDERSCORE_TAG.sub(lambda m: ' (' + m[1] + ')' if is_version_label(m[1])
+                                or _TITLE_JUNK.fullmatch(m[1]) or _BPM.fullmatch(m[1]) else m[0], value)
+    if normalize_underscores:
+        value = value.replace('_', ' ')
+    value, tempo = title_annotations(value, bpm)
+    pieces = split_title_dashes(value)
+    if len(pieces) > 1 and is_version_label(pieces[-1]):
+        value = ' - '.join(pieces[:-1]) + f' ({pieces[-1]})'
+    value = re.sub(r'\[([^\[\]]+)\]', lambda m: '(' + m[1].strip() + ')'
+                   if is_version_label(m[1]) else m[0], value)
+    if tail := _PLAIN_VERSION.search(value):
+        value = value[:tail.start()] + f' ({tail[1]})'
+    return value, tempo
 
 
 def _release_title(title):
@@ -215,6 +326,7 @@ def _title_parts(title, remixers=(), *, raw=False):
             versions.add((kind, name))
         return True
 
+    title, _ = format_title(title, normalize_underscores=not raw)
     # Preserve inch labels for release comparison, but keep them out of the title key.
     title = INCH_MIX.sub(lambda m: 'extended mix' if m[1] == '12' else 'single edit', title)
     core = _BRACKETS.sub(lambda m: ' ' if remove_version(m[1]) else m[0], _release_title(title))

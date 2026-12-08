@@ -42,7 +42,7 @@ from spectrum_cutoff import DEFAULT_CUTOFF_HZ
 import audio_quality
 from artist_credits import normalize, credit_info, artist_variants, candidate_identity, matching_credit_keys
 from artist_credits import soulseek_primary_artists
-from song_titles import release_form, EXTENDED_LABEL, RADIO_LABEL, VIDEO_WORDS, clean_title, _title_parts, _UNSAFE, soulseek_content_rating
+from song_titles import release_form, EXTENDED_LABEL, RADIO_LABEL, VIDEO_WORDS, clean_title, _title_parts, _UNSAFE, soulseek_content_rating, format_title, is_version_label
 from song_titles import is_music_video, youtube_audio_preference, youtube_song_title
 import dj_sync_runtime as runtime
 from dj_sync_runtime import run_command
@@ -65,7 +65,6 @@ MP3_LOW_SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000)
 SOULSEEK_LOSSLESS = ('.flac', '.wav', '.wave', '.aif', '.aiff')
 SOULSEEK_FORMATS = 'mp3,' + ','.join(ext[1:] for ext in SOULSEEK_LOSSLESS) + ',m4a'
 BAD_NAMES = {".incomplete", ".part"}
-TAGGED_BPM = re.compile(r'\s*[\[(]?\d{2,3}(?:\.\d+)?\s*bpm[\])]?\s*$', re.I)
 MIN_CUTOFF_HZ = int(DEFAULT_CUTOFF_HZ)
 MAX_SOURCE_ATTEMPTS = 6
 SOULSEEK_READY_WAIT = 20
@@ -793,6 +792,8 @@ def handle_audio(path, *, cfg=None, item_name='', artist='', title='', uri='', h
         elif hook:
             from download_metadata import strip_imported_cues
             strip_imported_cues(src)
+        if hook:
+            out, context['source_title'] = standardize_hook_download(out, artist, uri)
         record(**context, output_file=str(out), status=QUALITY_AUDIT[status], reason=reason)
         print(f'{status}: {out.name} — {reason}', file=sys.stderr)
         return 'success', out
@@ -1771,6 +1772,8 @@ def soulseek_title(item):
     remixers = item.get('remixers') or ()
     if remixers:
         core, versions = _title_parts(title, remixers, raw=True)
+        if versions == {('flip', '')}:
+            return f"{core} ({' & '.join(remixers)} Flip)"
         if versions == {('remix', '')} or (not versions and core == title):
             return f"{core} ({' & '.join(remixers)} Remix)"
     return title
@@ -1871,7 +1874,7 @@ def soulseek_search_plan(item, *, require_extended=False):
 
 def tags(path: Path, *, timeout=None) -> dict:
     p = run_command(["ffprobe", "-v", "error", "-show_entries",
-                        "format_tags=title,artist,version,mix:stream_tags=title,artist,version,mix", "-of", "json", str(path)],
+                        "format_tags=title,artist,version,mix,bpm,TBPM:stream_tags=title,artist,version,mix,bpm,TBPM", "-of", "json", str(path)],
                        capture_output=True, text=True, timeout=timeout)
     if p.returncode:
         return {}
@@ -1881,7 +1884,12 @@ def tags(path: Path, *, timeout=None) -> dict:
         d = dict(data.get("format", {}).get("tags") or {})
         if data.get("streams"):
             d.update(data["streams"][0].get("tags") or {})
-        return {str(k).lower(): str(v) for k, v in d.items()}
+        result = {str(k).lower(): str(v) for k, v in d.items()}
+        if path.suffix.casefold() == '.m4a' and not result.get('bpm'):
+            from download_metadata import mp4_tempo
+            if tempo := mp4_tempo(path):
+                result['bpm'] = tempo
+        return result
     except (ValueError, IndexError):
         return {}
 
@@ -2400,8 +2408,7 @@ def assess(item: dict, cand: Candidate, *, require_extended=True, tolerance=3, c
     proposed = identity.title
     # Tagged BPM values are metadata. A bare terminal number is optional
     # metadata only when removing it recovers the reference's full title.
-    proposed = TAGGED_BPM.sub('', proposed)
-    proposed = proposed.replace('_', ' ')
+    proposed, _ = format_title(proposed)
     tagged = re.sub(r'\s+[0-9]{1,2}[AB]\s+(?:[6-9]\d|1\d{2}|2[0-4]\d)\s*$', '', proposed, flags=re.I)
     unrated, censored = soulseek_content_rating(tagged)
     if censored:
@@ -2590,6 +2597,7 @@ def confirm_downloaded_identity(item, candidate, path, *, compare_release=False)
     if nrm(title) in ('', 'unknown', 'unknown title', 'untitled track'):
         return embedded
     proposed, censored = soulseek_content_rating(source_title(credit_info({**item, 'title': title})))
+    proposed, _ = format_title(proposed, embedded.get('bpm') or embedded.get('tbpm'))
     if censored:
         raise ValueError('Embedded title identifies a clean or censored edition')
     embedded_core, embedded_versions = _title_parts(proposed, known)
@@ -2864,7 +2872,10 @@ def auto_upgrade(item: dict, candidate: Candidate, runner=None):
         if original.is_symlink() or fingerprint(original) != baseline:
             return 'CONFLICT', 'Original changed during verification', ''
         sync.ensure_tables()
-        title = candidate.matched_title or Path(candidate.filename).stem
+        title, tempo = download_title(item, candidate, tags(source))
+        from download_metadata import write_title_metadata
+        if tempo or title != item['title']:
+            write_title_metadata(converted, title, tempo)
         destination = sync.new_download_path(original.parent, f"{item['artist']} - {title}", link)
         reason = 'Existing file retained. Extended version saved separately. ' + evt['reason']
         audit = dict(source_ref=link, item_name='Extended versions', source_artist=item['artist'],
@@ -3040,9 +3051,57 @@ def remember_selection(playlist, item, path, selection, checked, *, connection=N
                     dt.datetime.now(dt.timezone.utc).isoformat() if checked else ''))
 
 
+def standardize_hook_download(path, artist, source_ref):
+    from download_metadata import write_title_metadata
+
+    file_artist, file_title = filename_credits(path)
+    embedded = tags(path)
+    bpm = embedded.get('bpm') or embedded.get('tbpm', '')
+    title, tempo = format_title(file_title, bpm)
+    tag_title, tag_tempo = format_title(embedded.get('title') or title, bpm)
+    if tempo or tag_tempo or (embedded.get('title') and tag_title != embedded['title']):
+        write_title_metadata(path, tag_title, tag_tempo or tempo)
+    if title and title != file_title:
+        identity = ' - '.join(filter(None, (file_artist or artist, title)))
+        destination = new_download_path(path.parent, identity, source_ref)
+        publish_new_download(path, destination)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            destination.unlink()
+            raise
+        path = destination
+    return path, tag_title or title
+
+
+def download_title(item, candidate=None, embedded=None):
+    """Use a verified source's specific version label when one is available."""
+    requested, tempo = format_title(soulseek_title(item))
+    if candidate and candidate.matched_title:
+        offered, offered_tempo = format_title(candidate.matched_title)
+        _, file_tempo = format_title(Path(candidate.filename).stem)
+        if any(is_version_label(label) for label in re.findall(r'\(([^()]+)\)', offered)):
+            requested = offered
+        tempo = offered_tempo or file_tempo or tempo
+    embedded = embedded or {}
+    bpm = embedded.get('bpm') or embedded.get('tbpm')
+    if embedded.get('title'):
+        clean, tagged_tempo = format_title(embedded['title'])
+        if bpm and _title_parts(clean)[0] != _title_parts(requested)[0]:
+            clean, _ = format_title(clean, bpm)
+        if _title_parts(clean)[0] == _title_parts(requested)[0] and not any(
+                is_version_label(label) for label in re.findall(r'\(([^()]+)\)', requested)):
+            requested = clean
+        tempo = tagged_tempo or tempo
+    return requested, bpm or tempo
+
+
 def new_download_path(folder, identity, source_ref):
     folder = Path(folder).expanduser().resolve()
-    stem = slug(identity, 140)
+    artist, separator, title = identity.partition(' - ')
+    title, _ = format_title(title if separator else artist)
+    normalized = artist + separator + title if separator else title
+    stem = re.sub(r'[^\w\-. ()]+', '_', normalized).strip(' ._')[:140] or 'untitled'
     # Keep deleted-but-tracked paths reserved for their original songs.
     with db() as cx:
         rows = cx.execute('SELECT output_file FROM playlist_selections WHERE source_ref<>?', (source_ref,)).fetchall()
@@ -3320,7 +3379,12 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
         if len(files) != 1:
             raise RuntimeError('Download did not produce exactly one matching audio file')
         src = files[0]
-        confirm_downloaded_identity(item, candidate, src)
+        embedded = confirm_downloaded_identity(item, candidate, src) if candidate else tags(src)
+        title, tempo = download_title(item, candidate, embedded)
+        requested_title, _ = format_title(soulseek_title(item))
+        if not review_replacement and title != requested_title:
+            identity = ' - '.join(filter(None, (item['artist'], title)))
+            destination = new_download_path(destination.parent, identity, selection_ref(item))
         if progress:
             progress('VALIDATING', 'Transfer finished; checking the original audio and duration')
         policy = 'source' if extracted else 'soulseek_candidate'
@@ -3390,13 +3454,18 @@ def download_playlist_track(playlist, item, source, destination, *, candidate=No
         quality_status = event['status']
         quality_reason = event['reason']
         if candidate and extended_candidate and not EXTENDED_LABEL.search(candidate.matched_title or candidate.filename):
-            quality_reason = 'Extended length inferred from duration. ' + quality_reason
+            quality_reason = 'Longer recording selected by duration. ' + quality_reason
             if existing:
                 quality_status = 'REVIEW_SPECTRUM'
         if review_replacement:
             quality_reason = f'Manual YouTube replacement ({source}). ' + quality_reason
+        _, filename_tempo = format_title(src.stem)
+        tempo = tempo or filename_tempo
+        if not review_replacement and (tempo or (embedded or {}).get('title') or title != item['title']):
+            from download_metadata import write_title_metadata
+            write_title_metadata(converted, title, tempo)
         audit = dict(source_ref=item['uri'], item_name=playlist['name'], source_artist=item['artist'],
-                     source_title=item['title'], output_file=str(destination), status=quality_status,
+                     source_title=title, output_file=str(destination), status=quality_status,
                      reason=quality_reason, spectrum_png=event['spectrum_png'], spectrum_db=event['spectrum_db'],
                      input_codec=event['input_codec'], input_bitrate=event['input_bitrate'],
                      sample_rate=event['sample_rate'], input_bitdepth=event['input_bitdepth'],
@@ -3977,7 +4046,9 @@ def extended_first_playlist(playlist, *, limit=None, auto=True, max_checks=0, fo
                         checked = False
                 folder = (Path(playlist['output_dir']).expanduser() if playlist.get('output_dir') else
                           Path(config_load()['output_dir']).expanduser() / slug(playlist['name']))
-                destination = existing['path'] if existing else new_download_path(folder, identity, selection_ref(item))
+                title, _ = download_title(item)
+                filename_identity = ' - '.join(filter(None, (item['artist'], title)))
+                destination = existing['path'] if existing else new_download_path(folder, filename_identity, selection_ref(item))
                 path, quality, png = None, '', ''
                 if candidates and auto:
                     try:

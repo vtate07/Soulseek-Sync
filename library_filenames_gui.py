@@ -169,7 +169,8 @@ class FilenameReview:
         row = self.rows[key]
         reference = 'Referenced' if row.referenced else 'Unknown' if not self.databases or self.reference_errors else ''
         self.tree.item(key, values=('✓' if key in self.chosen else '□', row.path.name,
-                                    row.name or 'Needs manual name', row.issue or row.evidence, reference))
+                                    row.name or 'Needs manual name', row.issue or (
+                                        'Title/BPM tags' if row.name == row.path.name else row.evidence), reference))
 
     def include(self, yes, keys=None):
         if self.busy:
@@ -242,7 +243,8 @@ class FilenameReview:
         text.configure(state='disabled')
 
     def confirm(self, count, referenced, action):
-        notes = 'Mixxx or Rekordbox may rely on the current paths. Close DJ software before proceeding. '
+        notes = ('This can change filenames and title or BPM tags. '
+                 'Mixxx or Rekordbox may rely on the current paths. Close DJ software before proceeding. ')
         if referenced:
             notes += f'{referenced} selected path(s) appear in Mixxx and may require relinking to retain cues and playlists. '
         if not self.databases or self.reference_errors:
@@ -265,6 +267,9 @@ class FilenameReview:
         self.reference_errors = errors
         rows = [replace(self.rows[k]) for k in self.rows if k in self.chosen]
         linked = sum(r.referenced or filenames.path_key(r.path) in refs for r in rows)
+        if linked:
+            self.status.set('Deselect files referenced by Mixxx before applying changes.')
+            return
         if not self.confirm(len(rows), linked, 'Apply Selected Renames?'):
             return
         self.status.set('Applying selected renames…')
@@ -273,8 +278,8 @@ class FilenameReview:
             self.chosen.clear()
             self.rows.clear()
             self.tree.delete(*self.tree.get_children())
-            self.status.set(f'{len(rows)} renamed · Undo manifest: {manifest.name}')
-        self.work(lambda: filenames.apply(rows, self.manifest_dir, refs, allow_referenced=bool(linked)), saved, writing=True)
+            self.status.set(f'{len(rows)} updated · Undo manifest: {manifest.name}')
+        self.work(lambda: filenames.apply(rows, self.manifest_dir, refs), saved, writing=True)
 
     def choose_undo(self):
         import json
@@ -295,8 +300,11 @@ class FilenameReview:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             self.status.set(str(exc))
             return
+        if linked:
+            self.status.set('Undo is blocked because Mixxx references a renamed file.')
+            return
         if not self.confirm(len(entries), linked, 'Undo These Renames?'):
             return
-        self.work(lambda: filenames.undo(manifest, refs, allow_referenced=bool(linked)),
+        self.work(lambda: filenames.undo(manifest, refs),
                   lambda failures: self.status.set(' · '.join(failures[:5]) if failures else 'Original filenames restored.'),
                   writing=True)

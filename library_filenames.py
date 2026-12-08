@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -18,7 +19,8 @@ import unicodedata
 from artist_credits import normalize
 from artwork_discovery import version_identity
 from dj_sync_runtime import run_command
-from song_titles import _version_suffix
+from download_metadata import mp4_tempo, write_title_metadata
+from song_titles import _PLAIN_VERSION, format_title, is_version_label as is_version, split_title_dashes
 from soulseek_dj_sync import quality_identity
 
 
@@ -30,11 +32,6 @@ JUNK = re.compile(r'\s*[\[(]\s*(?:digital media|flac|mp3|wav|aiff|lossless|web(?
                   r'(?:www\.)?[\w.-]+\.(?:com|net|org|ru))\s*[\])]', re.I)
 SITE = re.compile(r'\s+(?:(?:www\.)[\w.-]+\.[a-z]{2,}|[\w.-]+\.(?:com|net|org|ru))\s*$', re.I)
 NUMBER = re.compile(r'^\s*(?:\d{1,3}\s+of\s+\d{1,3}\s*[-._]\s*|\d{1,3}\s*[-.]\s+|\d{1,3}[._](?=\D)|0\d{1,2}\s+)', re.I)
-SEP = re.compile(r'\s+[-–—]\s+')
-VARIANT = re.compile(r'\b(?:mix|remix|edit|version|bootleg|vip|instrumental|dub|remaster(?:ed)?|'
-                     r'rework|flip|refix|a\s*cappella|live|demo)\b', re.I)
-EXPLICIT_TAIL = re.compile(r'\s+((?:(?:original|extended|radio|club|dub|single|instrumental|alternate|'
-                           r'clean|explicit|acoustic|live)\s+)(?:mix|edit|version)|VIP|Instrumental)$', re.I)
 INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 RESERVED = re.compile(r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', re.I)
 RENAME_LOCK = threading.Lock()
@@ -49,6 +46,8 @@ class Proposal:
     referenced: bool
     safe_default: bool
     issue: str = ''
+    tag_title: str = ''
+    tempo: str = ''
 
 
 def clean(value):
@@ -65,44 +64,30 @@ def numbered_stem(stem, tagged_title=''):
     return NUMBER.sub('', stem, count=1).strip()
 
 
-def normalize_title(value):
-    value = clean(value.replace('_', ' '))
-    if not value:
-        return ''
-    pieces = SEP.split(value)
-    if len(pieces) > 1 and is_version(pieces[-1]):
-        value = ' - '.join(pieces[:-1]) + f' ({pieces[-1]})'
-    value = re.sub(r'\[([^\[\]]+)\]', lambda m: '(' + m[1].strip() + ')' if is_version(m[1]) else m[0], value)
-    tail = EXPLICIT_TAIL.search(value)
-    if tail:
-        value = value[:tail.start()] + f' ({tail[1]})'
-    return value.strip()
+def normalize_title(value, bpm=''):
+    return format_title(clean(value), bpm)[0]
 
 
-def is_version(value):
-    return bool(VARIANT.search(value) and (_version_suffix(value) is not None or
-                re.search(r'\b(?:version|bootleg|vip|instrumental|flip|refix|live|demo)$', value, re.I)))
-
-
-def split_filename(stem, tagged_title=''):
+def split_filename(stem, tagged_title='', bpm=''):
     stem = clean(numbered_stem(stem, tagged_title))
-    if tagged_title and normalize(normalize_title(stem)) == normalize(normalize_title(tagged_title)):
-        return '', normalize_title(stem)
-    parts = SEP.split(stem, maxsplit=1)
-    if len(parts) == 2 and not is_version(parts[1]):
-        return clean(parts[0].replace('_', ' ')), normalize_title(parts[1])
+    tagged_title = normalize_title(tagged_title, bpm)
+    if tagged_title and normalize(normalize_title(stem, bpm)) == normalize(tagged_title):
+        return '', normalize_title(stem, bpm)
+    parts = split_title_dashes(stem, maxsplit=1)
+    if len(parts) == 2 and not is_version(normalize_title(parts[1], bpm)):
+        return clean(parts[0].replace('_', ' ')), normalize_title(parts[1], bpm)
     if len(parts) == 2:
-        rest = SEP.split(parts[1], maxsplit=1)
+        rest = split_title_dashes(parts[1], maxsplit=1)
         if len(rest) == 2 and is_version(rest[1]):
-            return clean(parts[0].replace('_', ' ')), normalize_title(parts[1])
-        return '', normalize_title(stem)
+            return clean(parts[0].replace('_', ' ')), normalize_title(parts[1], bpm)
+        return '', normalize_title(stem, bpm)
     if '_' in stem and not stem.startswith('_'):
         artist, title = stem.split('_', 1)
         if title and not is_version(title.replace('_', ' ')):
-            return clean(artist), normalize_title(title)
-        if title and EXPLICIT_TAIL.search(title.replace('_', ' ')):
-            return clean(artist), normalize_title(title)
-    return '', normalize_title(stem)
+            return clean(artist), normalize_title(title, bpm)
+        if title and _PLAIN_VERSION.search(title.replace('_', ' ')):
+            return clean(artist), normalize_title(title, bpm)
+    return '', normalize_title(stem, bpm)
 
 
 def infer_folder(path, album, root):
@@ -120,10 +105,12 @@ def infer_folder(path, album, root):
 
 
 def read_tags(path, *, with_duration=False):
-    fields = 'format_tags=artist,title,album'
+    keys = 'artist,title,album,bpm,TBPM,WM/BeatsPerMinute'
     if with_duration:
-        fields += (',version,mix,remixer:format=duration:stream=duration,codec_type:'
-                   'stream_tags=artist,title,album,version,mix,remixer')
+        keys += ',version,mix,remixer'
+    fields = f'format_tags={keys}:stream_tags={keys}:stream=codec_type'
+    if with_duration:
+        fields += ',duration:format=duration'
     result = run_command(['ffprobe', '-v', 'error', '-show_entries', fields,
                           '-of', 'json', str(path)], capture_output=True, text=True, timeout=12)
     if result.returncode:
@@ -133,13 +120,20 @@ def read_tags(path, *, with_duration=False):
     data = json.loads(result.stdout)
     container = data.get('format') or {}
     tags = dict(container.get('tags') or {})
+    stream = next((item for item in data.get('streams', []) if item.get('codec_type') == 'audio'), None)
+    if stream is not None:
+        tags = {**(stream.get('tags') or {}), **tags}
     if with_duration:
-        stream = next((item for item in data.get('streams', []) if item.get('codec_type') == 'audio'), None)
         if stream is None:
             raise ValueError('No readable audio stream')
-        tags = {**(stream.get('tags') or {}), **tags}
         tags['duration'] = container.get('duration') or stream.get('duration') or ''
-    return {key.casefold(): clean(value) for key, value in tags.items() if isinstance(value, str)}
+    tags = {key.casefold(): clean(value) for key, value in tags.items() if isinstance(value, str)}
+    if tags.get('wm/beatsperminute') and not tags.get('bpm'):
+        tags['bpm'] = tags['wm/beatsperminute']
+    if path.suffix.casefold() == '.m4a' and not tags.get('bpm'):
+        if tempo := mp4_tempo(path):
+            tags['bpm'] = tempo
+    return tags
 
 
 def read_history(database, paths):
@@ -168,10 +162,15 @@ def safe_name(artist, title, extension):
     return f'{" ".join(artist.split())} - {" ".join(title.split()).rstrip(". ")}{extension}'
 
 
+def version_labels(title):
+    return tuple(normalize(label) for label in re.findall(r'\(([^()]+)\)', title) if is_version(label))
+
+
 def identify(path, root, metadata, history):
     local_artist, local_title, album = (metadata.get(k, '') for k in ('artist', 'title', 'album'))
     source_artist, source_title, source_path = history
-    filename_artist, filename_title = split_filename(path.stem, local_title)
+    bpm = metadata.get('bpm') or metadata.get('tbpm', '')
+    filename_artist, filename_title = split_filename(path.stem, local_title, bpm if not local_title else '')
     raw_artist = local_artist or source_artist
     if normalize(raw_artist) in GENERIC:
         raw_artist = source_artist if normalize(source_artist) not in GENERIC else ''
@@ -179,26 +178,41 @@ def identify(path, root, metadata, history):
     artist = raw_artist or filename_artist or original_artist or infer_folder(path, album, root)
     artist = re.sub(r'\s*;\s*', ' & ', clean(artist))
     title = normalize_title(local_title or source_title) or filename_title
-    # Preserve explicit version evidence from the filename only when the base
-    # title agrees and the tags do not already specify a different version.
+    if local_title and bpm and normalize_title(local_title, bpm) == filename_title:
+        title = filename_title
+    conflict = False
     if local_title:
         base, named, flags = version_identity(title)
         file_base, _, _ = version_identity(filename_title)
-        if (base == file_base and not (named or flags)
-                and not re.search(r'\([^()]+\)$', title)
-                and any(is_version(label) for label in re.findall(r'\(([^()]+)\)', filename_title))):
-            title = filename_title
+        tagged_labels, file_labels = version_labels(title), version_labels(filename_title)
+        if base == file_base and file_labels:
+            conflict = bool(tagged_labels and tagged_labels != file_labels)
+            if conflict or (not (named or flags) and not re.search(r'\([^()]+\)$', title)):
+                title = filename_title
     evidence = ('Audio tags' if local_artist and local_title else 'Download history' if source_artist or source_title
                 else 'Filename' if filename_artist else 'Folder inference · review' if artist else 'Artist unknown · edit filename')
-    return artist, title, evidence, bool(raw_artist or filename_artist)
+    if conflict:
+        evidence = 'Conflicting version labels · review'
+    return artist, title, evidence, bool((raw_artist or filename_artist) and not conflict)
 
 
 def propose(path, root, metadata, history, references):
     artist, title, evidence, strong_identity = identify(path, root, metadata, history)
     referenced = path_key(path) in references
     name = safe_name(artist, title, path.suffix) if artist and title else ''
+    local_title = metadata.get('title', '')
+    bpm = metadata.get('bpm') or metadata.get('tbpm', '')
+    clean_tag, tag_tempo = format_title(local_title)
+    _, file_tempo = format_title(path.stem)
+    tempo = (tag_tempo or file_tempo) if not bpm else ''
+    desired_tag = clean_tag if version_labels(clean_tag) and version_labels(clean_tag) != version_labels(title) else title
+    tag_title = desired_tag if (clean_tag and local_title != clean_tag
+                                or bpm and title != clean_tag and normalize_title(local_title, bpm) == title
+                                or tempo and not local_title) else ''
+    changed = name != path.name or tag_title or tempo
     return Proposal(path, name, quality_identity(path), evidence, referenced,
-                    bool(name and name != path.name and strong_identity and not referenced))
+                    bool(name and changed and strong_identity and not referenced),
+                    tag_title=tag_title, tempo=tempo)
 
 
 def mixxx_databases(home=None):
@@ -254,7 +268,7 @@ def scan(target, database, references, cancel):
             break
         try:
             item = propose(path, root, read_tags(path), history.get(str(path), ('', '', '')), references)
-            if item.name != path.name:
+            if item.name != path.name or item.tag_title or item.tempo:
                 proposals.append(item)
         except (OSError, ValueError, RuntimeError) as exc:
             errors.append(f'{path.name} · {exc}')
@@ -264,7 +278,8 @@ def scan(target, database, references, cancel):
         if row.name and Path(row.name).name == row.name:
             target = row.path.with_name(row.name)
             try:
-                available(row.path, target)
+                if target.name != row.path.name:
+                    available(row.path, target)
                 if destinations[path_key(target)] > 1:
                     raise FileExistsError(target.name)
             except OSError as exc:
@@ -334,15 +349,17 @@ def apply(proposals, directory, references, *, allow_referenced=False):
                 raise ValueError(f'File changed since preview · {source.name}')
             if (row.referenced or path_key(source) in references) and not allow_referenced:
                 raise ValueError(f'Mixxx references this file · {source.name}')
-            if name == source.name:
+            if name == source.name and not (row.tag_title or row.tempo):
                 continue
             destination = source.with_name(name)
             unique = path_key(destination)
             if unique in destinations:
                 raise FileExistsError(destination.name)
-            available(source, destination)
+            if destination.name != source.name:
+                available(source, destination)
             destinations.add(unique)
-            entries.append({'old': str(source), 'new': str(destination), 'file': fingerprint(source), 'state': 'planned'})
+            entries.append({'old': str(source), 'new': str(destination), 'file': fingerprint(source), 'state': 'planned',
+                            'title': row.tag_title, 'tempo': row.tempo})
         if not entries:
             raise ValueError('Select at least one changed filename.')
         directory.mkdir(parents=True, exist_ok=True)
@@ -354,9 +371,12 @@ def apply(proposals, directory, references, *, allow_referenced=False):
                 source, target = Path(row['old']), Path(row['new'])
                 if source.is_symlink() or fingerprint(source) != row['file']:
                     raise ValueError(f'File changed during rename · {source.name}')
-                row['state'] = 'moving'
-                write_journal(manifest, data)
-                move(source, target)
+                if row.get('title') or row.get('tempo'):
+                    apply_title_edit(source, target, row, manifest, data)
+                else:
+                    row['state'] = 'moving'
+                    write_journal(manifest, data)
+                    move(source, target)
                 row['state'] = 'renamed'
                 write_journal(manifest, data)
         except Exception as exc:
@@ -366,18 +386,70 @@ def apply(proposals, directory, references, *, allow_referenced=False):
         return manifest
 
 
+def apply_title_edit(source, target, row, manifest, data):
+    with tempfile.NamedTemporaryFile(prefix='.dj-title-', suffix=source.suffix,
+                                     dir=source.parent, delete=False) as stream:
+        staged = Path(stream.name)
+    backup = staged.with_suffix('.bak')
+    try:
+        shutil.copy2(source, staged)
+        write_title_metadata(staged, row['title'], row['tempo'])
+        if fingerprint(source) != row['file']:
+            raise ValueError('File changed during metadata preparation')
+        row.update(state='moving', backup=backup.name, edited=fingerprint(staged))
+        write_journal(manifest, data)
+        os.link(source, backup, follow_symlinks=False)
+        if source.name != target.name:
+            move(source, target)
+        staged.replace(target)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def restore_title_edit(old, new, entry):
+    name = entry['backup']
+    if Path(name).name != name or not name.startswith('.dj-title-') or not name.endswith('.bak'):
+        raise ValueError('Invalid metadata backup path')
+    backup = old.with_name(name)
+    if backup.is_symlink():
+        raise ValueError('Symlink blocks metadata rollback')
+    if exact_entry(old) and fingerprint(old) == entry['file']:
+        if backup.exists():
+            if fingerprint(backup) != entry['file']:
+                raise ValueError('Metadata backup changed')
+            # move() may have linked the original to the destination before unlinking.
+            if new.name != old.name and exact_entry(new):
+                if not old.samefile(new):
+                    raise FileExistsError(new.name)
+                new.unlink()
+            backup.unlink()
+        return
+    if not backup.is_file() or fingerprint(backup) != entry['file']:
+        raise ValueError('Original metadata backup could not be verified')
+    current = new if exact_entry(new) else old
+    if fingerprint(current) not in (entry['file'], entry['edited']):
+        raise ValueError('Edited file changed')
+    if current.name != old.name:
+        move(current, old)
+    backup.replace(old)
+
+
 def restore(manifest, data):
     failures = []
     for entry in reversed(data['entries']):
         old, new = Path(entry['old']), Path(entry['new'])
         try:
-            if not old.is_absolute() or old.parent != new.parent or new.suffix != old.suffix or old == new:
+            if not old.is_absolute() or old.parent != new.parent or new.suffix != old.suffix:
                 raise ValueError('Invalid rollback paths')
             if old.is_symlink() or new.is_symlink():
                 raise ValueError('Symlink blocks rollback')
             if entry['state'] == 'planned':
                 continue
-            if exact_entry(new):
+            if 'backup' in entry:
+                restore_title_edit(old, new, entry)
+            elif old.name == new.name:
+                raise ValueError('Missing metadata backup record')
+            elif exact_entry(new):
                 if fingerprint(new) != entry['file']:
                     raise ValueError('Renamed file changed')
                 if exact_entry(old):
