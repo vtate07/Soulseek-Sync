@@ -464,7 +464,7 @@ class ConversionDialogTests(unittest.TestCase):
         self.assertEqual(self.tree.insert.call_count, 2)
         failed_row = self.tree.insert.call_args.kwargs
         self.assertEqual(failed_row['tags'], ('Failed',))
-        self.assertEqual(failed_row['values'], ('broken.wav', f'Error: {error[:59].rstrip()}…'))
+        self.assertEqual(failed_row['values'], ('broken.wav', 'Error'))
         self.status.set.assert_called_with('1 converted · 1 error')
         self.tree.selection.return_value = ('failed',)
         self.tree.bind.call_args.args[1](None)
@@ -477,7 +477,7 @@ class ConversionDialogTests(unittest.TestCase):
         self.status.set.assert_called_with('No files need conversion.')
 
     def test_scan_failure_does_not_appear_as_a_file_result(self):
-        def convert(_folder, *, delete_sources, on_scan_error):
+        def convert(_folder, *, on_scan_error):
             on_scan_error(PermissionError('Unable to read subfolder'))
             return []
 

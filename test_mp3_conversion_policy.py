@@ -167,8 +167,8 @@ class ConversionWorkflowTests(unittest.TestCase):
             'wav': ['-c:a', 'pcm_s16le'],
             'aiff': ['-c:a', 'pcm_s16be'],
             'aifc': ['-f', 'aiff', '-c:a', 'pcm_s16le'],
-            'aac': ['-c:a', 'aac', '-b:a', '128k'],
-            'opus': ['-c:a', 'libopus', '-b:a', '160k'],
+            'aac': ['-af', 'lowpass=f=6000', '-c:a', 'aac', '-b:a', '128k'],
+            'opus': ['-af', 'lowpass=f=6000', '-c:a', 'libopus', '-b:a', '160k'],
             'ogg': ['-c:a', 'vorbis', '-strict', 'experimental', '-q:a', '5'],
             'wma': ['-c:a', 'wmav2', '-b:a', '192k'],
             'wv': ['-c:a', 'wavpack'],
@@ -182,7 +182,7 @@ class ConversionWorkflowTests(unittest.TestCase):
         native = library / 'Native.mp3'
         shutil.copyfile(self.fixtures/'native.mp3', native)
         before = {path: sync.audio_digest(path) for path in library.iterdir()}
-        rows = {path.suffix[1:]: (state, reason) for path, state, reason in sync.convert_library_mp3(library)}
+        rows = {path.suffix[1:]: (state, reason) for path, state, reason in sync.convert_library_mp3(library, delete_sources=False)}
         self.assertEqual(rows['mp3'][0], 'Skipped')
         for kind in kinds:
             self.assertEqual(rows[kind][0], 'Converted', rows[kind])
@@ -246,7 +246,7 @@ class ConversionWorkflowTests(unittest.TestCase):
         rows, errors = lookup.files('artist song', [original], None)
         self.assertEqual(errors, [])
         self.assertEqual([r['current_format'] for r in rows], ['M4A'])
-        self.assertEqual(list(sync.convert_library_flac(self.root, delete_sources=True))[0][1], 'Converted')
+        self.assertEqual(list(sync.convert_library_flac(self.root))[0][1], 'Converted')
         self.assertEqual(sync.audio_digest(original), before)
         self.assertEqual(sync.probe(original.with_suffix('.mp3'))['kbps'], 320)
 

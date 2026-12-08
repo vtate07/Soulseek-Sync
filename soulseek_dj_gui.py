@@ -699,10 +699,7 @@ class Application:
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill='both', expand=True)
         ttk.Label(frame, text=folder, wraplength=850).pack(anchor='w')
-        delete_sources = tk.BooleanVar(value=False)
-        delete_option = ttk.Checkbutton(frame, text='Move each verified FLAC original to Trash after conversion',
-                                        variable=delete_sources)
-        delete_option.pack(anchor='w', pady=(0, 4))
+        ttk.Label(frame, text='Verified originals are moved to Trash. Close Mixxx before converting.').pack(anchor='w')
         status = tk.StringVar(value='Ready to convert.')
         ttk.Label(frame, textvariable=status, wraplength=850).pack(anchor='w', pady=(0, 8))
         progress = ttk.Progressbar(frame, mode='indeterminate')
@@ -747,13 +744,13 @@ class Application:
         tree.bind('<<TreeviewSelect>>', show_error_details)
         window.bind('<Destroy>', lambda event: canceled.set() if event.widget is window else None)
 
-        def convert(remove_originals):
+        def convert():
             scan_errors = []
             try:
                 with self.runtime.use_tools(self.engine.config_load().get('tools', {})), \
                         self.runtime.use_cancellation(canceled.is_set):
                     for row in self.engine.convert_library_mp3(
-                            folder, delete_sources=remove_originals, on_scan_error=scan_errors.append):
+                            folder, on_scan_error=scan_errors.append):
                         if row[1] in ('Converted', 'Failed'):
                             results.put(('row', row))
                 outcome = 'Stopped' if canceled.is_set() else ''
@@ -787,29 +784,19 @@ class Application:
                     return
                 path, state, detail = value
                 counts[state] += 1
-                label = state
-                if state == 'Failed':
-                    reason = next((line.strip() for line in detail.splitlines() if line.strip()), 'Unknown error')
-                    if len(reason) > 60:
-                        reason = reason[:59].rstrip() + '…'
-                    label = f'Error: {reason}'
+                label = 'Error' if state == 'Failed' else state
                 item = tree.insert('', 'end', values=(path.name, label), tags=(state,))
                 if state == 'Failed':
                     error_details[item] = detail.strip() or 'Unknown error'
             window.after(100, poll)
 
         def start():
-            remove_originals = delete_sources.get()
-            if remove_originals and not self.messagebox.askyesno('Confirm conversion',
-                    'Move verified FLAC originals to Trash after saving their MP3 copies?', parent=window):
-                return
-            delete_option.configure(state='disabled')
             stop.configure(text='Stop', command=canceled.set)
             status.set('Converting audio…')
             progress.pack(fill='x', pady=(0, 8), before=table)
             progress.start()
             # Allow cancellation to clean up the partial MP3 even if the app closes.
-            threading.Thread(target=convert, args=(remove_originals,), daemon=False).start()
+            threading.Thread(target=convert, args=(), daemon=False).start()
             window.after(100, poll)
 
     def tools(self):

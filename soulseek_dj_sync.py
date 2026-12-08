@@ -246,7 +246,7 @@ def probe(path, *, timeout=20, include_tags=False):
     p = run_command(["ffprobe", "-v", "error", "-show_entries",
                         "stream=index,codec_type,codec_name,codec_tag_string,bit_rate,sample_rate,bits_per_sample,"
                         "bits_per_raw_sample,channels,duration:stream_disposition=attached_pic:"
-                        "format=duration,bit_rate,format_name" + (":format_tags:stream_tags" if include_tags else ""),
+                        "format=duration,bit_rate,format_name" + (":format_tags:stream_tags:chapter=id" if include_tags else ""),
                         "-of", "json", str(path)],
                        capture_output=True, text=True, timeout=timeout)
     if p.returncode:
@@ -285,6 +285,9 @@ def probe(path, *, timeout=20, include_tags=False):
             "declared_duration": declared, "stream_duration": stream_duration, "container": f.get("format_name"),
             "artwork_streams": artwork}
     if include_tags:
+        metadata['audio_streams'] = sum(stream.get('codec_type') == 'audio' for stream in streams)
+        metadata['other_streams'] = len(streams) - metadata['audio_streams'] - len(artwork)
+        metadata['chapters'] = len(data.get('chapters', ()))
         metadata['stream_kbps'] = integer(s.get('bit_rate')) / 1000
         metadata['container_kbps'] = integer(f.get('bit_rate')) / 1000
         metadata['tags'] = {str(k).lower(): str(v) for entry in (f, s)
@@ -474,10 +477,13 @@ def measured_audio_bitrate(path):
         raise ValueError('Cannot establish a safe lossy source bitrate from audio packets') from exc
 
 
-def mp3_is_constant_rate(path):
+def mp3_is_constant_rate(path, *, full=False):
+    interval = [] if full else ['-read_intervals', '0%+#180']
     result = run_command(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
-                          '-read_intervals', '0%+#180', '-show_entries', 'packet=size',
-                          '-of', 'json', str(path)], capture_output=True, text=True, timeout=15)
+                          *interval, '-show_entries', 'packet=size',
+                          '-of', 'json', str(path)], capture_output=True, text=True, timeout=90 if full else 15)
+    if result.stderr:
+        return False
     if result.returncode:
         return False
     sizes = [int(row['size']) for row in json.loads(result.stdout).get('packets', [])]
@@ -1900,131 +1906,96 @@ def library_duplicates(root, *, canceled=lambda: False, progress=lambda *_: None
                 exhaustive=exhaustive, duration_only=duration_only)
 
 
-def convert_library_mp3(root, *, delete_sources=False, legacy_formats=False, on_scan_error=None):
-    """Convert compatible audio beside the original after verifying the staged MP3.
-
-    Pass on_scan_error to receive directory scan errors separately from file results.
-    """
+def convert_library_mp3(root, *, delete_sources=True, legacy_formats=False, on_scan_error=None):
+    """Convert audio and report success only after the requested retirement is verified."""
     from duplicate_scan import BASE_EXTENSIONS
+    from mp3_cleanup import candidates, identity, is_mp3, name_key, require_source, retire, verify
 
+    engine = sys.modules[__name__]
     root = Path(root).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f'Library folder does not exist: {root}')
     need_tools('ffmpeg', 'ffprobe')
+    config = config_load()
     folder_errors = []
-    for folder, _, filenames in os.walk(root, onerror=folder_errors.append):
+    for folder, dirs, filenames in os.walk(root, onerror=folder_errors.append):
         runtime.check_cancelled()
-        occupied = {name.casefold() for name in filenames}
-        for filename in sorted(filenames, key=str.casefold):
-            source = Path(folder, filename)
-            suffix = source.suffix.lower()
+        dirs[:] = [name for name in dirs if not name.startswith('.dj-mp3-recovery-')]
+        files = sorted((Path(folder, name) for name in filenames), key=lambda path: name_key(path.name))
+        outputs = candidates(files)
+        for source in files:
+            suffix = source.suffix.casefold()
             if legacy_formats and suffix not in ('.flac', '.m4a'):
                 continue
             if not source.is_file() or source.is_symlink():
                 continue
-            if not legacy_formats and suffix not in BASE_EXTENSIONS:
+            if suffix not in BASE_EXTENSIONS:
                 try:
                     probe(source, timeout=5)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     continue
-            if suffix == '.mp3':
-                try:
-                    if probe(source)['codec'] == 'mp3':
-                        yield source, 'Skipped', 'Already native MP3.'
-                        continue
-                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                    yield source, 'Failed', str(exc)
-                    continue
             runtime.check_cancelled()
-            destination = (source.with_name(source.stem + ' - converted.mp3') if suffix == '.mp3'
-                           else source.with_suffix('.mp3'))
-            if destination.name.casefold() in occupied:
-                yield source, 'Skipped', 'An MP3 already exists beside this source.'
-                continue
             try:
-                if source.is_symlink() or not source.is_file():
-                    yield source, 'Skipped', 'This entry is not a regular audio file.'
+                if suffix == '.mp3':
+                    if not is_mp3(probe(source)):
+                        raise ValueError('This MP3-named file does not contain native MP3 audio.')
+                    yield source, 'Skipped', 'Already native MP3.'
                     continue
-                remove_flac = delete_sources and source.suffix.lower() == '.flac'
-                source_identity = quality_identity(source)
-                analysis = analyze_audio(source)
-                metadata = analysis.get('metadata') or {}
-                if analysis['status'] == 'FAIL' or analysis.get('upconversion') or not analysis.get('decoded_duration'):
-                    raise ValueError(analysis.get('upconversion') or analysis['reason'])
-                if metadata.get('codec') == 'mp3':
-                    yield source, 'Skipped', 'Already contains MP3 audio.'
-                    continue
-                shelf = analysis.get('spectral_ceiling') or {}
-                if (is_lossless_codec(metadata['codec']) and shelf.get('edge_hz', 99999) <= 17000
-                        and shelf.get('drop_db', 0) >= 39):
-                    yield source, 'Skipped', 'Lossless container has a persistent low shelf. Prior bitrate is unknown.'
-                    continue
+                source_identity = identity(source)
+                metadata = probe(source, include_tags=True)
+                require_source(source, metadata)
                 if legacy_formats and suffix == '.flac' and metadata['codec'] != 'flac':
                     raise ValueError('This file does not contain FLAC audio.')
-                original_tags = probe(source, include_tags=True).get('tags', {})
-                with tempfile.NamedTemporaryFile(suffix='.mp3', prefix='.dj-convert-',
-                                                 dir=source.parent, delete=False) as temp:
-                    pending = Path(temp.name)
-                try:
-                    encoding = encode_mp3(source, pending)
-                    output = probe(pending, include_tags=True)
-                    output_tags = output.get('tags', {})
-                    for key in ('artist', 'title', 'album', 'track', 'comment', 'remixer', 'version'):
-                        if original_tags.get(key) and original_tags[key] != output_tags.get(key):
-                            raise ValueError(f'The converted MP3 could not retain its {key} tag.')
-                    if metadata.get('artwork_streams') and not output.get('artwork_streams'):
-                        raise ValueError('The converted MP3 could not retain artwork.')
-                    if issue := validate_input(pending, output, allow_vbr=True):
-                        raise ValueError(issue)
-                    decoded = audio_quality.decode(pending, output)
-                    if not decoded['decode_completed'] or decoded['decode_error']:
-                        raise ValueError('The converted MP3 failed a complete audio decode.')
-                    if abs(decoded['decoded_duration'] - analysis['decoded_duration']) > 0.15:
-                        raise ValueError('The decoded MP3 duration differs from the source duration.')
-                    if quality_identity(source) != source_identity:
-                        raise ValueError('The source changed during conversion.')
-                    encoded_stat = pending.stat()
-                    runtime.check_cancelled()
-                    publish_new_download(pending, destination)
-                finally:
-                    pending.unlink(missing_ok=True)
-                occupied.add(destination.name.casefold())
-                detail = str(destination)
-                if encoding:
-                    detail += ' · ' + encoding_description(encoding)
-                record(source_file=str(source), output_file=str(destination), status='LIBRARY_MP3_CONVERTED',
-                       input_codec=metadata['codec'],
-                       input_bitrate=round(encoding['source_kbps'] if encoding else metadata['kbps']),
-                       reason=encoding_description(encoding) if encoding else detail)
-                if remove_flac:
-                    try:
-                        if source.is_symlink() or quality_identity(source) != source_identity:
+                key = source.parent, name_key(source.stem)
+                matches = outputs[key]
+                if len(matches) > 1:
+                    raise ValueError('Multiple case-equivalent MP3 counterparts exist.')
+                if matches:
+                    destination = matches[0]
+                    pair = verify(engine, source, destination)
+                    if not delete_sources:
+                        yield source, 'Skipped', f'Verified existing MP3: {destination}'
+                        continue
+                else:
+                    destination = source.with_suffix('.mp3')
+                    analysis = analyze_audio(source)
+                    if analysis['status'] == 'FAIL' or analysis.get('upconversion') or not analysis.get('decoded_duration'):
+                        raise ValueError(analysis.get('upconversion') or analysis['reason'])
+                    shelf = analysis.get('spectral_ceiling') or {}
+                    if (is_lossless_codec(metadata['codec']) and shelf.get('edge_hz', 99999) <= 17000
+                            and shelf.get('drop_db', 0) >= 39):
+                        raise ValueError('Lossless container has a persistent low shelf. Prior bitrate is unknown.')
+                    with tempfile.TemporaryDirectory(prefix='.dj-convert-', dir=source.parent) as folder:
+                        pending = Path(folder) / 'output.mp3'
+                        encoding = encode_mp3(source, pending)
+                        pair = verify(engine, source, pending)
+                        if identity(source) != source_identity:
                             raise ValueError('The source changed during conversion.')
-                        if destination.is_symlink() or not os.path.samestat(encoded_stat, destination.stat()):
-                            raise ValueError('The saved MP3 changed during conversion.')
-                        if legacy_formats:
-                            source.unlink()
-                        else:
-                            from duplicate_references import find_references
-
-                            references, warnings = find_references(source, root, config_load())
-                            if references or warnings:
-                                raise ValueError('The original may have DJ library references. Relink it before removal.')
-                            runtime.move_to_trash(source)
-                        detail = f'Original FLAC removed · {destination}'
-                    except (OSError, ValueError) as exc:
-                        detail = f'FLAC deletion skipped · {exc}'
+                        runtime.check_cancelled()
+                        # The link is atomic and fails if a destination already exists.
+                        os.link(pending, destination)
+                    matches.append(destination)
+                    destination_id = identity(destination)
+                    if destination_id[:4] != pair.mp3_identity[:4]:
+                        raise ValueError('The published MP3 changed.')
+                    pair = replace(pair, mp3=destination, mp3_identity=destination_id)
+                    record(source_file=str(source), output_file=str(destination), status='LIBRARY_MP3_CONVERTED',
+                           input_codec=metadata['codec'], input_bitrate=round(encoding['source_kbps']),
+                           reason=encoding_description(encoding))
+                detail = str(destination)
+                if delete_sources:
+                    retired = retire(engine, pair, root, config, REPORT_DIR)
+                    detail = f'{destination} · Original moved to {retired["trash"]}'
                 yield source, 'Converted', detail
             except FileExistsError:
-                yield source, 'Skipped', 'An MP3 already exists beside this source.'
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                yield source, 'Failed', 'An MP3 appeared at the destination. The original was retained.'
+            except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
                 yield source, 'Failed', str(exc)
     for error in folder_errors:
         if on_scan_error is None:
             yield Path(error.filename or root), 'Failed', str(error)
         else:
             on_scan_error(error)
-
 
 
 def convert_library_flac(root, *, delete_sources=False):

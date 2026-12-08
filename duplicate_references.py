@@ -44,13 +44,13 @@ def mixxx_databases(config, home):
     return sorted(databases)
 
 
-def find_references(path, root, config, *, home=None):
+def find_references(path, root, config, *, home=None, include_mixxx=True):
     """Query known Mixxx locations, nearby playlists and configured Rekordbox XML."""
     home = Path.home() if home is None else Path(home)
     target = path_key(path)
     matches, warnings = [], []
     settings = config.get('mixxx_rekordbox', {})
-    for database in mixxx_databases(config, home):
+    for database in mixxx_databases(config, home) if include_mixxx else ():
         try:
             if not database.is_file():
                 continue

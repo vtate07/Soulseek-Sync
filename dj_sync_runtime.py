@@ -272,20 +272,18 @@ def open_folder(path):
 
 
 def move_to_trash(path):
-    """Use the macOS Trash API, including the volume's own Trash."""
+    """Use the native macOS Trash and return the actual resulting location."""
     if sys.platform != 'darwin':
         raise RuntimeError('Moving library files to Trash requires macOS.')
-    script = '''
-ObjC.import('Foundation');
-function run(argv) {
-    const error = Ref();
-    const url = $.NSURL.fileURLWithPath(argv[0]);
-    if (!$.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, error)) {
-        throw Error(ObjC.unwrap(error[0].localizedDescription));
-    }
-}
-'''
-    result = run_command(['osascript', '-l', 'JavaScript', '-e', script, os.fspath(path)],
-                         text=True, capture_output=True, timeout=30)
+    path = os.path.abspath(path)
+    # Finish the native operation even if cancellation arrives during it.
+    result = subprocess.run(['/usr/bin/trash', '-s', '-v', path], text=True,
+                            capture_output=True, timeout=30)
     if result.returncode:
         raise OSError(result.stderr.strip() or 'macOS could not move the file to Trash.')
+    # Native trash writes its verbose move record to stderr on macOS.
+    prefix = f'# Moved "{path}" to "'
+    output = (result.stderr or result.stdout).removesuffix('\n')
+    if output.startswith(prefix) and output.endswith('"'):
+        return output[len(prefix):-1]
+    raise OSError('macOS Trash did not return the resulting location.')
