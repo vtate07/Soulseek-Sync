@@ -100,16 +100,29 @@ class MP3CleanupTests(unittest.TestCase):
             return tuple(db.execute(f'SELECT * FROM {table}').fetchall()
                          for table in ('library', 'cues', 'PlaylistTracks', 'crate_tracks'))
 
-    def test_verified_formats_and_nested_conversion_remove_by_default(self):
+    def test_verified_formats_and_nested_conversion_support_explicit_trash(self):
         for name in ('nested/genre/Track.wav', 'Lossless.flac', 'ALAC.m4a', 'PCM.aiff'):
             self.source(name)
-        results = list(sync.convert_library_mp3(self.root))
+        results = list(sync.convert_library_mp3(self.root, delete_sources=True))
         self.assertEqual(len(results), 4)
         for path, state, detail in results:
             self.assertEqual(state, 'Converted', detail)
             self.assertFalse(path.exists())
             self.assertTrue(path.with_suffix('.mp3').is_file())
             self.assertTrue((self.trash / path.name).is_file())
+
+    def test_default_conversion_keeps_source_and_existing_mp3(self):
+        source = self.source('nested/Track.wav')
+        original = sync.audio_digest(source)
+        result, = list(sync.convert_library_mp3(self.root))
+        self.assertEqual(result[1], 'Converted', result[2])
+        mp3 = source.with_suffix('.mp3')
+        digest = sync.audio_digest(mp3)
+        results = dict((path, status) for path, status, _ in sync.convert_library_mp3(self.root))
+        self.assertEqual(results[source], 'Skipped')
+        self.assertEqual(sync.audio_digest(source), original)
+        self.assertEqual(sync.audio_digest(mp3), digest)
+        self.move.assert_not_called()
 
     def test_aac_m4a_with_encoder_delay_and_padding(self):
         original = self.root / 'AAC.m4a'
@@ -124,6 +137,16 @@ class MP3CleanupTests(unittest.TestCase):
         padded_timing = cleanup.verify(sync, original, padded).timing
         self.assertAlmostEqual(padded_timing['offset_seconds'], .025, delta=.001)
 
+    def test_chapter_labels_and_timing_must_survive_id3_rounding(self):
+        original = {'chapters': [{'start_time': '0.3125', 'end_time': '4.0625', 'tags': {'title': 'Marker'}}]}
+        matching = {'chapters': [{'start_time': '0.313', 'end_time': '4.063', 'tags': {'title': 'Marker'}}]}
+        cleanup.verify_chapters(original, matching)
+        with self.assertRaisesRegex(ValueError, 'chapter markers'):
+            cleanup.verify_chapters(original, {'chapters': []})
+        matching['chapters'][0]['tags']['title'] = 'Other'
+        with self.assertRaisesRegex(ValueError, 'chapter markers'):
+            cleanup.verify_chapters(original, matching)
+
     def test_embedded_artwork_and_tags_verify_before_trash(self):
         image = self.root.parent / 'cover.ppm'
         image.write_bytes(b'P6\n8 8\n255\n' + bytes([32, 96, 160])*64)
@@ -133,7 +156,7 @@ class MP3CleanupTests(unittest.TestCase):
         self.ffmpeg('-i', self.recording, '-i', cover, '-map', '0:a', '-map', '1:v',
                     '-c:a', 'alac', '-c:v', 'copy', '-disposition:v', 'attached_pic',
                     '-metadata', 'artist=Test Artist', source)
-        result, = list(sync.convert_library_mp3(self.root))
+        result, = list(sync.convert_library_mp3(self.root, delete_sources=True))
         self.assertEqual(result[1], 'Converted', result[2])
         meta = sync.probe(source.with_suffix('.mp3'), include_tags=True)
         self.assertEqual(meta['tags']['artist'], 'Test Artist')
@@ -145,7 +168,7 @@ class MP3CleanupTests(unittest.TestCase):
         before = sync.audio_digest(pair.mp3)
         actual = pair.mp3.with_name('TRACK.MP3')
         pair.mp3.rename(actual)
-        self.assertIn((pair.source, 'Converted'), [(path, state) for path, state, _ in sync.convert_library_mp3(self.root)])
+        self.assertIn((pair.source, 'Converted'), [(path, state) for path, state, _ in sync.convert_library_mp3(self.root, delete_sources=True)])
         self.assertEqual(sync.audio_digest(actual), before)
 
     def test_two_mp3s_and_unpaired_source_are_excluded_from_cleanup(self):
@@ -168,7 +191,7 @@ class MP3CleanupTests(unittest.TestCase):
         self.assertNotIn((source.parent, cleanup.name_key(source.stem)), cleanup.candidates([remix]))
         for content in (remix.read_bytes(), b'broken MP3 payload'):
             destination.write_bytes(content)
-            results = {path: (status, message) for path, status, message in sync.convert_library_mp3(self.root)}
+            results = {path: (status, message) for path, status, message in sync.convert_library_mp3(self.root, delete_sources=True)}
             self.assertEqual(results[source][0], 'Failed')
             self.assertTrue(source.exists())
             self.assertEqual(destination.read_bytes(), content)
@@ -213,7 +236,7 @@ class MP3CleanupTests(unittest.TestCase):
         path = self.database(pair.source)
         before = path.read_bytes()
         with patch.object(cleanup, 'verified_backup', side_effect=sqlite3.OperationalError('backup unavailable')):
-            results = dict((p, status) for p, status, _ in sync.convert_library_mp3(self.root))
+            results = dict((p, status) for p, status, _ in sync.convert_library_mp3(self.root, delete_sources=True))
         self.assertEqual(results[pair.source], 'Failed')
         self.move.assert_not_called()
 
@@ -222,7 +245,7 @@ class MP3CleanupTests(unittest.TestCase):
             raise OSError('Trash failed after moving the file')
 
         self.move.side_effect = fail_after_move
-        results = dict((p, status) for p, status, _ in sync.convert_library_mp3(self.root))
+        results = dict((p, status) for p, status, _ in sync.convert_library_mp3(self.root, delete_sources=True))
         self.assertEqual(results[pair.source], 'Failed')
         self.assertTrue(pair.source.exists())
         self.assertEqual(path.read_bytes(), before)

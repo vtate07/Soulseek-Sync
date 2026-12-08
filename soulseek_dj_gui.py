@@ -699,7 +699,6 @@ class Application:
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill='both', expand=True)
         ttk.Label(frame, text=folder, wraplength=850).pack(anchor='w')
-        ttk.Label(frame, text='Verified originals are moved to Trash. Close Mixxx before converting.').pack(anchor='w')
         status = tk.StringVar(value='Ready to convert.')
         ttk.Label(frame, textvariable=status, wraplength=850).pack(anchor='w', pady=(0, 8))
         progress = ttk.Progressbar(frame, mode='indeterminate')

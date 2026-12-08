@@ -55,8 +55,8 @@ def require_source(path, metadata):
     if path.suffix.casefold() == '.mp3' or metadata['codec'] == 'mp3' or metadata['container'] == 'mp3':
         raise ValueError('MP3 protection: this source must never be removed.')
     if (not metadata['codec'] or metadata.get('audio_streams', 1) != 1
-            or metadata.get('other_streams', 0) or metadata.get('chapters', 0)):
-        raise ValueError('The source has unknown audio, chapters, or additional streams that could be lost.')
+            or metadata.get('other_streams', 0)):
+        raise ValueError('The source has unknown audio or additional streams that could be lost.')
 
 
 def normalized_tags(metadata):
@@ -78,7 +78,23 @@ def artwork_hashes(engine, path, metadata):
     return sorted(hashes)
 
 
+def verify_chapters(before, after):
+    original, converted = before.get('chapters', ()), after.get('chapters', ())
+    if not original:
+        return
+    def chapter_key(chapter):
+        return (float(chapter['start_time']), float(chapter['end_time']),
+                sorted(chapter.get('tags', {}).items()))
+
+    if len(original) != len(converted) or any(
+            left.get('tags', {}) != right.get('tags', {}) or
+            any(abs(float(left[key]) - float(right[key])) > .001 for key in ('start_time', 'end_time'))
+            for left, right in zip(sorted(original, key=chapter_key), sorted(converted, key=chapter_key))):
+        raise ValueError('MP3 does not preserve the source chapter markers and labels.')
+
+
 def verify_metadata(engine, source, destination, before, after):
+    verify_chapters(before, after)
     output_tags = normalized_tags(after)
     changed = [key for key, value in normalized_tags(before).items() if output_tags.get(key) != value]
     if changed:

@@ -246,7 +246,7 @@ def probe(path, *, timeout=20, include_tags=False):
     p = run_command(["ffprobe", "-v", "error", "-show_entries",
                         "stream=index,codec_type,codec_name,codec_tag_string,bit_rate,sample_rate,bits_per_sample,"
                         "bits_per_raw_sample,channels,duration:stream_disposition=attached_pic:"
-                        "format=duration,bit_rate,format_name" + (":format_tags:stream_tags:chapter=id" if include_tags else ""),
+                        "format=duration,bit_rate,format_name" + (":format_tags:stream_tags:chapter=start_time,end_time:chapter_tags" if include_tags else ""),
                         "-of", "json", str(path)],
                        capture_output=True, text=True, timeout=timeout)
     if p.returncode:
@@ -287,7 +287,7 @@ def probe(path, *, timeout=20, include_tags=False):
     if include_tags:
         metadata['audio_streams'] = sum(stream.get('codec_type') == 'audio' for stream in streams)
         metadata['other_streams'] = len(streams) - metadata['audio_streams'] - len(artwork)
-        metadata['chapters'] = len(data.get('chapters', ()))
+        metadata['chapters'] = data.get('chapters', [])
         metadata['stream_kbps'] = integer(s.get('bit_rate')) / 1000
         metadata['container_kbps'] = integer(f.get('bit_rate')) / 1000
         metadata['tags'] = {str(k).lower(): str(v) for entry in (f, s)
@@ -1906,7 +1906,7 @@ def library_duplicates(root, *, canceled=lambda: False, progress=lambda *_: None
                 exhaustive=exhaustive, duration_only=duration_only)
 
 
-def convert_library_mp3(root, *, delete_sources=True, legacy_formats=False, on_scan_error=None):
+def convert_library_mp3(root, *, delete_sources=False, legacy_formats=False, on_scan_error=None):
     """Convert audio and report success only after the requested retirement is verified."""
     from duplicate_scan import BASE_EXTENSIONS
     from mp3_cleanup import candidates, identity, is_mp3, name_key, require_source, retire, verify
