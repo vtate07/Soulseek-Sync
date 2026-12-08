@@ -1900,8 +1900,11 @@ def library_duplicates(root, *, canceled=lambda: False, progress=lambda *_: None
                 exhaustive=exhaustive, duration_only=duration_only)
 
 
-def convert_library_mp3(root, *, delete_sources=False, legacy_formats=False):
-    """Convert compatible audio beside the original after verifying the staged MP3."""
+def convert_library_mp3(root, *, delete_sources=False, legacy_formats=False, on_scan_error=None):
+    """Convert compatible audio beside the original after verifying the staged MP3.
+
+    Pass on_scan_error to receive directory scan errors separately from file results.
+    """
     from duplicate_scan import BASE_EXTENSIONS
 
     root = Path(root).expanduser().resolve()
@@ -2017,7 +2020,10 @@ def convert_library_mp3(root, *, delete_sources=False, legacy_formats=False):
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 yield source, 'Failed', str(exc)
     for error in folder_errors:
-        yield Path(error.filename or root), 'Failed', str(error)
+        if on_scan_error is None:
+            yield Path(error.filename or root), 'Failed', str(error)
+        else:
+            on_scan_error(error)
 
 
 

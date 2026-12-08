@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -412,6 +413,77 @@ class ApplicationWithoutDisplayTests(unittest.TestCase):
         import dj_sync_runtime as runtime
         for name in ("find_executable", "open_folder", "stop_process_tree"):
             self.assertTrue(callable(getattr(runtime, name)))
+
+
+class ConversionDialogTests(unittest.TestCase):
+    def setUp(self):
+        self.app = gui.Application.__new__(gui.Application)
+        self.app.root, self.app.tk, self.app.ttk = Mock(), Mock(), Mock()
+        self.app.library_root = '/library'
+        self.app.filedialog = Mock()
+        self.app.filedialog.askdirectory.return_value = self.app.library_root
+        self.app.runtime = SimpleNamespace(use_tools=nullcontext, use_cancellation=nullcontext)
+        self.app.engine = Mock()
+        self.app.engine.config_load.return_value = {}
+        self.app.tk.BooleanVar.return_value.get.return_value = False
+        self.window = self.app.tk.Toplevel.return_value
+        self.tree = self.app.ttk.Treeview.return_value
+        self.status = self.app.tk.StringVar.return_value
+        self.progress = self.app.ttk.Progressbar.return_value
+        self.worker = self.enterContext(patch.object(gui.threading, 'Thread'))
+
+    def poll(self):
+        self.window.after.call_args.args[1]()
+
+    def run_conversion(self, convert):
+        self.app.engine.convert_library_mp3.side_effect = convert
+        self.app.convert_all_flac()
+        self.app.ttk.Button.call_args.kwargs['command']()
+        self.progress.start.assert_called_once()
+        thread = self.worker.call_args.kwargs
+        thread['target'](*thread['args'])
+        self.poll()
+        self.progress.stop.assert_called_once()
+
+    def test_only_conversion_results_appear_live_and_errors_expand(self):
+        error = 'Could not decode audio: ' + 'invalid frames ' * 12 + '\nAdditional diagnostic output.'
+        self.tree.insert.side_effect = ['converted', 'failed']
+
+        def convert(_folder, **_options):
+            yield Path('/library/existing.mp3'), 'Skipped', 'Already native MP3.'
+            yield Path('/library/duplicate.wav'), 'Skipped', 'An MP3 already exists beside this source.'
+            yield Path('/library/sub/track.flac'), 'Converted', '320 kbps'
+            self.poll()
+            self.tree.insert.assert_called_once_with(
+                '', 'end', values=('track.flac', 'Converted'), tags=('Converted',))
+            self.progress.stop.assert_not_called()
+            yield Path('/library/broken.wav'), 'Failed', error
+
+        self.run_conversion(convert)
+        self.assertEqual(self.app.ttk.Treeview.call_args.kwargs['columns'], ('file', 'status'))
+        self.assertEqual(self.tree.insert.call_count, 2)
+        failed_row = self.tree.insert.call_args.kwargs
+        self.assertEqual(failed_row['tags'], ('Failed',))
+        self.assertEqual(failed_row['values'], ('broken.wav', f'Error: {error[:59].rstrip()}…'))
+        self.status.set.assert_called_with('1 converted · 1 error')
+        self.tree.selection.return_value = ('failed',)
+        self.tree.bind.call_args.args[1](None)
+        self.app.tk.Text.return_value.insert.assert_called_once_with('1.0', error)
+
+    def test_skipped_only_run_shows_empty_message(self):
+        self.run_conversion(lambda *_args, **_options: [
+            (Path('/library/existing.mp3'), 'Skipped', 'Already native MP3.')])
+        self.tree.insert.assert_not_called()
+        self.status.set.assert_called_with('No files need conversion.')
+
+    def test_scan_failure_does_not_appear_as_a_file_result(self):
+        def convert(_folder, *, delete_sources, on_scan_error):
+            on_scan_error(PermissionError('Unable to read subfolder'))
+            return []
+
+        self.run_conversion(convert)
+        self.tree.insert.assert_not_called()
+        self.status.set.assert_called_with('0 converted · 0 errors\nFolder scan incomplete: Unable to read subfolder')
 
 
 class RealWorkerTests(unittest.TestCase):

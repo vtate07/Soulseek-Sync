@@ -699,42 +699,71 @@ class Application:
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill='both', expand=True)
         ttk.Label(frame, text=folder, wraplength=850).pack(anchor='w')
-        ttk.Label(frame, text='Converts compatible FFmpeg audio to MP3 beside the source, preserving the measured bitrate limit.',
-                  wraplength=850).pack(anchor='w', pady=4)
         delete_sources = tk.BooleanVar(value=False)
         delete_option = ttk.Checkbutton(frame, text='Move each verified FLAC original to Trash after conversion',
                                         variable=delete_sources)
         delete_option.pack(anchor='w', pady=(0, 4))
         status = tk.StringVar(value='Ready to convert.')
         ttk.Label(frame, textvariable=status, wraplength=850).pack(anchor='w', pady=(0, 8))
+        progress = ttk.Progressbar(frame, mode='indeterminate')
         table = ttk.Frame(frame)
         table.pack(fill='both', expand=True)
-        tree = ttk.Treeview(table, columns=('file', 'status', 'detail'), show='headings')
-        for key, heading, width in (('file', 'Source file', 340), ('status', 'Status', 80),
-                                    ('detail', 'Details', 440)):
+        tree = ttk.Treeview(table, columns=('file', 'status'), show='headings', selectmode='browse')
+        for key, heading, width in (('file', 'Filename', 340), ('status', 'Status', 510)):
             tree.heading(key, text=heading)
-            tree.column(key, width=width, stretch=key == 'detail')
+            tree.column(key, width=width)
+        tree.tag_configure('Converted', foreground='#16803b')
+        tree.tag_configure('Failed', foreground='#d23636')
         scroll = ttk.Scrollbar(table, command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
         tree.pack(side='left', fill='both', expand=True)
         scroll.pack(side='right', fill='y')
+
+        error_details = {}
+        details = ttk.Frame(frame)
+        error_text = tk.Text(details, height=5, wrap='word', state='disabled')
+        detail_scroll = ttk.Scrollbar(details, command=error_text.yview)
+        error_text.configure(yscrollcommand=detail_scroll.set)
+        error_text.pack(side='left', fill='both', expand=True)
+        detail_scroll.pack(side='right', fill='y')
+
+        def show_error_details(_event):
+            selected = tree.selection()
+            error = error_details.get(selected[0]) if selected else None
+            if error is None:
+                details.pack_forget()
+                return
+            error_text.configure(state='normal')
+            error_text.delete('1.0', 'end')
+            error_text.insert('1.0', error)
+            error_text.configure(state='disabled')
+            error_text.yview_moveto(0)
+            details.pack(fill='x', before=stop, pady=(8, 0))
+
         canceled, results = threading.Event(), queue.Queue()
-        counts = dict.fromkeys(('Converted', 'Skipped', 'Failed'), 0)
+        counts = dict.fromkeys(('Converted', 'Failed'), 0)
         stop = ttk.Button(frame, text='Convert', command=lambda: start())
         stop.pack(anchor='w', pady=(8, 0))
+        tree.bind('<<TreeviewSelect>>', show_error_details)
         window.bind('<Destroy>', lambda event: canceled.set() if event.widget is window else None)
 
         def convert(remove_originals):
+            scan_errors = []
             try:
                 with self.runtime.use_tools(self.engine.config_load().get('tools', {})), \
                         self.runtime.use_cancellation(canceled.is_set):
-                    for row in self.engine.convert_library_mp3(folder, delete_sources=remove_originals):
-                        results.put(('row', row))
-                results.put(('done', 'Stopped' if canceled.is_set() else 'Finished'))
+                    for row in self.engine.convert_library_mp3(
+                            folder, delete_sources=remove_originals, on_scan_error=scan_errors.append):
+                        if row[1] in ('Converted', 'Failed'):
+                            results.put(('row', row))
+                outcome = 'Stopped' if canceled.is_set() else ''
+                if scan_errors:
+                    outcome = f'Folder scan incomplete: {scan_errors[0]}'
             except KeyboardInterrupt:
-                results.put(('done', 'Stopped'))
+                outcome = 'Stopped'
             except Exception as exc:
-                results.put(('done', str(exc)))
+                outcome = f'Conversion interrupted: {exc}'
+            results.put(('done', outcome))
 
         def poll():
             for _ in range(200):
@@ -743,18 +772,30 @@ class Application:
                 except queue.Empty:
                     break
                 if kind == 'done':
-                    summary = ' · '.join(f'{count} {state.lower()}' for state, count in counts.items())
-                    if sum(counts.values()):
-                        status.set(f'{value} · {summary}')
+                    progress.stop()
+                    progress.pack_forget()
+                    errors = counts['Failed']
+                    summary = f"{counts['Converted']} converted · {errors} {'error' if errors == 1 else 'errors'}"
+                    if value:
+                        status.set(f'{summary}\n{value}')
+                    elif sum(counts.values()):
+                        status.set(summary)
                     else:
-                        status.set('No compatible audio files found.' if value == 'Finished' else value)
+                        table.pack_forget()
+                        status.set('No files need conversion.')
                     stop.configure(text='Close', command=window.destroy)
                     return
                 path, state, detail = value
                 counts[state] += 1
-                tree.insert('', 'end', values=(str(path), state, detail))
-            if sum(counts.values()):
-                status.set(f'Processed {sum(counts.values())} audio entries…')
+                label = state
+                if state == 'Failed':
+                    reason = next((line.strip() for line in detail.splitlines() if line.strip()), 'Unknown error')
+                    if len(reason) > 60:
+                        reason = reason[:59].rstrip() + '…'
+                    label = f'Error: {reason}'
+                item = tree.insert('', 'end', values=(path.name, label), tags=(state,))
+                if state == 'Failed':
+                    error_details[item] = detail.strip() or 'Unknown error'
             window.after(100, poll)
 
         def start():
@@ -764,7 +805,9 @@ class Application:
                 return
             delete_option.configure(state='disabled')
             stop.configure(text='Stop', command=canceled.set)
-            status.set('Finding audio files…')
+            status.set('Converting audio…')
+            progress.pack(fill='x', pady=(0, 8), before=table)
+            progress.start()
             # Allow cancellation to clean up the partial MP3 even if the app closes.
             threading.Thread(target=convert, args=(remove_originals,), daemon=False).start()
             window.after(100, poll)
