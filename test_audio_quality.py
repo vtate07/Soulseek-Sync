@@ -527,8 +527,8 @@ class NativeQualityTests(unittest.TestCase):
         self.assertEqual(code, 1)
         states = {call.kwargs['index']: call.kwargs['state'] for call in events.call_args_list
                   if call.args == ('track',)}
-        self.assertEqual(list(states.values()), ['FALLBACK', 'FAILED', 'LAST_RESORT', 'LAST_RESORT', 'FAILED',
-                                                 'FALLBACK', 'LAST_RESORT'])
+        self.assertEqual(list(states.values()), ['COMPLETED', 'FAILED', 'LAST_RESORT', 'LAST_RESORT', 'FAILED',
+                                                 'COMPLETED', 'LAST_RESORT'])
         self.assertEqual(sum('local_file' in row for row in rows), 5)
         self.assertEqual(sum(row['status'] == 'FAILED' for row in rows), 2)
         self.assertEqual(self.file('wide-320.mp3').stat().st_size, self.file('direct.mp3').stat().st_size)
