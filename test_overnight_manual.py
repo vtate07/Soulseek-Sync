@@ -91,8 +91,7 @@ class ManualOvernightTests(unittest.TestCase):
             if name == 'catalog_progress':
                 name, data = controller.events.get(timeout=3)
             self.assertEqual(name, 'catalog')
-            self.assertEqual(len(data[0]), 3)
-            self.assertTrue(all(track['priority_name'] == 'Critical' for track in data[0]))
+            self.assertEqual(data[0], [])
             controller.send('lookup', '', tuple(map(str, files)), None)
             name, data = controller.events.get(timeout=3)
             if name == 'lookup_progress':
@@ -110,7 +109,7 @@ class ManualOvernightTests(unittest.TestCase):
             self.assertEqual(name, 'manual_queue')
             tracks, _ = data
             self.assertEqual(len(tracks), 3)
-            self.assertTrue(all(track['manual_request'] and track['automatic_request'] for track in tracks))
+            self.assertTrue(all(track['manual_request'] and not track.get('automatic_request') for track in tracks))
             self.assertEqual([r['current_quality'] for r in self.store.manual_requests()],
                              ['PASS', 'REVIEW', 'LAST RESORT'])
         finally:

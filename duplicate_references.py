@@ -29,11 +29,7 @@ def local_path(value, folder):
     return path if path.is_absolute() else folder / path
 
 
-def find_references(path, root, config, *, home=None):
-    """Query known Mixxx locations, nearby playlists and configured Rekordbox XML."""
-    home = Path.home() if home is None else Path(home)
-    target = path_key(path)
-    matches, warnings = [], []
+def mixxx_databases(config, home):
     settings = config.get('mixxx_rekordbox', {})
     mixxx_dirs = (
         home / 'Library/Containers/org.mixxx.mixxx/Data/Library/Application Support/Mixxx',
@@ -45,7 +41,16 @@ def find_references(path, root, config, *, home=None):
     databases = {folder / 'mixxxdb.sqlite' for folder in mixxx_dirs}
     if settings.get('database'):
         databases.add(Path(settings['database']).expanduser())
-    for database in sorted(databases):
+    return sorted(databases)
+
+
+def find_references(path, root, config, *, home=None):
+    """Query known Mixxx locations, nearby playlists and configured Rekordbox XML."""
+    home = Path.home() if home is None else Path(home)
+    target = path_key(path)
+    matches, warnings = [], []
+    settings = config.get('mixxx_rekordbox', {})
+    for database in mixxx_databases(config, home):
         try:
             if not database.is_file():
                 continue

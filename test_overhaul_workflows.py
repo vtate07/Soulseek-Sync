@@ -51,10 +51,13 @@ class OverhaulTests(unittest.TestCase):
             self.assertTrue(path.read_bytes().endswith(b'dummy audio packets'))
 
     def test_quality_hierarchy_distinguishes_nominal_from_spectral_evidence(self):
-        shelf = {'edge_hz': 16100, 'drop_db': 46, 'stopband_db': -53}
-        cases = [(320, 'mp3', shelf, 4), (1411, 'pcm_s16le', shelf, 4),
-                 (108, 'aac', None, 3), (228, 'mp3', None, 2), (254, 'mp3', None, 0),
-                 (320, 'mp3', None, 0), (1000, 'flac', None, 0)]
-        for bitrate, codec, evidence, rank in cases:
-            with self.subTest(bitrate=bitrate, codec=codec):
-                self.assertEqual(assessment({'kbps': bitrate, 'codec': codec}, evidence)[0], rank)
+        hard = {'edge_hz': 16100, 'classification': 'Hard spectral cutoff'}
+        shelf = {'edge_hz': 16100, 'classification': 'Partial spectral shelving'}
+        cases = [(320, 'mp3', hard, 3), (1411, 'pcm_s16le', hard, 3), (320, 'mp3', shelf, 1),
+                 (108, 'aac', {}, 3), (224, 'mp3', {}, 2), (228, 'mp3', {}, 0),
+                 (244, 'mp3', {}, 0), (320, 'mp3', {}, 0), (1000, 'flac', {}, 0)]
+        for bitrate, codec, spectrum, rank in cases:
+            with self.subTest(bitrate=bitrate, codec=codec, spectrum=spectrum):
+                evidence = {'metadata': {'kbps': bitrate, 'codec': codec}, 'spectrum': spectrum,
+                            'status': 'Decoded successfully'}
+                self.assertEqual(assessment(evidence, None, 224)[0], rank)

@@ -230,7 +230,9 @@ class CleanupDestinationTests(unittest.TestCase):
         self.assertEqual(self.run_playlist(youtube), 0)
         managed = self.library / 'Saved Set' / 'Artist - Song.mp3'
         self.assertTrue(managed.is_file())
-        self.assertEqual([row['path'] for row in overnight_audio.eligible_tracks(self.cfg)], [str(managed)])
+        row = next(row for row in overnight_audio.scan_library(self.cfg) if row['path'] == str(managed))
+        self.assertEqual(row['analysis']['status'], 'Analysis incomplete')
+        self.assertEqual(overnight_audio.eligible_tracks(self.cfg), [])
 
     def test_missing_unwritable_and_non_directory_custom_folders_fail_preflight(self):
         source = 'https://www.youtube.com/playlist?list=PLabcdefghijk'

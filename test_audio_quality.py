@@ -335,9 +335,9 @@ class NativeQualityTests(unittest.TestCase):
         for _ in range(2):
             candidates = overnight_audio.eligible_tracks(self.cfg)
             self.assertEqual([item['path'] for item in candidates], [str(track)])
-            self.assertEqual(candidates[0]['priority_name'], 'Critical')
-            self.assertIn('shelf', candidates[0]['priority_evidence'])
-            ceiling = candidates[0]['analysis']['shelf']
+            self.assertEqual(candidates[0]['priority_name'], 'High')
+            self.assertIn('Hard spectral cutoff', candidates[0]['priority_evidence'])
+            ceiling = candidates[0]['analysis']['spectrum']
             self.assertEqual(candidates[0]['priority_bandwidth'], 19500 - ceiling['edge_hz'])
         self.assertEqual(sync.audio_digest(track), digest)
 
@@ -374,7 +374,8 @@ class NativeQualityTests(unittest.TestCase):
         self.assertEqual(first['encoded.opus']['bitrate_method'], 'Audio packets')
         self.assertGreater(first['encoded.opus']['current_kbps'], 0)
         self.assertLess(first['encoded.opus']['current_kbps'], 256)
-        self.assertTrue(first['intermittent.flac']['analysis']['shelf'])
+        self.assertAlmostEqual(first['intermittent.flac']['analysis']['spectrum']['edge_hz'], 16000, delta=600)
+        self.assertFalse(first['intermittent.flac']['automatic_eligible'])
         quality = {'measurements': [{'metadata': {'codec': 'aac'}},
                                     {'encoding': {'source_kbps': 128, 'mode': 'lossy source'}}]}
         with sync.db() as db:
@@ -384,7 +385,10 @@ class NativeQualityTests(unittest.TestCase):
         replacement = self.library / 'fresh-copy.mp3'
         shutil.copyfile(self.file('direct.mp3'), replacement)
         replacement.replace(clean)
-        self.assertIsNone(rows()['direct.mp3']['estimated_source_kbps'])
+        clean_row = rows()['direct.mp3']
+        self.assertIsNone(clean_row['documented_source_kbps'])
+        self.assertFalse(clean_row['suspected_inflation'])
+        self.assertFalse(clean_row['automatic_eligible'])
 
     def test_clipping_channels_and_loud_clean_control(self):
         row = self.analyze('clipped.flac')

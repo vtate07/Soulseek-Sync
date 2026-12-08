@@ -19,6 +19,7 @@ import overnight_audio as audio
 from overnight_backend import AuthenticationError, DaemonError, DaemonProcess, RequestRejected, SockseekDaemon
 import overnight_library as library
 from overnight_selection import MANUAL_REQUEST
+from overnight_quality import DEFAULT_TARGET_KBPS
 import soulseek_dj_sync as sync
 
 
@@ -49,10 +50,13 @@ class Settings:
     concurrent_songs: int = 20
     hours: float = 8
     inactivity: float = 300
+    effective_quality_kbps: int = DEFAULT_TARGET_KBPS
 
     def __post_init__(self):
         if type(self.concurrent_songs) is not int or not 1 <= self.concurrent_songs <= 100:
             raise ValueError('Concurrent songs must be a whole number from 1 to 100.')
+        if type(self.effective_quality_kbps) is not int or not 32 <= self.effective_quality_kbps <= 320:
+            raise ValueError('Effective quality target must be a whole number from 32 to 320 kbps.')
         for value, label, minimum, maximum in (
                 (self.candidate_wait, 'Maximum candidate wait', 1, 86400),
                 (self.hours, 'Session duration', 1 / 3600, 168),
@@ -109,7 +113,7 @@ def migrate(state):
                 entry.pop('found', None)
     if state['version'] != 2:
         raise ValueError('Unsupported checkpoint version')
-    Settings(**state['settings'])
+    state['settings'] = asdict(Settings(**state['settings']))
     state['automatic'] = False
     if state.get('order') == 'Automatic priority order':
         state['order'] = QUEUE_AUTO
@@ -135,6 +139,17 @@ class Store:
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, updated REAL, state TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS manual_requests (path TEXT PRIMARY KEY, track TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS draft_exclusions (path TEXT PRIMARY KEY)')
+
+    def draft_exclusions(self):
+        with self.connect() as db:
+            return {path for (path,) in db.execute('SELECT path FROM draft_exclusions')}
+
+    def set_draft_exclusions(self, paths, excluded):
+        query = ('INSERT OR IGNORE INTO draft_exclusions VALUES (?)' if excluded
+                 else 'DELETE FROM draft_exclusions WHERE path=?')
+        with self.connect() as db, db:
+            db.executemany(query, ((path,) for path in paths))
 
     def connect(self):
         return closing(sqlite3.connect(self.path))
@@ -171,7 +186,7 @@ class Store:
             return [json.loads(track) for (track,) in db.execute('SELECT track FROM manual_requests ORDER BY rowid DESC')]
 
     def add_manual_requests(self, tracks):
-        batch = {t['path']: json.dumps(t, allow_nan=False) for t in tracks}
+        batch = {t['path']: json.dumps({**t, 'manual_request': True}, allow_nan=False) for t in tracks}
         with self.connect() as db, db:
             db.executemany('INSERT OR REPLACE INTO manual_requests VALUES (?,?)', reversed(batch.items()))
 
@@ -218,11 +233,9 @@ def merge_requests(tracks):
                 item = audited
             elif all(sync.nrm(item[key]) == sync.nrm(audited[key]) for key in ('artist', 'title')):
                 item = {**audited, **item, 'uri': audited['uri']}
-            by_path[path] = {**automatic, **manual, 'item': item, 'automatic_request': True,
+            by_path[path] = {**manual, **automatic, 'item': item, 'manual_request': True,
+                             'automatic_request': automatic.get('automatic_eligible', True),
                              'playlists': sorted(set(automatic['playlists']) | set(manual['playlists']))}
-            for field in ('current_kbps', 'current_quality', 'current_duration'):
-                if automatic.get(field):
-                    by_path[path][field] = automatic[field]
         else:
             by_path[path] = track
     return list(by_path.values())
@@ -233,7 +246,7 @@ def quality_order(track):
     kbps = track.get('estimated_source_kbps') or (
         None if track.get('suspected_inflation') or sync.is_lossless_codec(codec)
         else track.get('encoded_audio_kbps') or track.get('current_kbps'))
-    return (not track.get('suspected_inflation'), -track.get('priority', 0), kbps or math.inf,
+    return (-track.get('priority', 0), not track.get('suspected_inflation'), kbps or math.inf,
             -track.get('priority_bandwidth', 0), -track.get('priority_coverage', 0))
 
 

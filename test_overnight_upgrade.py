@@ -115,11 +115,11 @@ class OvernightTests(unittest.TestCase):
         sync.record(source_ref='https://youtu.be/abcdefghijk', item_name='Playlist',
                     source_artist='Clean', source_title='High Bitrate', output_file=str(clean),
                     status='PASS_BASIC_SCREEN', audio_source=audio.YOUTUBE)
-        def inspect(path, cfg, version):
+        def measure(path):
             bitrate = 128 if path == low else 269
             return {'metadata': {'kbps': bitrate, 'codec': 'aac' if path == low else 'mp3', 'duration': 233},
-                    'tags': {}, 'damaged': False}
-        with patch.object(quality, 'inspect', side_effect=inspect):
+                    'tags': {}, 'issues': [], 'spectrum': {}, 'status': 'Decoded successfully'}
+        with patch.object(quality, 'analyze', side_effect=measure):
             eligible = audio.eligible_tracks(self.cfg)
         self.assertEqual([row['path'] for row in eligible], [str(low)])
         self.assertEqual(eligible[0]['current_kbps'], 128)
@@ -604,7 +604,7 @@ class OvernightTests(unittest.TestCase):
         self.store.save(legacy)
         restored = self.store.latest()
         self.assertEqual(restored['settings'], {'candidate_wait': 120, 'concurrent_songs': 17,
-                                                'hours': 10, 'inactivity': 99})
+                                                'hours': 10, 'inactivity': 99, 'effective_quality_kbps': 224})
         self.assertFalse(restored['automatic'])
         self.assertEqual(restored['tolerance'], 4)
         self.assertEqual(restored['tracks'][0]['status'], 'waiting')
@@ -639,7 +639,10 @@ class OvernightTests(unittest.TestCase):
         values = gui.track_values(track, self.now, settings)
         self.assertEqual(values[4:9], ('', '', 1, '1.0 KiB/s', '20%'))
 
-    def test_mark_manually_replaced_persists_for_the_current_files(self):
+    @patch('overnight_quality.analyze', return_value={
+        'metadata': {'kbps': 128, 'codec': 'mp3'}, 'tags': {}, 'issues': [], 'spectrum': {},
+        'status': 'Decoded successfully'})
+    def test_mark_manually_replaced_persists_for_the_current_files(self, _):
         other = self.root / 'second.mp3'
         other.write_bytes(b'second manual replacement')
         for path in (self.original, other):

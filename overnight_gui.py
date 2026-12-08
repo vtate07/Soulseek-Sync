@@ -11,6 +11,7 @@ from tkinter import filedialog
 import overnight_audio as audio
 from overnight_backend import DEFAULT_ENDPOINT
 from overnight_selection import MANUAL_REQUEST, ManualLibrary
+from overnight_quality import automatic_target
 from overnight_upgrade import (QUEUE_AUTO, QUEUE_MANUAL, QUEUE_MANUAL_FIRST, QUEUE_ORDERS, SETTINGS_KEY, Scheduler, Settings, Store,
                                create_session, merge_requests, order_requests)
 import soulseek_dj_sync as sync
@@ -22,6 +23,7 @@ FIELDS = (
     ('concurrent_songs', 'Concurrent songs', int, 1),
     ('hours', 'Session duration (hours)', float, 1),
     ('inactivity', 'Transfer inactivity timeout (minutes)', float, 60),
+    ('effective_quality_kbps', 'Effective quality target (kbps)', int, 1),
 )
 STATUS = {
     'pending': 'Needs upgrade', 'searching': 'Searching', 'waiting': 'Queued',
@@ -184,8 +186,49 @@ def saved_settings(cfg):
         return Settings()
 
 
+def staged_upgrades(state):
+    for track in state['tracks']:
+        verified = track.get('verified') or {}
+        ready = (track['status'] == 'review' and verified.get('applicable')
+                 and verified.get('staged') and Path(verified['staged']).is_file())
+        applied = track['status'] == 'upgraded' and (track.get('action') or {}).get('after_hash')
+        if ready or applied:
+            yield track['path'], track['fingerprint']
+
+
+def queue_catalog(inventory, manual, staged=(), exclusions=()):
+    """Only current, eligible files and explicit requests enter the draft queue."""
+    measured = {t['path']: t for t in inventory if 'item' in t}
+    requests = []
+    for request in manual:
+        try:
+            sync.check_review_destination(Path(request['path']), request['fingerprint'])
+        except (OSError, RuntimeError, ValueError):
+            continue
+        track = measured.get(request['path'])
+        if track and (not track.get('automatic_eligible') or track.get('excluded')):
+            request = {**request, **track, 'item': request['item'], 'manual_request': True}
+        requests.append(request)
+    automatic = [t for t in measured.values() if t.get('automatic_eligible', t.get('priority', 0) >= 2)
+                 and not t.get('excluded') and (t['path'], t['fingerprint']) not in staged]
+    return [({**t, 'user_excluded': True} if t['path'] in exclusions else t)
+            for t in merge_requests(requests + automatic)]
+
+
+def draft_selected(tracks, exclusions):
+    return [t for t in tracks if t['path'] not in exclusions]
+
+
+def draft_status(track, excluded):
+    if track.get('manual_request'):
+        status = 'Manual + automatic' if track.get('automatic_request') else 'Manual'
+    else:
+        status = 'Automatic'
+    return f'{status} · excluded' if excluded else status
+
+
 class Controller:
-    def __init__(self, cfg, *, store=None, discover=audio.eligible_tracks, scheduler=Scheduler):
+    def __init__(self, cfg, *, store=None, discover=audio.scan_library, scheduler=Scheduler):
         self.commands, self.events = Queue(), Queue()
         self.catalog_cancel = threading.Event()
         self.thread = threading.Thread(target=self.run, args=(cfg, store, discover, scheduler),
@@ -210,10 +253,12 @@ class Controller:
 
                 def catalog(event='catalog', *, remeasure=True):
                     nonlocal tracks
+                    manual = store.manual_requests()
                     if remeasure:
-                        if discover is audio.eligible_tracks:
+                        if discover is audio.scan_library:
                             measured = discover(cfg, progress=lambda i, n: self.events.put(('catalog_progress', (i, n))),
-                                               cancel=self.catalog_cancel.is_set)
+                                               cancel=self.catalog_cancel.is_set,
+                                               reference_paths=[t['path'] for t in manual])
                             if not self.catalog_cancel.is_set():
                                 tracks = measured
                         else:
@@ -225,11 +270,9 @@ class Controller:
                             saved = store.latest(session_id)
                         except ValueError:
                             continue
-                        staged.update((t['path'], t['fingerprint']) for t in saved['tracks'] if
-                                      (t['status'] == 'review' and Path(t['verified']['staged']).is_file()) or
-                                      bool((t.get('action') or {}).get('after_hash')))
-                    queue = merge_requests(store.manual_requests() + [t for t in tracks
-                                           if (t['path'], t['fingerprint']) not in staged])
+                        if saved:
+                            staged.update(staged_upgrades(saved))
+                    queue = queue_catalog(tracks, manual, staged, store.draft_exclusions())
                     self.events.put((event, (queue, sessions)))
 
                 try:
@@ -258,12 +301,29 @@ class Controller:
                                 manual_library = None
                                 self.catalog_cancel.clear()
                             catalog('folder_catalog' if args else 'catalog')
+                        elif name == 'set_target':
+                            cfg = {**cfg, SETTINGS_KEY: asdict(args[0])}
+                            catalog('target_catalog')
+                        elif name == 'exclude':
+                            store.set_draft_exclusions(*args)
                         elif name in ('start', 'load', 'new'):
                             if scheduler and scheduler.state['mode'] != 'ended':
                                 raise ValueError('Stop or finish the loaded session before opening another')
                             cfg = {**cfg, **sync.config_load(), 'output_dir': cfg['output_dir']}
                             if name == 'start':
                                 tracks, scope, settings, eligible_count, automatic, *order = args
+                                changed = []
+                                for track in tracks:
+                                    path = Path(track['path'])
+                                    try:
+                                        sync.check_review_destination(path, track['fingerprint'])
+                                        if track.get('file_identity') and track['file_identity'] != sync.quality_identity(path):
+                                            changed.append(path.name)
+                                    except (OSError, RuntimeError, ValueError):
+                                        changed.append(path.name)
+                                if changed:
+                                    catalog()
+                                    raise ValueError(f'{len(changed)} selected file(s) moved or changed. Review the refreshed list.')
                                 with sync.runtime.use_tools(cfg.get('tools', {})):
                                     sync.need_tools('ffmpeg', 'ffprobe')
                                 tolerance = sync.soulseek_setting(cfg, 'soulseek_shorter_tolerance', allow_zero=True)
@@ -292,7 +352,7 @@ class Controller:
                                 raise ValueError('Open a new session before marking files as already replaced')
                             audio.mark_manually_replaced(args[0])
                             catalog('marked_replaced')
-                        elif name in ('lookup', 'add_manual', 'remove_manual') and shutdown is None:
+                        elif name in ('lookup', 'quality_review', 'add_manual', 'remove_manual') and shutdown is None:
                             if scheduler:
                                 raise ValueError('Open a new session to change the overnight queue')
                             if name == 'lookup':
@@ -305,8 +365,15 @@ class Controller:
                                         query, paths, playlist, progress=lambda current, total:
                                         self.events.put(('lookup_progress', (current, total))))
                                 self.events.put(('lookup', (results, errors, bool(paths or playlist is not None))))
+                            elif name == 'quality_review':
+                                review = [t for t in tracks if t.get('priority') == 1 and 'item' in t]
+                                stale = sum(t['analysis']['status'] in ('Stale library path', 'Missing file')
+                                            for t in tracks if 'item' not in t and t.get('analysis'))
+                                errors = [f'{stale} stale or missing paths excluded from the queue'] if stale else []
+                                self.events.put(('lookup', (review, errors, False)))
                             elif name == 'add_manual':
                                 store.add_manual_requests(args[0])
+                                store.set_draft_exclusions([t['path'] for t in args[0]], False)
                                 catalog('manual_queue', remeasure=False)
                             else:
                                 store.remove_manual_requests(args[0])
@@ -333,7 +400,7 @@ class Controller:
                             self.events.put(('snapshot', scheduler.snapshot()))
                             next_tick = time.monotonic() + 1
                     except Exception as exc:
-                        self.events.put(('lookup_error' if name == 'lookup' else 'error', str(exc)))
+                        self.events.put(('lookup_error' if name in ('lookup', 'quality_review') else 'error', str(exc)))
                         next_tick = time.monotonic() + 2
                     if shutdown is not None and (not scheduler or scheduler.state['mode'] == 'ended'
                                                  or time.monotonic() >= shutdown):
@@ -369,6 +436,8 @@ class OvernightWindow:
         self.catalog = []
         self.sessions = []
         self.hidden_tracks = set()
+        self.catalog_target = automatic_target(cfg)
+        self.pending_target = None
         self.rows = {}
         self.lookup_rows = {}
         self.looking_up = False
@@ -446,7 +515,7 @@ class OvernightWindow:
         self.query_input.bind('<Return>', self.search_library)
         self.lookup_buttons = []
         for label, command in (('Search Library', self.search_library), ('Browse Files', self.browse_files),
-                               ('Add Folder', self.browse_folder)):
+                               ('Add Folder', self.browse_folder), ('Quality Review', self.quality_review)):
             button = ttk.Button(sources, text=label, command=command)
             button.pack(side='left', padx=(0, 5))
             self.lookup_buttons.append(button)
@@ -594,8 +663,7 @@ class OvernightWindow:
 
     def exclude_selected(self):
         if not self.state:
-            self.hidden_tracks.update(self.tree.selection())
-            self.refresh()
+            self.set_excluded(self.tree.selection(), True)
 
     def move_priority(self, step):
         if self.state:
@@ -650,12 +718,14 @@ class OvernightWindow:
         try:
             while True:
                 name, data = self.controller.events.get_nowait()
-                if name in ('catalog', 'folder_catalog', 'marked_replaced', 'manual_queue'):
+                if name in ('catalog', 'folder_catalog', 'marked_replaced', 'manual_queue', 'target_catalog'):
                     if self.choosing_folder and name != 'folder_catalog':
                         continue
                     self.choosing_folder = False
                     if name != 'catalog':
                         self.starting = False
+                    if name == 'target_catalog':
+                        self.catalog_target, self.pending_target = self.pending_target, None
                     self.set_catalog(*data)
                     if name == 'marked_replaced':
                         self.banner.set('Marked as already replaced for future sessions')
@@ -676,7 +746,9 @@ class OvernightWindow:
                         self.set_fields(data['settings'])
                         self.order.set(data.get('order', QUEUE_AUTO))
                     elif not data:
-                        self.set_fields(asdict(saved_settings(sync.config_load())))
+                        settings = saved_settings(sync.config_load())
+                        self.set_fields(asdict(settings))
+                        self.catalog_target = settings.effective_quality_kbps
                         self.order.set(QUEUE_AUTO)
                     self.starting = False
                     self.state = data
@@ -689,6 +761,7 @@ class OvernightWindow:
                 else:
                     self.starting = False
                     self.choosing_folder = False
+                    self.pending_target = None
                     self.show_error(data)
                     self.update_buttons()
         except Empty:
@@ -696,8 +769,9 @@ class OvernightWindow:
         self.window.after(150, self.poll)
 
     def set_fields(self, values):
+        defaults = asdict(Settings())
         for key, _, _, units in FIELDS:
-            value = values[key] / units
+            value = values.get(key, defaults[key]) / units
             self.fields[key].set(str(int(value)) if value.is_integer() else repr(value))
 
     def read_settings(self):
@@ -722,14 +796,27 @@ class OvernightWindow:
         try:
             settings = self.read_settings()
             self.persist_settings(settings)
+            self.input_error = ''
             if self.state:
                 self.controller.send('configure', settings)
-            self.input_error = ''
+            elif self.rescan_target(settings):
+                return
             self.banner.set('Session settings saved')
         except (OSError, ValueError) as exc:
             self.show_error(str(exc))
 
+    def rescan_target(self, settings):
+        if settings.effective_quality_kbps == self.catalog_target:
+            return False
+        self.pending_target = settings.effective_quality_kbps
+        self.starting = True
+        self.banner.set('Measuring eligibility for the updated quality target…')
+        self.update_buttons()
+        self.controller.send('set_target', settings)
+        return True
+
     def set_catalog(self, tracks, sessions):
+        self.hidden_tracks.update(t['path'] for t in tracks if t.get('user_excluded'))
         manual_positions = {t['path']: t['manual_priority'] for t in self.catalog if 'manual_priority' in t}
         for track in tracks:
             if track['path'] in manual_positions:
@@ -797,20 +884,21 @@ class OvernightWindow:
                 self.manual.pack(fill='x', pady=(2, 0), before=self.session_buttons)
             self.order_box.configure(state='readonly')
             tracks = self.scope_tracks()
-            selected = sum(t['path'] not in self.hidden_tracks for t in tracks)
+            selected = len(draft_selected(tracks, self.hidden_tracks))
             header = UNCHECKED if not selected else CHECKED if selected == len(tracks) else MIXED
             self.tree.heading('Include', text=header)
             self.banner.set(self.input_error or 'Use the header checkbox to select or clear all tracks in this list')
             manual_count = sum(bool(t.get('manual_request')) for t in tracks)
-            self.summary.set(f'{len(tracks)} queued · {manual_count} manual · {selected} selected')
-            for var, count in zip(self.metric_labels, (len(tracks), 0, 0)):
+            automatic_count = sum(t.get('automatic_eligible', bool(t.get('priority'))) for t in tracks)
+            self.summary.set(f'{automatic_count} eligible · {manual_count} manual · {selected} selected')
+            for var, count in zip(self.metric_labels, (automatic_count, 0, 0)):
                 var.set(str(count))
             rows = {}
             for track in tracks:
-                item, path = track['item'], track['path']
-                included = UNCHECKED if path in self.hidden_tracks else CHECKED
-                status = 'Excluded' if path in self.hidden_tracks else 'Needs upgrade' if track.get('priority') else 'Manual'
-                rows[path] = (included, *quality_columns(track), status)
+                path = track['path']
+                excluded = path in self.hidden_tracks
+                rows[path] = (UNCHECKED if excluded else CHECKED, *quality_columns(track),
+                              draft_status(track, excluded))
         for key in self.rows.keys() - rows.keys():
             self.tree.delete(key)
         reorder = tuple(self.rows) != tuple(rows)
@@ -862,7 +950,7 @@ class OvernightWindow:
         self.load.configure(state='normal' if available and not self.active and self.sessions else 'disabled')
         self.new.configure(state='normal' if available and mode == 'ended' else 'disabled')
         self.apply_settings.configure(state='normal' if available and mode != 'stopping' else 'disabled')
-        enabled = {'Start': not mode and any(t['path'] not in self.hidden_tracks for t in self.scope_tracks()),
+        enabled = {'Start': not mode and bool(draft_selected(self.scope_tracks(), self.hidden_tracks)),
                    'Pause': mode == 'running',
                    'Resume': mode in ('paused', 'ended') and self.state and any(
                        t['status'] in ('pending', 'paused', 'searching', 'waiting', 'downloading', 'verifying')
@@ -886,10 +974,14 @@ class OvernightWindow:
         if self.state or self.starting:
             return
         paths = {track['path'] for track in self.scope_tracks()}
-        if paths & self.hidden_tracks:
-            self.hidden_tracks.difference_update(paths)
-        else:
+        self.set_excluded(paths, not bool(paths & self.hidden_tracks))
+
+    def set_excluded(self, paths, excluded):
+        if excluded:
             self.hidden_tracks.update(paths)
+        else:
+            self.hidden_tracks.difference_update(paths)
+        self.controller.send('exclude', tuple(paths), excluded)
         self.refresh()
 
     def toggle_track(self, event):
@@ -903,8 +995,7 @@ class OvernightWindow:
 
     def toggle_inclusion(self, key):
         if not self.state and not self.starting and key in self.rows:
-            self.hidden_tracks.symmetric_difference_update({key})
-            self.refresh()
+            self.set_excluded((key,), key not in self.hidden_tracks)
             return 'break'
 
     def lookup(self, query='', paths=(), playlist=None):
@@ -917,6 +1008,12 @@ class OvernightWindow:
 
     def search_library(self, _event=None):
         self.lookup(self.query.get())
+
+    def quality_review(self):
+        if not (self.starting or self.state or self.looking_up or self.closing or self.closed):
+            self.looking_up = True
+            self.update_buttons()
+            self.controller.send('quality_review')
 
     def browse_files(self):
         paths = filedialog.askopenfilenames(
@@ -984,7 +1081,11 @@ class OvernightWindow:
             return
         try:
             settings = self.read_settings()
-            tracks = [t for t in self.scope_tracks() if t['path'] not in self.hidden_tracks]
+            if settings.effective_quality_kbps != self.catalog_target:
+                self.persist_settings(settings)
+                self.rescan_target(settings)
+                return
+            tracks = draft_selected(self.scope_tracks(), self.hidden_tracks)
             if not tracks:
                 raise ValueError('Select at least one eligible track')
             self.persist_settings(settings)
@@ -993,8 +1094,8 @@ class OvernightWindow:
             self.starting = True
             self.banner.set('Preparing overnight session…')
             self.update_buttons()
-            self.controller.send('start', tracks, scope, settings, len(self.scope_tracks()),
-                                 False, self.order.get())
+            eligible = sum(t.get('automatic_eligible', not t.get('manual_request')) for t in self.scope_tracks())
+            self.controller.send('start', tracks, scope, settings, eligible, False, self.order.get())
         except (OSError, ValueError) as exc:
             self.show_error(str(exc))
 
@@ -1023,7 +1124,6 @@ class OvernightWindow:
             self.controller.send('load', self.sessions[index][0])
 
     def new_session(self):
-        self.hidden_tracks.clear()
         self.input_error = ''
         self.starting = True
         self.update_buttons()

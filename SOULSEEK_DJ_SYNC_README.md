@@ -153,7 +153,7 @@ YouTube playlists use an **extended-first decision for every entry**:
 
 ### Overnight Quality Upgrade
 
-This mode revisits existing YouTube fallback tracks and gives substantial or last-resort Soulseek downloads priority. The quality audit and selections supply track identity and playlist membership. Use Soulseek shares you are authorized to download.
+Overnight scans current library audio. The **Effective quality target** defaults to 224 kbps inclusive. Clear bandwidth limits and verified serious decoding damage can also qualify a file. NumPy is required for spectral analysis and is included in `requirements-duplicates.txt`. Use Soulseek shares you are authorized to download.
 
 #### Start a session
 
@@ -163,7 +163,7 @@ This mode revisits existing YouTube fallback tracks and gives substantial or las
 
 In **Manually Add Songs**, search by artist or song title, use **Browse Files** to pick one or more audio files, or use **Add Folder** to select a folder and its subfolders. You can also choose a saved playlist folder. The file picker starts in `~/Music/Updated Mixxx/` and can browse other locations such as Downloads.
 
-Use **Add Selected to Queue** to request an upgrade at any quality status. A file already in the automatic queue shares a single row with its **Manual Upgrade Request**. **Remove Selected from Queue** removes the manual request and keeps the file. Automatic eligibility still applies. Choose **Automatic priority order**, **Manual requests first**, or **Manual requests only** before starting. Starting moves the selected requests from the draft queue into the saved session.
+Open **Quality Review** under **Manually Add Songs** to see uncertain or incomplete measurements. Use **Add Selected to Queue** to request an upgrade at any quality status. A file already in the automatic queue shares a single row with its **Manual Upgrade Request**. **Remove Selected from Queue** removes the manual request and keeps the file. Automatic eligibility still applies. Choose **Automatic priority order**, **Manual requests first**, or **Manual requests only** before starting. Starting moves the selected requests from the draft queue into the saved session.
 
 | Session setting | Default | Effect of a live edit |
 | --- | --- | --- |
@@ -171,8 +171,9 @@ Use **Add Selected to Queue** to request an upgrade at any quality status. A fil
 | Concurrent songs | 20 | Admits more or fewer songs as slots become available. Existing jobs keep running when the limit falls. |
 | Session duration | 8 hours | Recalculates the deadline from the current session window's original start and updates the countdown. |
 | Transfer inactivity timeout | 5 minutes | Recalculates the stall deadline from the most recent byte progress. |
+| Effective quality target | 224 kbps | Refreshes the automatic eligibility list for a draft. A running session keeps its approved track list. |
 
-Use **Apply Settings** to save the four settings and update a running or paused session. The next new session uses the saved values. Applying a replacement always requires **Apply Upgrade** in Review.
+Use **Apply Settings** to save the settings. The next new session uses the saved values. Applying a replacement always requires **Apply Upgrade** in Review.
 
 #### Follow progress and review upgrades
 

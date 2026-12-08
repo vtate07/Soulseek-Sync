@@ -22,11 +22,16 @@ def mark_manually_replaced(paths):
         path = Path(filename)
         if path.resolve() != path or not path.is_file() or path.suffix.lower() != '.mp3':
             raise ValueError(f'The file moved or is no longer available: {path}')
-        replacements.append((filename, sync.fingerprint(path)))
+        replacements.append((filename, sync.quality_identity(path)))
     sync.ensure_tables()
     with sync.db() as db:
         db.executemany('INSERT OR REPLACE INTO overnight_manual_replacements (path, fingerprint) VALUES (?, ?)',
                        replacements)
+
+
+def scan_library(cfg, **kwargs):
+    from overnight_quality import scan_library as scan
+    return scan(cfg, **kwargs)
 
 
 def eligible_tracks(cfg, **kwargs):
